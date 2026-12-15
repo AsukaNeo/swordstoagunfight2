@@ -1,0 +1,24 @@
+#!/bin/bash
+# usage: ./lift.sh [run.log]  -- (seed from a run's log,) lift the XBE to C
+set -eo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+XBE="$ROOT/game/default.xbe"
+# Code sections besides .text: the statically linked XDK libraries.
+SECTIONS=XMV,D3DX,DSOUND,XNET,XONLINE,WMADEC,XACTENG,XGRPH,D3D,XPP,DOLBY
+# Loops that wait on hardware: their back edges yield (RECOMP_SPIN_WAIT) and
+# call stg_spin_wait_hook (recomp_manual.c).
+#   0x0038D026  D3D's interrupt DPC: acks PCRTC, waits for PMC_INTR_0 bit 24
+#   0x00386C68  D3D fence wait (sub_00386B30), 0x00386AE0 its latch wait
+#   0x002FFAA2  DirectSound AC97 channel reset (sub_002FFA6A)
+SPIN="--spin-wait 0x0038D026 --spin-wait 0x00386C68 --spin-wait 0x00386AE0 --spin-wait 0x002FFAA2"
+cd "$ROOT/../xboxrecomp"
+AJ=tools/disasm/output/default_analysis.json
+mkdir -p tools/disasm/output
+[ -f $AJ ] || py -3 -m tools.xbe_parser "$XBE" --json $AJ --quiet
+if [ -n "$1" ]; then
+  py -3 -m tools.seed_from_log "$ROOT/$1" "$XBE" --functions tools/disasm/output/functions.json --seeds "$ROOT/seeds/seed_functions.json" --analysis-json $AJ
+fi
+py -3 -m tools.disasm "$XBE" --analysis-json $AJ --text-only --extra-sections $SECTIONS --seed-functions "$ROOT/seeds/seed_functions.json" | tail -5
+py -3 -m tools.func_id "$XBE" | tail -3
+py -3 -m tools.abi_analysis "$XBE" | tail -3
+py -3 -m tools.recomp "$XBE" --all --split 250 --back-edge-yield --cxx-eh --entry-stubs $SPIN --gen-dir "$ROOT/src/recomp/gen" --exclude-manual "$ROOT/src/recomp_manual.c" 2>&1 | tail -8

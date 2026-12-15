@@ -1,0 +1,40 @@
+# derived from the game: never commit
+src/recomp/gen/
+game/
+game_files/
+texdump/
+*.xbe
+*.iso
+*.xiso
+*.bmp
+*.png
+*.jpg
+*.wav
+*.bik
+*.log
+prof*.txt
+# build output
+build/
+build-release/
+dist/
+# local backups
+*.pre_*
+*.bak*
+# F12 captures from the game window (game-derived)
+screenshots/
+# project art is allowed
+!assets/
+!assets/*.png
+# your settings, written by the settings overlay (F10)
+swordstoagunfight2.ini
+# frame dumps from runs (game-derived)
+shots*/
+ftrace/
+# the game's saves (E:\UDATA, E:\TDATA), written beside the game
+saves/
+# build_level_menu.py and zaxis_port.py caches, local build notes
+tools/__pycache__/
+build-status.txt
+*.stderr
+# ./run.sh output
+logs/
