@@ -1,0 +1,57 @@
+SWORDS TO A GUNFIGHT 2 {version}
+A recompilation of a 2005 Xbox arena shooter, running natively on Windows.
+https://github.com/AsukaNeo/swords-to-a-gunfight-2
+
+This is a BETA. Matches play from the menus to the scoreboard with sound, but
+some things are still rough (see KNOWN PROBLEMS). If something goes wrong,
+report it at https://github.com/AsukaNeo/swords-to-a-gunfight-2/issues with
+xbox_kernel.log from this folder. Never attach game files.
+
+WHAT YOU NEED
+  - Your own copy of the game for the original Xbox: its disc image (.iso)
+    or its files (default.xbe and the rest of the disc). Only one release
+    works: title ID 4D570021 version 1 (USA / Europe), default.xbe SHA-1
+    1f6e3417b6a912b5d3503593fd54d9b7a92c4bd0. Nothing from the game is
+    included in this download.
+  - Windows 10 or 11, 64-bit, and a graphics card with Direct3D 11.
+  - An Xbox-style controller is recommended.
+
+FIRST START
+  1. Unzip this folder anywhere you like (not Program Files).
+  2. Double-click swords_to_a_gunfight_2.exe and choose your copy when it
+     asks (or drop the disc image or game folder onto the exe). It checks
+     that this is the supported release. A disc image is unpacked into the
+     "game" folder here (about 3 GB); a folder of game files is used where
+     it is.
+  3. Choose Play on the title card.
+
+CONTROLS
+  - Xbox pads, DualShock 4 and DualSense work with the game's own layout.
+  - Keyboard: WASD left stick, IJKL right stick, arrows D-pad, Z/X/C/V the
+    A/B/X/Y buttons, 1 and 3 the triggers, Q/E White/Black, Shift/Ctrl the
+    stick clicks, Enter Start, Backspace Back.
+
+KNOWN PROBLEMS
+  - Shadows can flicker now and then.
+  - Sound can sound a little garbled at times.
+  - Rarely the menus before a match slow to a crawl; restart if so.
+  - The Vulkan renderer hasn't been tested with this game; Direct3D 11 is
+    the default.
+
+SETTINGS AND SAVES
+  - F10 or Back+Start: settings (render resolution, renderer, filtering),
+    with Exit to Windows. F11 or Alt+Enter: windowed / full screen.
+    F12: screenshot.
+  - swordstoagunfight2.ini, written next to the exe when you save settings,
+    holds them. Deleting it goes back to the defaults.
+  - Saves are kept in the "saves" folder here; copy it to keep them when you
+    update.
+
+LEGAL
+  Swords to a Gunfight 2 is MIT-licensed open source (see the licenses
+  folder). It is an independent fan project, not affiliated with the game's
+  developer or publisher, or with Microsoft. It contains no game data and
+  works only with your own copy. Parts of the xboxrecomp toolkit compiled
+  into it are LGPL-2.1 (from xemu); their source is available at
+  https://github.com/sp00nznet/xboxrecomp and this project's patch at
+  https://github.com/AsukaNeo/swords-to-a-gunfight-2.

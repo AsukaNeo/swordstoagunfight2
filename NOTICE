@@ -1,0 +1,97 @@
+Swords to a Gunfight 2
+Copyright (c) 2026 AsukaNeo. Licensed under the MIT License (see LICENSE).
+
+This project contains no game code, data, music or assets. It covers only
+original source files, scripts and a patch against xboxrecomp; you must supply
+your own legally obtained copy of the game. This project is not affiliated
+with or endorsed by the original game's developer or publisher, or by
+Microsoft. The game and Xbox belong to their owners.
+
+The Swords to a Gunfight 2 logos (assets/) are original artwork for this
+project.
+
+Builds on xboxrecomp by sp00nz and contributors (MIT):
+  https://github.com/sp00nznet/xboxrecomp
+  xboxrecomp itself includes LGPL-2.1-or-later components from xemu; see its
+  LICENSE, LICENSES/ and NOTICE files.
+
+The APU fix in patches/xboxrecomp-local.patch that re-evaluates the interrupt
+line when IEN is written (src/apu/apu_core.c) comes from AntBox (MIT,
+commit a461793):
+  https://github.com/AntAir267/antbox
+
+Four lifter fixes in patches/xboxrecomp-local.patch (tools/recomp/lifter.py,
+tools/recomp/translator.py, templates/runtime/recomp_types.h) come from
+apexJCL's xboxrecomp fork, blinx2-v0.17.5 (MIT, the toolkit's own licence;
+written by apexJCL; commits 035f8a6e, d8ca0b2f, 39206daf, ed8fc45f): memory
+read-modify-write reads its operand once, xchg with memory is atomic, shifts
+by cl keep the flags at a count of zero, and a zero-flag join reads the result:
+  https://github.com/apexJCL/xboxrecomp
+
+The D3D11 back end in patches/xboxrecomp-local.patch (src/kernel/nv2a_gpu.h,
+src/kernel/nv2a_gpu_d3d11.cpp) comes from aknavj/xboxrecomp (MIT), with local
+changes; the patch's NOTICE hunk lists them:
+  https://github.com/aknavj/xboxrecomp
+
+The square-stick option follows apexJCL's xbox_InputSquareStick (MIT):
+  https://github.com/apexJCL/xboxrecomp
+
+The fxtract helper in patches/xboxrecomp-local.patch is taken from
+xboxrecomp pull request #353 (MIT).
+
+The fixed-function transform and pixel-stage logic in
+patches/xboxrecomp-local.patch follow the design of xemu
+(hw/xbox/nv2a/pgraph/glsl/vsh-ff.c and psh.c, LGPL-2.1-or-later,
+Copyright (c) espes, Jannik Vogel, Matt Borgerson). Credit to the xemu project:
+  https://github.com/xemu-project/xemu
+
+Two routines in src/recomp_manual.c (streamed sound and movie handling, the
+SSE2 movie macroblock decoder and D3D's fence wait), the I3DL2 reverb, mixbin
+mixdown and APU frame scheduling, and the 1 ms KeTickCount in
+patches/xboxrecomp-local.patch come from ClydeyEXE's port of the same title
+(MIT):
+  https://github.com/ClydeyEXE
+
+  Copyright (c) 2026 ClydeyEXE
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to
+  deal in the Software without restriction, including without limitation the
+  rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+  sell copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+  FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  IN THE SOFTWARE.
+
+The present-time sharpening pass in patches/xboxrecomp-local.patch
+(src/video/fb_present.c) is adapted from AMD FidelityFX CAS (ffx_cas.h), MIT:
+  https://github.com/GPUOpen-Effects/FidelityFX-CAS
+
+  Copyright (c) 2020 Advanced Micro Devices, Inc. All rights reserved.
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to
+  deal in the Software without restriction, including without limitation the
+  rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+  sell copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+  FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  IN THE SOFTWARE.

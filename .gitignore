@@ -38,3 +38,6 @@ build-status.txt
 *.stderr
 # ./run.sh output
 logs/
+# other local trees
+build-fix/
+patches-wip/

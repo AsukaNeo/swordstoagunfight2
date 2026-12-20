@@ -10,7 +10,9 @@ SECTIONS=XMV,D3DX,DSOUND,XNET,XONLINE,WMADEC,XACTENG,XGRPH,D3D,XPP,DOLBY
 #   0x0038D026  D3D's interrupt DPC: acks PCRTC, waits for PMC_INTR_0 bit 24
 #   0x00386C68  D3D fence wait (sub_00386B30), 0x00386AE0 its latch wait
 #   0x002FFAA2  DirectSound AC97 channel reset (sub_002FFA6A)
-SPIN="--spin-wait 0x0038D026 --spin-wait 0x00386C68 --spin-wait 0x00386AE0 --spin-wait 0x002FFAA2"
+#   0x00386FCA  D3D's write-back flush (sub_00386FA0): sets PFB 0x100410 bit
+#               16 and waits for it to clear; the hook clears it at once
+SPIN="--spin-wait 0x0038D026 --spin-wait 0x00386C68 --spin-wait 0x00386AE0 --spin-wait 0x002FFAA2 --spin-wait 0x00386FCA"
 cd "$ROOT/../xboxrecomp"
 AJ=tools/disasm/output/default_analysis.json
 mkdir -p tools/disasm/output

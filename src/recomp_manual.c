@@ -220,10 +220,70 @@ int xbox_Ac97CompleteReset(void);   /* xboxrecomp kernel */
  * waits for PMC_INTR_0 bit 24 to drop, and once froze the title screen
  * there with the dispatch lock held. Logs what the registers say while it
  * waits. */
+void xbox_Nv2aAckKick(void);       /* xboxrecomp kernel: clears PFB 0x100410 bit 16 */
+uint32_t xbox_Nv2aPbLag(void);     /* ring bytes the walk is behind PUT */
+int xbox_IrqlAtDispatch(void);      /* an ISR, a DPC, or raised */
+
 static void stg_spin_wait_hook(uint32_t va)
 {
     static __declspec(thread) uint64_t n;
     static __declspec(thread) uint32_t last_va;
+
+    /* D3D's write-back flush (sub_00386FA0) sets PFB 0x100410 bit 16 and
+     * waits for the GPU to clear it -- on the console a cache flush, over at
+     * once. The runtime's ack thread clears it between commands, so the title
+     * waited for whatever segment the walk was drawing: half the main
+     * thread's time, 20-35 fps in a match. Nothing here caches GPU writes;
+     * answer it now. RECOMP_FLUSH_WAIT=1 keeps the old wait. */
+    if (va == 0x00386FCAu) {
+        /* ...but not while the walk is far behind: D3D queues pushbuffer
+         * patches that a GPU interrupt's DPC applies (sub_003863F0), and a
+         * title let run that far ahead overwrote them before the walk got
+         * there (the DPC crashed on a wild copy list, 2 runs in 3). The wait
+         * held it back; now it holds back only past RECOMP_FLUSH_LAG bytes
+         * of the ring (0 = the old wait every time). The title runs 128-512 KB
+         * ahead most of the time; the ring is 1 MB. */
+        static long limit = -1;
+        if (limit < 0) {
+            const char *e = getenv("RECOMP_FLUSH_LAG");
+            limit = e ? strtol(e, NULL, 0) : 0x40000;   /* 1 MB crashed; 512 KB lost the walk once in ~16 runs */
+            fprintf(stderr, "[flush] answered at once while the walk is within %ld bytes\n", limit);
+        }
+        static int hist_on = -1;
+        if (hist_on < 0) hist_on = getenv("RECOMP_FLUSH_HIST") != NULL;
+        if (hist_on) {  /* how far ahead the title runs */
+            static unsigned hist[24], total;
+            uint32_t lag = xbox_Nv2aPbLag();
+            int b = 0;
+            while (b < 23 && (1u << (b + 1)) <= lag) b++;
+            hist[lag ? b : 0]++;
+            if (++total % 4000 == 0) {
+                fprintf(stderr, "[flush] lag at %u flushes:", total);
+                for (b = 8; b < 24; b++) if (hist[b]) fprintf(stderr, " %uK:%u", (1u << b) >> 10, hist[b]);
+                fprintf(stderr, " (<256: %u)\n", hist[0] + hist[1] + hist[2] + hist[3] + hist[4] + hist[5] + hist[6] + hist[7]);
+            }
+        }
+        /* Never in interrupt context: D3D's callback DPC (sub_0038D600)
+         * flushes too, on the timer thread that delivers the walk's
+         * software methods. Held there, it waited on a walk that was waiting
+         * on it: a match froze (2026-12-15). And never for long. */
+        {
+            static __declspec(thread) DWORD held_since, last_round;
+            static __declspec(thread) int holding;
+            DWORD now = GetTickCount();
+            if (!holding || now - last_round > 20) {   /* a new flush */
+                holding = 1;
+                held_since = now;
+            }
+            last_round = now;
+            if (limit > 0 && (xbox_Nv2aPbLag() <= (uint32_t)limit || xbox_IrqlAtDispatch()
+                              || now - held_since > 100)) {
+                holding = 0;
+                xbox_Nv2aAckKick();
+                return;
+            }
+        }
+    }
 
     if (va != last_va) {
         last_va = va;
@@ -276,6 +336,445 @@ static void stg_spin_wait_hook(uint32_t va)
                 va == 0x002FFAA2u && g_eax < 0x80u ? MEM8(0xFEC0010Bu + g_eax) : 0);
     }
     fflush(stderr);
+}
+
+/* ── Streamed sounds and movies ──────────────────────────────────────────
+ *
+ * The next two are from ClydeyEXE's port of the same disc
+ * (https://github.com/ClydeyEXE), under the MIT License, Copyright (c) 2026
+ * ClydeyEXE (see NOTICE). The switches are ours. */
+
+#include <intrin.h>
+
+/* 1 when the variable is set to 0. */
+static int stg_off(int *cache, const char *name)
+{
+    if (*cache < 0) {
+        const char *e = getenv(name);
+        *cache = e && e[0] == '0';
+    }
+    return *cache;
+}
+
+/*
+ * XACT's "is any packet of this voice still in flight", wrapping the generated
+ * body. A voice playing from a streaming wave bank (A_Weapon.xwb) has two packet
+ * slots, each filled by an overlapped disc read: state 0xAAAA while it is read
+ * or waits to go to DirectSound, read status 0x103 while the read runs. When a
+ * voice runs out of data (sub_003698E6, the call returning to 0x00369C08) XACT
+ * asks this, and if nothing is in flight it ends the stream without handing it
+ * the slots it has.
+ *
+ * A slot whose read has finished but which has not been handed over counts as
+ * done here. On the Xbox that cannot happen at this call: a sound short enough
+ * to fit one packet reaches it just after issuing its only read, which is still
+ * running. The runtime completes reads before they return, so the read was
+ * already done, the packet was dropped and nothing played: the countdown tick
+ * before a match (A_Gameplay.Countdown) and short weapon sounds such as
+ * A_Weapon.SN_Raise. At this call such a slot now counts as in flight, and is
+ * handed over as soon as XACT next services the voice, as on the Xbox. The
+ * other callers, which free a voice's buffers once nothing is in flight, keep
+ * the original answer.
+ */
+#define XACT_EOS_RET         0x00369C08u  /* after the call in sub_003698E6 */
+#define XACT_PKT_PENDING     0x8000000Au  /* slot status: not yet played */
+#define XACT_PKT_READING     0x0000AAAAu  /* slot state: read issued */
+#define XACT_PKT_END         0x0000DEADu  /* slot state: past the end of the data */
+#define XACT_READ_PENDING    0x00000103u  /* STATUS_PENDING */
+
+extern void sub_00362D65_gen(void);
+
+void sub_00362D65(void)
+{
+    static int off = -1, logged = -1;             /* STG_XACT_LOG=1: log them */
+    char *mem = (char *)g_xbox_mem_offset;
+    uint32_t *slot = (uint32_t *)(mem + g_ecx + 0x10);
+    int i;
+
+    if (logged < 0)
+        logged = getenv("STG_XACT_LOG") != NULL;
+    if (logged && *(const uint32_t *)(mem + g_esp) == XACT_EOS_RET)
+        for (i = 0; i < 2; i++) {                 /* the packets this is about */
+            const uint32_t *s = slot + i * 8;
+            if (s[2] == XACT_PKT_READING && s[3] != XACT_READ_PENDING && s[0] == XACT_PKT_PENDING)
+                fprintf(stderr, "[xact] read packet not yet handed over at the end of the stream (%s)\n",
+                        stg_off(&off, "STG_XACT_EOS") ? "dropped" : "kept");
+        }
+    if (*(const uint32_t *)(mem + g_esp) != XACT_EOS_RET || stg_off(&off, "STG_XACT_EOS")) {
+        sub_00362D65_gen();
+        return;
+    }
+    g_eax = 0;
+    for (i = 0; i < 2; i++, slot += 8) {          /* 0x20-byte slots */
+        if (slot[2] == XACT_PKT_END)
+            continue;
+        if (slot[2] == XACT_PKT_READING && slot[3] == XACT_READ_PENDING)
+            slot[0] = XACT_PKT_PENDING;
+        if (slot[0] == XACT_PKT_PENDING) {
+            g_eax = 1;
+            break;
+        }
+    }
+    g_esp += 4; /* ret */
+}
+
+/* ── XMV colour conversion ────────────────────────────────── */
+
+/*
+ * The movie player's YUV 4:2:0 to 32-bit BGRA converter for one 16x16
+ * macroblock, written in MMX and SSE. Lifted, it took half the guest core
+ * during Story Mode cutscenes: every MMX and XMM register is a thread-local
+ * global, every op goes lane by lane through memory, and frames that decoded
+ * overran 33 ms. This is the same instruction sequence in SSE2 intrinsics on
+ * locals, so it gives the same bits: the MMX registers live in the low halves
+ * of __m128i, and the packs pair their operands first because the 128-bit
+ * forms put the second operand's lanes in the upper half.
+ *
+ * The caller loads the constants into mm4-mm7 and xmm4-xmm7 once, so they are
+ * read from the guest registers here, and mm0-mm3 and xmm0-xmm3 are written
+ * back with what the original leaves in them.
+ *
+ * stdcall(y, u, v, y_stride, uv_stride, dst, dst_stride), ret 28.
+ */
+#include <emmintrin.h>
+
+extern void sub_002C6B80_gen(void);   /* the lifted body, kept to compare */
+#ifndef RECOMP_MMX_DEFINED         /* recomp_types.h shows it to lifted code only */
+#define RECOMP_MMX_DEFINED
+typedef union RecompMmx {
+    int8_t   b[8];
+    uint8_t  ub[8];
+    int16_t  w[4];
+    uint16_t uw[4];
+    int32_t  d[2];
+    uint32_t ud[2];
+    uint64_t q;
+} RecompMmx;
+#endif
+extern RECOMP_TLS RecompMmx g_mm0, g_mm1, g_mm2, g_mm3, g_mm4, g_mm5, g_mm6, g_mm7;
+
+#define MMX_LOAD(r)     _mm_loadl_epi64((const __m128i *)&(r))
+#define MMX_SAVE(r, v)  _mm_storel_epi64((__m128i *)&(r), (v))
+
+/* punpckhwd on 64-bit registers: words 2 and 3 of each, interleaved. */
+static __forceinline __m128i mmx_punpckhwd(__m128i a, __m128i b)
+{
+    return _mm_srli_si128(_mm_unpacklo_epi16(a, b), 8);
+}
+
+/* cvtpi2ps: two dwords into lanes 0 and 1, lanes 2 and 3 kept. */
+static __forceinline __m128 sse_cvtpi2ps(__m128 dst, __m128i src)
+{
+    return _mm_shuffle_ps(_mm_cvtepi32_ps(src), dst, _MM_SHUFFLE(3, 2, 1, 0));
+}
+
+/* cvtps2pi, psrad 15, packssdw zero, packuswb zero, punpcklbw zero,
+ * punpcklwd zero: two channel values as the low bytes of two dwords. */
+static __forceinline __m128i xmv_channel(__m128 v, __m128i z)
+{
+    __m128i r = _mm_srai_epi32(_mm_cvtps_epi32(v), 15);
+    r = _mm_packs_epi32(_mm_unpacklo_epi64(r, z), z);
+    r = _mm_packus_epi16(_mm_unpacklo_epi64(r, z), z);
+    r = _mm_unpacklo_epi8(r, z);
+    return _mm_unpacklo_epi16(r, z);
+}
+
+typedef struct XmvRegs {
+    __m128i mm0, mm1, mm2, mm4, mm5, mm7;
+    __m128 xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7;
+} XmvRegs;
+
+/* The routine at 0x002C6C86: four luma bytes in mm0 to four pixels in mm0:mm1. */
+static __forceinline void xmv_four_pixels(XmvRegs *r)
+{
+    __m128i m0, m1;
+
+    m0 = _mm_add_epi16(_mm_unpacklo_epi8(r->mm0, r->mm4), r->mm7);
+    m1 = _mm_shufflelo_epi16(m0, 250);
+    m0 = _mm_shufflelo_epi16(m0, 80);
+    m0 = _mm_madd_epi16(m0, r->mm5);
+    m1 = _mm_madd_epi16(m1, r->mm5);
+    r->xmm0 = sse_cvtpi2ps(r->xmm0, m0);
+    r->xmm3 = sse_cvtpi2ps(r->xmm3, m1);
+    r->xmm0 = _mm_shuffle_ps(r->xmm0, r->xmm3, 0x44);
+
+    r->xmm3 = _mm_add_ps(_mm_mul_ps(r->xmm1, r->xmm4), r->xmm0);
+    m0 = _mm_slli_epi32(r->mm7, 20);
+    r->mm2 = xmv_channel(r->xmm3, r->mm4);
+    m0 = _mm_or_si128(m0, r->mm2);
+    m1 = _mm_slli_epi32(r->mm7, 20);
+    r->xmm3 = _mm_shuffle_ps(r->xmm3, r->xmm3, 0x2E);
+    r->mm2 = xmv_channel(r->xmm3, r->mm4);
+    m1 = _mm_or_si128(m1, r->mm2);
+
+    r->xmm3 = _mm_add_ps(_mm_mul_ps(r->xmm2, r->xmm7), r->xmm0);
+    r->mm2 = _mm_slli_epi64(xmv_channel(r->xmm3, r->mm4), 16);
+    m0 = _mm_or_si128(m0, r->mm2);
+    r->xmm3 = _mm_shuffle_ps(r->xmm3, r->xmm3, 0x2E);
+    r->mm2 = _mm_slli_epi64(xmv_channel(r->xmm3, r->mm4), 16);
+    m1 = _mm_or_si128(m1, r->mm2);
+
+    r->xmm3 = _mm_mul_ps(r->xmm2, r->xmm5);
+    r->xmm0 = _mm_add_ps(r->xmm0, r->xmm3);
+    r->xmm3 = _mm_mul_ps(r->xmm1, r->xmm6);
+    r->xmm0 = _mm_add_ps(r->xmm0, r->xmm3);
+    r->mm2 = _mm_slli_epi64(xmv_channel(r->xmm0, r->mm4), 8);
+    m0 = _mm_or_si128(m0, r->mm2);
+    r->xmm0 = _mm_shuffle_ps(r->xmm0, r->xmm0, 0x2E);
+    r->mm2 = _mm_slli_epi64(xmv_channel(r->xmm0, r->mm4), 8);
+    m1 = _mm_or_si128(m1, r->mm2);
+
+    r->mm0 = m0;
+    r->mm1 = m1;
+}
+
+/* Two pixel rows from the four luma bytes at y and y + y_stride. */
+static __forceinline void xmv_two_rows(XmvRegs *r, char *mem, uint32_t y, uint32_t y_stride,
+                                       uint32_t dst, uint32_t dst_stride)
+{
+    r->mm0 = _mm_cvtsi32_si128(*(const int *)(mem + y));
+    xmv_four_pixels(r);
+    _mm_storel_epi64((__m128i *)(mem + dst), r->mm0);
+    _mm_storel_epi64((__m128i *)(mem + dst + 8), r->mm1);
+    r->mm0 = _mm_cvtsi32_si128(*(const int *)(mem + y + y_stride));
+    xmv_four_pixels(r);
+    _mm_storel_epi64((__m128i *)(mem + dst + dst_stride), r->mm0);
+    _mm_storel_epi64((__m128i *)(mem + dst + dst_stride + 8), r->mm1);
+}
+
+static void xmv_macroblock(void)
+{
+    char *mem = (char *)g_xbox_mem_offset;
+    uint32_t sp = g_esp;
+    const uint32_t *arg = (const uint32_t *)(mem + sp + 4);
+    uint32_t y = arg[0], u = arg[1], v = arg[2], y_stride = arg[3], uv_stride = arg[4];
+    uint32_t dst = arg[5], dst_stride = arg[6];
+    __m128i mm3, mm6 = MMX_LOAD(g_mm6);
+    XmvRegs r;
+    uint32_t n;
+
+    r.mm4 = MMX_LOAD(g_mm4);
+    r.mm5 = MMX_LOAD(g_mm5);
+    r.mm7 = MMX_LOAD(g_mm7);
+    r.mm1 = MMX_LOAD(g_mm1);
+    r.mm2 = MMX_LOAD(g_mm2);
+    mm3 = MMX_LOAD(g_mm3);
+    r.xmm0 = _mm_loadu_ps(g_xmm0.f);
+    r.xmm1 = _mm_loadu_ps(g_xmm1.f);
+    r.xmm2 = _mm_loadu_ps(g_xmm2.f);
+    r.xmm3 = _mm_loadu_ps(g_xmm3.f);
+    r.xmm4 = _mm_loadu_ps(g_xmm4.f);
+    r.xmm5 = _mm_loadu_ps(g_xmm5.f);
+    r.xmm6 = _mm_loadu_ps(g_xmm6.f);
+    r.xmm7 = _mm_loadu_ps(g_xmm7.f);
+
+    for (n = 16; ; ) {
+        __m128i m0;
+
+        m0 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(*(const int *)(mem + u)), r.mm4);
+        mm3 = m0;
+        m0 = _mm_add_epi32(_mm_unpacklo_epi16(m0, r.mm4), mm6);
+        r.xmm1 = sse_cvtpi2ps(r.xmm1, m0);
+        r.xmm1 = _mm_shuffle_ps(r.xmm1, r.xmm1, 0x50);
+        m0 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(*(const int *)(mem + v)), r.mm4);
+        r.mm1 = m0;
+        m0 = _mm_add_epi32(_mm_unpacklo_epi16(m0, r.mm4), mm6);
+        r.xmm2 = sse_cvtpi2ps(r.xmm2, m0);
+        r.xmm2 = _mm_shuffle_ps(r.xmm2, r.xmm2, 0x50);
+        mm3 = mmx_punpckhwd(mm3, r.mm1);
+        xmv_two_rows(&r, mem, y, y_stride, dst, dst_stride);
+
+        m0 = _mm_add_epi32(_mm_srli_epi32(_mm_slli_epi32(mm3, 16), 16), mm6);
+        r.xmm1 = sse_cvtpi2ps(r.xmm1, m0);
+        r.xmm1 = _mm_shuffle_ps(r.xmm1, r.xmm1, 0x50);
+        mm3 = _mm_add_epi32(_mm_srli_epi32(mm3, 16), mm6);
+        r.xmm2 = sse_cvtpi2ps(r.xmm2, mm3);
+        r.xmm2 = _mm_shuffle_ps(r.xmm2, r.xmm2, 0x50);
+        xmv_two_rows(&r, mem, y + 4, y_stride, dst + 0x10, dst_stride);
+
+        if (--n == 0)
+            break;
+        if (n & 1) {
+            dst += 0x20;
+            y += 8;
+            u += 4;
+            v += 4;
+        } else {
+            dst += dst_stride * 2 - 32;
+            y += y_stride * 2 - 8;
+            u += uv_stride - 4;
+            v += uv_stride - 4;
+        }
+    }
+
+    MMX_SAVE(g_mm0, r.mm0);
+    MMX_SAVE(g_mm1, r.mm1);
+    MMX_SAVE(g_mm2, r.mm2);
+    MMX_SAVE(g_mm3, mm3);
+    _mm_storeu_ps(g_xmm0.f, r.xmm0);
+    _mm_storeu_ps(g_xmm1.f, r.xmm1);
+    _mm_storeu_ps(g_xmm2.f, r.xmm2);
+    _mm_storeu_ps(g_xmm3.f, r.xmm3);
+    g_eax = 0;
+    g_ecx = u;
+    g_edx = v;
+    g_ebp = sp - 4;           /* the original publishes its frame and leaves it */
+    g_seh_ebp = sp - 4;
+    g_esp = sp + 32;          /* ret 28 */
+}
+
+/* STG_XMV_CHECK=1: run both bodies on every macroblock and compare the 1 KB
+ * written and the registers left. */
+typedef struct { RecompMmx mm[8]; RecompXmm xmm[8]; uint32_t r[7]; } XmvState;
+
+static void xmv_state(XmvState *s, int put)
+{
+    RecompMmx *mm[8] = { &g_mm0, &g_mm1, &g_mm2, &g_mm3, &g_mm4, &g_mm5, &g_mm6, &g_mm7 };
+    RecompXmm *xm[8] = { &g_xmm0, &g_xmm1, &g_xmm2, &g_xmm3, &g_xmm4, &g_xmm5, &g_xmm6, &g_xmm7 };
+    uint32_t *r[7] = { &g_eax, &g_ecx, &g_edx, &g_ebx, &g_esi, &g_edi, &g_esp };
+    int i;
+
+    for (i = 0; i < 8; i++)
+        if (put) { *mm[i] = s->mm[i]; *xm[i] = s->xmm[i]; }
+        else     { s->mm[i] = *mm[i]; s->xmm[i] = *xm[i]; }
+    for (i = 0; i < 7; i++)
+        if (put) *r[i] = s->r[i]; else s->r[i] = *r[i];
+}
+
+static void xmv_check(void)
+{
+    static uint64_t n, bad_px, bad_reg;
+    char *mem = (char *)g_xbox_mem_offset;
+    const uint32_t *arg = (const uint32_t *)(mem + g_esp + 4);
+    uint32_t dst = arg[5], stride = arg[6], row, differs = 0;
+    uint32_t ebp = g_ebp, seh = g_seh_ebp;
+    XmvState in, a, b;
+    uint8_t px[16][64];
+
+    memset(&in, 0, sizeof in); memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
+    xmv_state(&in, 0);
+    xmv_macroblock();
+    xmv_state(&a, 0);
+    for (row = 0; row < 16; row++)
+        memcpy(px[row], mem + dst + row * stride, 64);
+    xmv_state(&in, 1);
+    g_ebp = ebp; g_seh_ebp = seh;
+    sub_002C6B80_gen();
+    xmv_state(&b, 0);
+    for (row = 0; row < 16; row++)
+        differs |= memcmp(px[row], mem + dst + row * stride, 64) != 0;
+    bad_px += differs;
+    bad_reg += memcmp(&a, &b, sizeof a) != 0;
+    if (++n % 100000 == 0)
+        fprintf(stderr, "[xmv] checked %llu macroblocks: %llu with other pixels, %llu with other registers\n",
+                (unsigned long long)n, (unsigned long long)bad_px, (unsigned long long)bad_reg);
+}
+
+/* STG_XMV_SSE=0 runs the lifted body instead. STG_XMV_TIME=1 logs the mean
+ * cost of a macroblock. */
+void sub_002C6B80(void)
+{
+    static int off = -1, timed = -1, check = -1;
+    static uint64_t cycles, calls;
+    uint64_t t0;
+
+    if (timed < 0) {
+        check = getenv("STG_XMV_CHECK") != NULL;
+        timed = getenv("STG_XMV_TIME") != NULL;
+    }
+    if (check) {
+        xmv_check();
+        return;
+    }
+    t0 = timed ? __rdtsc() : 0;
+    if (stg_off(&off, "STG_XMV_SSE"))
+        sub_002C6B80_gen();
+    else
+        xmv_macroblock();
+    if (timed) {
+        cycles += __rdtsc() - t0;
+        if (++calls % 100000 == 0)
+            fprintf(stderr, "[xmv] %llu macroblocks, %llu host cycles each (%s)\n",
+                    (unsigned long long)calls, (unsigned long long)(cycles / calls),
+                    off ? "lifted" : "SSE2");
+    }
+}
+
+/* ── D3D's fence wait ────────────────────────────────────────────────────
+ *
+ * BlockOnTime(fence, flags). When the GPU is far behind, the original writes a
+ * software method ahead of it in the ring and sleeps on an event (device
+ * +0x1DCC) that the GPU's interrupt sets when it gets there. Here the walk
+ * could already have read that slot, or the part of it that was patched: then
+ * nothing ever set the event and the match froze, two in four on 2026-12-20
+ * ("[KEVT] title event 003931AC still unsignalled", returning to 0x00386C8B).
+ *
+ * This keeps what the wait means: kick the fence if it is the newest one, then
+ * wait for the GPU's own fence word to reach it. It gives up only when the
+ * walk has been still for a while, since a lost release must not freeze the
+ * title. The title's callback at device+0x19FC is not called.
+ *
+ * After ClydeyEXE's port (MIT, (c) 2026 ClydeyEXE, as above).
+ * STG_FENCE_WAIT=0 runs the original. */
+#define D3D_DEVICE_PTR_VA     0x00393888u
+#define D3D_DEV_WRITE_SEQ     0x2Cu        /* next fence to issue */
+#define D3D_DEV_SEMAPHORE_PTR 0x30u        /* address of the fence word */
+#define D3D_DEV_FLAGS         0x08u
+#define D3D_DEV_REGISTERS     0x1C20u      /* USER register block */
+#define D3D_DEV_ALT_PUT       0x00000004u  /* flag: the put slot is at +0x770 */
+#define D3D_DEV_SUSPENDED     0x00002000u  /* flag: kicks do nothing */
+#define D3D_FENCE_WAIT_MS     1000u
+
+extern void sub_00386B30_gen(void);
+extern void sub_00386840(void);            /* pushes a fence */
+
+void sub_00386B30(void)
+{
+    extern volatile uint32_t g_pb_walk_pos;
+    static int off = -1;
+    uint32_t dev = MEM32(D3D_DEVICE_PTR_VA), fence = MEM32(g_esp + 4), word, pos, seen;
+    ULONGLONG still;
+    int kicked = 0;
+
+    if (stg_off(&off, "STG_FENCE_WAIT")) {
+        sub_00386B30_gen();
+        return;
+    }
+    word = MEM32(dev + D3D_DEV_SEMAPHORE_PTR);
+    if (fence == MEM32(dev + D3D_DEV_WRITE_SEQ)) {
+        PUSH32(g_esp, 0);
+        PUSH32(g_esp, 0x00386B5Fu);
+        sub_00386840();
+    }
+    pos = g_pb_walk_pos;
+    seen = MEM32(word);
+    still = GetTickCount64();
+    while (MEM32(dev + D3D_DEV_WRITE_SEQ) - fence < MEM32(dev + D3D_DEV_WRITE_SEQ) - MEM32(word)) {
+        ULONGLONG now = GetTickCount64();
+
+        if (g_pb_walk_pos != pos || MEM32(word) != seen) {
+            pos = g_pb_walk_pos;
+            seen = MEM32(word);
+            still = now;
+        }
+        if (!kicked && now - still >= 2) {
+            /* The release may be in the part D3D has not kicked: its own
+             * KickOff (sub_00386EA0), less the wait for an idle GPU. */
+            uint32_t flags = MEM32(dev + D3D_DEV_FLAGS);
+            kicked = 1;
+            if (!(flags & D3D_DEV_SUSPENDED))
+                MEM32(MEM32(dev + D3D_DEV_REGISTERS) + 0x40) =
+                    MEM32(dev + ((flags & D3D_DEV_ALT_PUT) ? 0x770u : 0u)) & 0x0FFFFFFFu;
+        } else if (now - still >= D3D_FENCE_WAIT_MS) {
+            static unsigned told;
+            if (told++ < 8)
+                fprintf(stderr, "[fence] %08X given up: word %08X, walk still at %08X for %u ms\n",
+                        fence, MEM32(word), pos, D3D_FENCE_WAIT_MS);
+            break;
+        }
+        RECOMP_SPIN_WAIT(0x00386C68u);
+    }
+    g_esp += 12;                           /* ret 8 */
 }
 
 /* Called from main.c just before the lifted entry point. */
