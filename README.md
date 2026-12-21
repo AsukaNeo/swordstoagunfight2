@@ -142,6 +142,18 @@ the title card:
 
 Everything is saved to `swordstoagunfight2.ini` next to the exe.
 
+**More bots.** Add this to `swordstoagunfight2.ini` for bigger matches:
+
+```ini
+[game]
+fighters=12
+```
+
+That is you and the bots together, 2 to 16, in every arena whose rules leave
+**Bots** on Auto. The lobby lists eight; the rest join as the match starts.
+Leave it out (or set 0) for the game's own numbers. Your game files aren't
+changed: an edited copy of the arena list goes into the cache folder.
+
 ## If something goes wrong
 
 **It froze, closed or slowed right down.** Please open an

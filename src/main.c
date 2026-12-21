@@ -363,6 +363,110 @@ static void stg_mods(void)
         _putenv_s("RECOMP_MODS", list);
 }
 
+/* Fighters per match: [game] fighters in swordstoagunfight2.ini (or
+ * STG_FIGHTERS), 2 to 16, you and the bots together. With the rules' Bots
+ * left on Auto the game fills each arena up to that arena's
+ * RecommendedPlayers in System\Gametypes.ini (2 to 6 for most). So a copy of
+ * your own Gametypes.ini -- a mod's, if one replaces it -- is written with
+ * every arena's RecommendedPlayers set to the number and MaxPlayers raised to
+ * it where lower, into the cache folder, and laid over the game first
+ * (RECOMP_MODS). Nothing of the game's is changed; 0 or no setting leaves the
+ * game's own numbers. 16 was tested: the lobby lists eight, the rest join as
+ * the match starts. */
+static void stg_fighters(const char *cache_dir)
+{
+    char ini[MAX_PATH], val[16], src[MAX_PATH], dir[MAX_PATH], out[MAX_PATH], *slash;
+    const char *env = getenv("STG_FIGHTERS"), *mods = getenv("RECOMP_MODS");
+    FILE *in, *fo;
+    char line[1024];
+    int n, lines = 0;
+
+    if (env && *env)
+        n = atoi(env);
+    else {
+        const char *v = getenv("RECOMP_INI");
+        if (v && *v)
+            snprintf(ini, sizeof ini, "%s", v);
+        else {
+            GetModuleFileNameA(NULL, ini, MAX_PATH);
+            if ((slash = strrchr(ini, '\\')) != NULL)
+                *slash = 0;
+            strncat(ini, "\\swordstoagunfight2.ini", sizeof ini - strlen(ini) - 1);
+        }
+        GetPrivateProfileStringA("game", "fighters", "0", val, sizeof val, ini);
+        n = atoi(val);
+    }
+    if (n <= 0 || !cache_dir || !s_game_dir[0])
+        return;
+    if (n < 2) n = 2;
+    if (n > 16) n = 16;
+
+    /* the file the game would read: the first mod's that has one, else the game's */
+    snprintf(src, sizeof src, "%s\\System\\Gametypes.ini", s_game_dir);
+    if (mods && *mods) {
+        const char *m = mods;
+        while (*m) {
+            const char *end = strchr(m, ';');
+            size_t len = end ? (size_t)(end - m) : strlen(m);
+            char p[MAX_PATH];
+            DWORD a;
+            snprintf(p, sizeof p, "%.*s\\System\\Gametypes.ini", (int)len, m);
+            a = GetFileAttributesA(p);
+            if (len && a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) {
+                snprintf(src, sizeof src, "%s", p);
+                break;
+            }
+            if (!end)
+                break;
+            m = end + 1;
+        }
+    }
+    snprintf(dir, sizeof dir, "%s\\fighters", cache_dir);
+    CreateDirectoryA(cache_dir, NULL);
+    CreateDirectoryA(dir, NULL);
+    snprintf(out, sizeof out, "%s\\System", dir);
+    CreateDirectoryA(out, NULL);
+    snprintf(out, sizeof out, "%s\\System\\Gametypes.ini", dir);
+    if (fopen_s(&in, src, "rb") || !in) {
+        fprintf(stderr, "[BOOT] fighters: could not read %s\n", src);
+        return;
+    }
+    if (fopen_s(&fo, out, "wb") || !fo) {
+        fclose(in);
+        fprintf(stderr, "[BOOT] fighters: could not write %s\n", out);
+        return;
+    }
+    while (fgets(line, sizeof line, in)) {
+        char *rec = strstr(line, "RecommendedPlayers="), *max = strstr(line, "MaxPlayers=");
+        if (!_strnicmp(line, "LevelData=(", 11) && rec) {
+            char fixed[1024];
+            int m = max ? atoi(max + 11) : n;
+            char *after_rec = rec + 19, *after_max = max ? max + 11 : NULL;
+            while (*after_rec >= '0' && *after_rec <= '9') after_rec++;
+            if (after_max)
+                while (*after_max >= '0' && *after_max <= '9') after_max++;
+            if (max && max > rec) {
+                snprintf(fixed, sizeof fixed, "%.*s%d%.*s%d%s", (int)(rec + 19 - line), line, n,
+                         (int)(max + 11 - after_rec), after_rec, m > n ? m : n, after_max);
+            } else {
+                snprintf(fixed, sizeof fixed, "%.*s%d%s", (int)(rec + 19 - line), line, n, after_rec);
+            }
+            fputs(fixed, fo);
+            lines++;
+        } else {
+            fputs(line, fo);
+        }
+    }
+    fclose(in);
+    fclose(fo);
+    {
+        char list[2048];
+        snprintf(list, sizeof list, "%s%s%s", dir, mods && *mods ? ";" : "", mods ? mods : "");
+        _putenv_s("RECOMP_MODS", list);
+    }
+    fprintf(stderr, "[BOOT] fighters: %d per match (%d arenas)\n", n, lines);
+}
+
 static void stg_portable_saves(const char *old_dir)
 {
     char exe_dir[MAX_PATH], ini[MAX_PATH], want[MAX_PATH], dir[MAX_PATH];
@@ -787,6 +891,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         }
         stg_portable_saves(save_dir);
         stg_mods();
+        stg_fighters(save_dir);
         xbox_path_init(YOUR_GAME_DIR, save_dir);
     }
 
