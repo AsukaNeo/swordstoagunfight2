@@ -26910,7 +26910,7 @@ index 3fafbe7..fdcb08d 100644
  endif()
 diff --git a/src/video/fb_about.c b/src/video/fb_about.c
 new file mode 100644
-index 0000000..e4d473f
+index 0000000..eca58e4
 --- /dev/null
 +++ b/src/video/fb_about.c
 @@ -0,0 +1,188 @@
@@ -26957,7 +26957,7 @@ index 0000000..e4d473f
 +    { "AgesGTOffline",  "AgesGT Offline",  "Sega GT Online",                   "agesgt-offline" },
 +    { "TitaniumLegion", "Titanium Legion", "Steel Battalion (pre-alpha)",      "titanium-legion" },
 +    { "IronWing",       "IronWing",        "GunValkyrie (beta)",               "ironwing" },
-+    { "SwordsToAGunfight2", "Swords to a Gunfight 2", "arena shooter (beta)",  "swordstoagunfight2" },
++    { "SwordsToAGunfight2", "Swords to a Gunfight 2", "Unreal Championship 2 (beta)", "swordstoagunfight2" },
 +};
 +#define NPORTS ((int)(sizeof s_ports / sizeof s_ports[0]))
 +

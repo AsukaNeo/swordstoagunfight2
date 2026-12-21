@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <b>A recompilation of a 2005 Xbox arena shooter, running natively on Windows.</b><br>
+  <b>A recompilation of <i>Unreal Championship 2: The Liandri Conflict</i> for the original Xbox, running natively on Windows.</b><br>
   You bring your own copy of the game.
 </p>
 
@@ -35,9 +35,10 @@
 
 ## About
 
-**Swords to a Gunfight 2** turns an original Xbox arena shooter's own code into
-C and compiles it for a modern PC, so it runs natively, with no emulator, at
-higher resolutions. Nothing from the game is included here: it runs only with
+*Unreal Championship 2: The Liandri Conflict* (2005) is the Xbox's arena shooter of
+swords, guns and adrenaline moves. **Swords to a Gunfight 2** turns the game's own
+Xbox code into C and compiles it for a modern PC, so it runs natively, with no
+emulator, at higher resolutions. Nothing from the game is included here: it runs only with
 your own copy, which it checks at start-up (see
 [Getting started](#getting-started)).
 
@@ -77,8 +78,8 @@ graphics cards are very welcome.
 
 **What you need:**
 
-- Your own copy of the game, as a disc image (`.iso`) or its files
-  (`default.xbe` and the rest of the disc). Only one release works, because
+- *Unreal Championship 2: The Liandri Conflict* for the original Xbox, as a disc image (`.iso`)
+  or its files (`default.xbe` and the rest of the disc). Only one release works, because
   Swords to a Gunfight 2 is built from its exact program; check yours against
   the table below
 - 64-bit Windows 10 or 11 and a graphics card that does Direct3D 11
@@ -231,3 +232,22 @@ If you'd like to support this and the other ports, you can buy me a coffee on
 ## AI assistance
 
 AI (**Claude Opus 5.5**) was used as a development assistant for the intensely time-consuming recompilation work, to make this project a reality sooner. Human-made decompilation projects are the gold standard. View the use of AI in this project in whatever way feels most appropriate to you.
+
+## Legal
+
+Swords to a Gunfight 2 is an unofficial, free fan project. It isn't affiliated
+with, endorsed by or sponsored by Epic Games, Midway or Microsoft. *Unreal
+Championship 2: The Liandri Conflict* and Xbox belong to their owners and are
+named only to say what this works with. No logo, box art or other artwork from
+the game is used; the Swords to a Gunfight 2 logo was made for this project.
+
+**This repo** holds no game code, data or assets: only original source, scripts
+and a patch against xboxrecomp.
+
+**The download** holds the program, which contains code translated from the
+game's executable, and no textures, models, sound, music, movies, levels or disc
+files. It does nothing without your own copy of the game, which it checks at
+every start. Please don't ask for game files or disc images, and don't share them.
+
+The MIT licence ([LICENSE](LICENSE), [NOTICE](NOTICE)) covers this project's own
+code. The software comes as is, without warranty of any kind.

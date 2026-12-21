@@ -1,5 +1,6 @@
 SWORDS TO A GUNFIGHT 2 {version}
-A recompilation of a 2005 Xbox arena shooter, running natively on Windows.
+A recompilation of Unreal Championship 2: The Liandri Conflict for the
+original Xbox, running natively on Windows.
 https://github.com/AsukaNeo/swordstoagunfight2
 
 This is a BETA. Matches play from the menus to the scoreboard with sound, but
@@ -8,7 +9,8 @@ report it at https://github.com/AsukaNeo/swordstoagunfight2/issues with
 xbox_kernel.log from this folder. Never attach game files.
 
 WHAT YOU NEED
-  - Your own copy of the game for the original Xbox: its disc image (.iso)
+  - Your own copy of Unreal Championship 2: The Liandri Conflict for the
+    original Xbox: its disc image (.iso)
     or its files (default.xbe and the rest of the disc). Only one release
     works: title ID 4D570021 version 1 (USA / Europe), default.xbe SHA-1
     1f6e3417b6a912b5d3503593fd54d9b7a92c4bd0. Nothing from the game is
@@ -49,8 +51,8 @@ SETTINGS AND SAVES
 
 LEGAL
   Swords to a Gunfight 2 is MIT-licensed open source (see the licenses
-  folder). It is an independent fan project, not affiliated with the game's
-  developer or publisher, or with Microsoft. It contains no game data and
+  folder). It is an independent fan project, not affiliated with Epic Games,
+  Midway or Microsoft; the game and Xbox belong to their owners. It contains no game data and
   works only with your own copy. Parts of the xboxrecomp toolkit compiled
   into it are LGPL-2.1 (from xemu); their source is available at
   https://github.com/sp00nznet/xboxrecomp and this project's patch at
