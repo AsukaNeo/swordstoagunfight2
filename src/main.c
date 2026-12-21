@@ -166,6 +166,11 @@ static void stg_default_env(void)
         /* RECOMP_B8_TARGETS (shadow-map fill quads drawn as 8-bit) is left
          * off: with the JUMPs followed it restored the back buffers as 8-bit
          * on another map. Some fill quads still arrive without their format. */
+        /* Shadow maps: 256x256 8-bit targets drawn on the GPU and read back
+         * there as luminance. The CPU rasteriser drawing them was half of
+         * the game's CPU time; 76-112 fps in a match at a 120 Hz vblank
+         * against 47-86 (2026-12-21). */
+        { "RECOMP_GPU_8BIT",        "1" },
         { "RECOMP_FB_WINDOW",       "1" },
         { "RECOMP_PRESENT_ON_CLEAR","1" },
         /* Address space above RAM, tracked page by page. The engine's

@@ -7495,10 +7495,10 @@ index 0000000..69f2a53
 +#endif
 diff --git a/src/kernel/nv2a_gpu_d3d11.cpp b/src/kernel/nv2a_gpu_d3d11.cpp
 new file mode 100644
-index 0000000..5d09126
+index 0000000..c134c60
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu_d3d11.cpp
-@@ -0,0 +1,4771 @@
+@@ -0,0 +1,4806 @@
 +#include "nv2a_gpu.h"
 +#include <d3d11.h>
 +#include <d3d11_1.h>
@@ -7844,8 +7844,11 @@ index 0000000..5d09126
 +    bool dirty, needs_refresh, snapshot_valid;
 +    /* A 16-bit colour target: it exists only on the GPU, as X8R8G8B8 (a 16-bit
 +     * format has no alpha to read either). Guest RAM is never read or written
-+     * for it; textures over its memory sample it directly. */
++     * for it; textures over its memory sample it directly. An 8-bit (B8)
++     * target is GPU-only too (RECOMP_GPU_8BIT): its value is the blue
++     * channel, and a luminance texture over it reads that (bpp below). */
 +    bool gpu_only;
++    uint8_t bpp;
 +    bool clear_value_valid;
 +    uint32_t clear_value;
 +    uint64_t last_used, content_serial, alias_copy_serial;
@@ -8939,12 +8942,13 @@ index 0000000..5d09126
 +    D3D11_TEXTURE2D_DESC description = {};
 +    description.Width = extent.width * render_scale(); description.Height = extent.height * render_scale();
 +    description.MipLevels = description.ArraySize = 1;
-+    bool gpu_only = state.bytes_per_pixel == 2;
++    bool gpu_only = state.bytes_per_pixel == 2 || state.bytes_per_pixel == 1;
 +    description.Format = gpu_only ? DXGI_FORMAT_B8G8R8X8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM; description.SampleDesc.Count = 1;
 +    description.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
 +    Surface surface = {};
 +    surface.memory = state.color; surface.width = extent.width; surface.height = extent.height; surface.pitch = state.pitch;
 +    surface.gpu_only = gpu_only;
++    surface.bpp = (uint8_t)state.bytes_per_pixel;
 +    if (gpu_only) preserve = false;
 +    if (gpu_only && g16_on())            /* [g16d] */
 +        std::fprintf(stderr, "[GPU16-NEW] target va %08X %ux%u pitch %u\n",
@@ -10116,6 +10120,10 @@ index 0000000..5d09126
 +        /* A 16-bit surface's clear value is the packed pixel, not A8R8G8B8. */
 +        uint32_t r = (color >> 11) & 31u, g = (color >> 5) & 63u, b = color & 31u;
 +        color = 0xFF000000u | (r * 255 / 31) << 16 | (g * 255 / 63) << 8 | (b * 255 / 31);
++    } else if (state->bytes_per_pixel == 1) {
++        /* B8: the byte, in all three channels (luminance reads blue). */
++        uint32_t v = color & 0xFFu;
++        color = 0xFF000000u | v << 16 | v << 8 | v;
 +    }
 +    bool clear_color = (flags & 0xF0u) != 0;
 +    bool clear_depth = (flags & 1u) != 0;
@@ -10126,7 +10134,7 @@ index 0000000..5d09126
 +        state->clip_x || state->clip_y || state->clip_width != state->width || state->clip_height != state->height)
 +        return cpu_path();
 +    if (clear_color && ((flags & 0xF0u) != 0xF0u || !state->color ||
-+        (state->bytes_per_pixel != 4 && state->bytes_per_pixel != 2) ||
++        (state->bytes_per_pixel != 4 && state->bytes_per_pixel != 2 && state->bytes_per_pixel != 1) ||
 +        state->pitch < state->width * state->bytes_per_pixel)) return cpu_path();
 +    if ((flags & 3u) && (!state->depth || (state->depth_format != 1 && state->depth_format != 2) ||
 +        (state->control0 & 0x1000u) || state->depth_pitch < state->width * depth_bytes)) return cpu_path();
@@ -10364,13 +10372,31 @@ index 0000000..5d09126
 +    ComPtr<ID3D11ShaderResourceView> view;
 +};
 +
++/* The bytes per pixel of the GPU-only target get_gpu_only_texture last
++ * returned, 0 when it returned none: an 8-bit one needs its blue channel
++ * spread for a luminance read (texture flag 64). */
++static uint32_t gpu_only_bpp;
++
++/* Guest address of a pointer into guest RAM, with the 0x80000000 mirror of
++ * physical memory folded down: a title can draw to 0x00875000 and read the
++ * result as a texture at 0x80875000 (Swords to a Gunfight 2's shadow maps). */
++static uintptr_t guest_physical(const uint8_t *p)
++{
++    uintptr_t off = (uintptr_t)p - (uintptr_t)xbox_GetMemoryOffset();
++    if (off >= 0x80000000u && off < 0x88000000u) off -= 0x80000000u;
++    return off;
++}
++
 +static ID3D11ShaderResourceView *get_gpu_only_texture(const Nv2aGpuTexture &binding, const Surface &destination)
 +{
 +    static std::vector<GpuOnlyCube> cubes;
++    gpu_only_bpp = 0;
 +    auto find = [&](const uint8_t *memory) -> Surface * {
++        uintptr_t want = guest_physical(memory);
 +        for (auto &surface : surfaces) {
 +            gpu_timing.surface_scan_iters++;
-+            if (surface.gpu_only && surface.memory == memory && surface.width == binding.width && surface.height == binding.height)
++            if (surface.gpu_only && surface.width == binding.width && surface.height == binding.height &&
++                (surface.memory == memory || guest_physical(surface.memory) == want))
 +                return &surface;
 +        }
 +        return nullptr;
@@ -10408,6 +10434,7 @@ index 0000000..5d09126
 +    }
 +    if (!first) return nullptr;
 +    first->last_used = ++surface_use_serial;
++    gpu_only_bpp = first->bpp;
 +    gpu16_dump(*first);                                          /* [g16d] */
 +    if (!binding.cube) return first == &destination ? get_feedback_texture(destination) : first->view.Get();
 +    GpuOnlyCube *cube = nullptr;
@@ -11601,7 +11628,7 @@ index 0000000..5d09126
 +        return quiet_refusal("no batch or too many vertices", state, count);
 +    if (!state->color || !state->width || !state->height || state->width > 4096 || state->height > 4096)
 +        return quiet_refusal("no colour target or bad size", state, count);
-+    if ((state->bytes_per_pixel != 4 && state->bytes_per_pixel != 2) ||
++    if ((state->bytes_per_pixel != 4 && state->bytes_per_pixel != 2 && state->bytes_per_pixel != 1) ||
 +        state->pitch < state->width * state->bytes_per_pixel)
 +        return quiet_refusal("colour target not 16 or 32-bit", state, count);
 +    if ((state->combiners.control & 255u) > 8 || !initialize_pipeline())
@@ -12023,8 +12050,16 @@ index 0000000..5d09126
 +            if ((mode == 1 || mode == 2) && vertices[vertex].texture[stage][3] == 0) return reject("zero projective texture coordinate");
 +        }
 +        if (!binding.source_bytes) return reject("missing texture data");
++        gpu_only_bpp = 0;
 +        views[stage] = get_texture(binding, *surface, ui_factor, mip_cut);
 +        if (!views[stage]) return reject("texture upload or resource alias");
++        /* An 8-bit target read back: luminance formats take its blue channel
++         * as L in R, G and B, alpha 1. Anything else would read it wrong. */
++        bool spread_blue = false;
++        if (gpu_only_bpp == 1) {
++            if (binding.format == 0x00 || binding.format == 0x13) spread_blue = true;
++            else return reject("8-bit target read as a non-luminance texture");
++        }
 +        if (!make_sampler(binding, samplers[stage])) {
 +            static unsigned sampler_shown;
 +            if (sampler_shown++ < 8)
@@ -12042,7 +12077,7 @@ index 0000000..5d09126
 +        constants.texture_info[stage][3] = (float)((binding.format == 0x1E ? 1u : 0u) | (binding.cube ? 2u : 0u) |
 +            (binding.address_u == 5 ? 4u : 0u) | (binding.address_v == 5 ? 8u : 0u) |
 +            (binding.control0_valid && (binding.control0 & 4u) ? 16u : 0u) |
-+            (binding.address_w == 5 ? 32u : 0u));
++            (binding.address_w == 5 ? 32u : 0u) | (spread_blue ? 64u : 0u));
 +        if (sign_mask) signed_texture_stages++;
 +        switch (binding.format) {
 +        case 0x01: case 0x16: case 0x17: case 0x1A: case 0x1B: case 0x20: case 0x28: case 0x29:
@@ -12273,10 +12308,10 @@ index 0000000..5d09126
 \ No newline at end of file
 diff --git a/src/kernel/nv2a_gpu_shader.h b/src/kernel/nv2a_gpu_shader.h
 new file mode 100644
-index 0000000..9bfef71
+index 0000000..546518c
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu_shader.h
-@@ -0,0 +1,564 @@
+@@ -0,0 +1,565 @@
 +#ifndef NV2A_GPU_SHADER_H
 +#define NV2A_GPU_SHADER_H
 +
@@ -12793,6 +12828,7 @@ index 0000000..9bfef71
 +   }
 +  }
 +    if(textureFlags&1)value.a=1;
++    if(textureFlags&64)value=float4(value.bbb,1);
 +    value=texture_color_sign(value,TEXTURE_SIGN(stage));
 +    if(mode==7) {
 +     uint sourceStage=stage==1?0:(textureControl.x>>(stage*4+8))&15;
@@ -12843,7 +12879,7 @@ index 0000000..9bfef71
 +#endif
 \ No newline at end of file
 diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
-index fa82d87..558c347 100644
+index fa82d87..0a99f74 100644
 --- a/src/kernel/nv2a_pb_exec.c
 +++ b/src/kernel/nv2a_pb_exec.c
 @@ -32,12 +32,6 @@
@@ -15742,7 +15778,7 @@ index fa82d87..558c347 100644
          break;
      case NV_PRIM_TRIANGLE_FAN:
      case NV_PRIM_POLYGON:
-@@ -3745,14 +3899,1912 @@ static void raster_batch_program(void)
+@@ -3745,14 +3899,1985 @@ static void raster_batch_program(void)
              raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+3]);
              raster_xf_clipped(&s_xf[i], &s_xf[i+3], &s_xf[i+2]);
          }
@@ -15893,11 +15929,26 @@ index fa82d87..558c347 100644
 +    return on;
 +}
 +
++/* RECOMP_GPU_8BIT=1: 8-bit (B8) colour surfaces go to the GPU as GPU-only
++ * targets, like RECOMP_GPU_16BIT. Swords to a Gunfight 2 draws its shadow
++ * maps into 256x256 B8 targets and reads them back only as L8 textures, on
++ * the GPU; on the CPU rasteriser they were half the game's CPU time. A title
++ * whose CPU read one back would see stale memory, so this is opt-in. */
++static int gpu_8bit_on(void)
++{
++    static int on = -1;
++    if (on < 0)
++        on = getenv("RECOMP_GPU_8BIT") != NULL;
++    return on;
++}
++
 +static int gpu_skip_16bit(void)
 +{
 +    static int every = -1;
 +    if (gpu_16bit_on() && surface_bpp() == 2)
 +        return 1;                  /* never drawn by the CPU: nothing would show it */
++    if (gpu_8bit_on() && surface_bpp() == 1)
++        return 1;
 +    if (every < 0) {
 +        const char *e = getenv("RECOMP_16BIT_EVERY");
 +        every = e ? atoi(e) : 1;
@@ -16072,7 +16123,8 @@ index fa82d87..558c347 100644
 +    st.position_scale[1] = aa_scale_y();
 +    if (param & NV097_CLEAR_COLOR_MASK) {
 +        uint32_t base = dma_resolve(s_gpu.color_offset);
-+        if (!s_gpu.color_offset || (st.bytes_per_pixel != 4 && !(st.bytes_per_pixel == 2 && gpu_16bit_on()))
++        if (!s_gpu.color_offset || (st.bytes_per_pixel != 4 && !(st.bytes_per_pixel == 2 && gpu_16bit_on())
++                                    && !(st.bytes_per_pixel == 1 && gpu_8bit_on()))
 +            || x1 > s_gpu.pitch / st.bytes_per_pixel
 +            || surface_write_refused(base, y1 * s_gpu.pitch, "clear"))
 +            goto cpu;
@@ -16194,6 +16246,62 @@ index fa82d87..558c347 100644
 +}
 +
 +/* Stage `stage` as the back end wants it. 0 = the batch goes to the CPU. */
++static int gpu_8bit_on(void);
++/* [g8l] RECOMP_G8_LOG: 8-bit colour targets (draw setups) and the textures
++ * bound from inside them, once per distinct case. Diagnostic only. */
++static struct { uint32_t off, bytes; } s_g8t[16];
++static int g8_log_on(void)
++{
++    static int on = -1;
++    if (on < 0) on = getenv("RECOMP_G8_LOG") != NULL;
++    return on;
++}
++static void g8_note_draw(void)
++{
++    static uint64_t seen[64]; static int n;
++    uint64_t key; int i;
++    uint32_t bytes = s_gpu.pitch * (s_gpu.clip_y + s_gpu.clip_h);
++    if (!g8_log_on()) return;
++    for (i = 0; i < 16; i++)
++        if (s_g8t[i].off == s_gpu.color_offset || !s_g8t[i].off) {
++            s_g8t[i].off = s_gpu.color_offset;
++            if (bytes > s_g8t[i].bytes) s_g8t[i].bytes = bytes;
++            break;
++        }
++    key = (uint64_t)s_gpu.color_offset << 32 ^ (uint64_t)s_gpu.blend_enable << 31 ^ (uint64_t)s_gpu.blend_sfactor << 20
++        ^ (uint64_t)s_gpu.blend_dfactor << 8 ^ s_gpu.blend_equation ^ (uint64_t)s_gpu.color_mask << 40 ^ s_gpu.format * 7919u;
++    for (i = 0; i < n; i++) if (seen[i] == key) return;
++    if (n < 64) seen[n++] = key; else return;
++    fprintf(stderr, "[G8] draw: target %08X fmt %X pitch %u clip %u,%u %ux%u zeta %08X blend %u %X/%X eq %X mask %08X flip %u\n",
++            s_gpu.color_offset, s_gpu.format, s_gpu.pitch, s_gpu.clip_x, s_gpu.clip_y, s_gpu.clip_w, s_gpu.clip_h,
++            s_gpu.zeta_offset, s_gpu.blend_enable, s_gpu.blend_sfactor, s_gpu.blend_dfactor, s_gpu.blend_equation,
++            s_gpu.color_mask, s_gpu.flips);
++}
++static void g8_note_bind(uint32_t stage, uint32_t mode, const Texture *t)
++{
++    static uint64_t seen[64]; static int n;
++    uint64_t key; int i;
++    if (!g8_log_on()) return;
++    if (!(t->offset >= 0x00800000u && t->offset < 0x00880000u) && !(t->color == 0x00 || t->color == 0x19 || t->color == 0x1B || t->color == 0x13 || t->color == 0x0B)) return;
++    key = (uint64_t)t->offset << 32 ^ (uint64_t)t->color << 24 ^ (uint64_t)t->width << 12 ^ t->height ^ (uint64_t)mode << 56 ^ (uint64_t)stage << 60;
++    for (i = 0; i < n; i++) if (seen[i] == key) return;
++    if (n < 64) seen[n++] = key; else return;
++    fprintf(stderr, "[G8] bind: stage %u mode %u tex %08X fmt %02X %ux%u pitch %u levels %u swizzled %d\n",
++            stage, mode, t->offset, t->color, t->width, t->height, t->pitch, t->levels, d3d8_format_is_swizzled(t->color));
++    if (t->color == 0x13 && t->width == 256 && t->height == 256 && !gpu_8bit_on() && getenv("RECOMP_G8_DUMP")) {
++        static int dumped;
++        char name[600]; FILE *f;
++        if (dumped++ < 6) {
++            snprintf(name, sizeof name, "%s%08X.pgm", getenv("RECOMP_G8_DUMP"), t->offset);
++            if ((f = fopen(name, "wb")) != NULL) {
++                fprintf(f, "P5 256 256 255\n");
++                fwrite((const uint8_t *)xbox_GetMemoryOffset() + t->offset, 1, 65536, f);
++                fclose(f);
++            }
++        }
++    }
++}
++
 +static int gpu_bind_texture(uint32_t stage, uint32_t mode, Nv2aGpuTexture *b)
 +{
 +    const Texture *t = &s_gpu.texs[stage];
@@ -16206,6 +16314,7 @@ index fa82d87..558c347 100644
 +    b->control0 = s_reg[r + 3];
 +    b->control0_valid = 1;
 +    b->filter = t->filter;
++    if (t->valid) g8_note_bind(stage, mode, t);
 +    if (!nv2a_gpu_texture_mode_samples(mode))
 +        return 1;
 +    if (!nv2a_gpu_texture_enabled(b) || !t->valid) {
@@ -16867,7 +16976,7 @@ index fa82d87..558c347 100644
 +    }
 +    if (!s_gpu.rc_seen)
 +        return gpu_reject("combiners not programmed yet");
-+    if (surface_bpp() != 4 && !(surface_bpp() == 2 && gpu_16bit_on()))
++    if (surface_bpp() != 4 && !(surface_bpp() == 2 && gpu_16bit_on()) && !(surface_bpp() == 1 && gpu_8bit_on()))
 +        return gpu_reject("16-bit colour surface");
 +    if (!s_gpu.clip_w || !s_gpu.clip_h || !s_gpu.color_offset || !surface_begin_batch(mem))
 +        return gpu_reject("no usable colour surface");
@@ -17662,7 +17771,7 @@ index fa82d87..558c347 100644
  }
  
  static void raster_batch(void)
-@@ -3761,14 +5813,148 @@ static void raster_batch(void)
+@@ -3761,14 +5886,149 @@ static void raster_batch(void)
      uint32_t before = s_gpu.tris_drawn;
      int textured = 0;
  
@@ -17702,6 +17811,7 @@ index fa82d87..558c347 100644
 +        if (gpu_skip_16bit())
 +            return;
 +        s_gpu_stat.fallbacks++;
++        if (surface_bpp() == 1) g8_note_draw();
 +        gpu_before_cpu_16bit();
 +        /* The CPU is about to write this colour surface in guest RAM. A GPU
 +         * texture made from those bytes was checked against them once this
@@ -17816,7 +17926,7 @@ index fa82d87..558c347 100644
          return;
      }
  
-@@ -3787,6 +5973,7 @@ static void raster_batch(void)
+@@ -3787,6 +6047,7 @@ static void raster_batch(void)
          }
      }
  
@@ -17824,7 +17934,7 @@ index fa82d87..558c347 100644
      switch (s_gpu.prim) {
      case NV_PRIM_TRIANGLES:
          for (i = 0; i + 2 < s_gpu.idx_count; i += 3)
-@@ -3794,14 +5981,9 @@ static void raster_batch(void)
+@@ -3794,14 +6055,9 @@ static void raster_batch(void)
                             vertex_color(s_gpu.idx[i]));
          break;
      case NV_PRIM_TRIANGLE_STRIP:
@@ -17842,7 +17952,7 @@ index fa82d87..558c347 100644
          break;
      case NV_PRIM_TRIANGLE_FAN:
      case NV_PRIM_POLYGON:
-@@ -3831,8 +6013,24 @@ static void raster_batch(void)
+@@ -3831,8 +6087,24 @@ static void raster_batch(void)
                             vertex_color(s_gpu.idx[i]));
          }
          break;
@@ -17868,7 +17978,7 @@ index fa82d87..558c347 100644
      }
      if (backend_draws())
          backend_flush(textured);
-@@ -3880,32 +6078,65 @@ static void frame_trace_flip(void)
+@@ -3880,32 +6152,65 @@ static void frame_trace_flip(void)
              s_ftrace = 0;
          return;
      }
@@ -17945,7 +18055,7 @@ index fa82d87..558c347 100644
  static void draw_primitive(void)
  {
      float v[4];
-@@ -3937,11 +6168,55 @@ static void draw_primitive(void)
+@@ -3937,11 +6242,55 @@ static void draw_primitive(void)
      {
          uint32_t t0 = s_gpu.tris_drawn;
          uint64_t p0 = s_gpu.pixels;
@@ -18003,7 +18113,7 @@ index fa82d87..558c347 100644
                      (s_gpu.xf_mode & 3) == 2 ? "PRG" : "FIX", s_gpu.prim,
                      s_gpu.idx_count, s_gpu.color_offset, s_gpu.clip_w,
                      s_gpu.clip_h, s_gpu.clip_x, s_gpu.clip_y, s_gpu.pitch,
-@@ -3951,7 +6226,157 @@ static void draw_primitive(void)
+@@ -3951,7 +6300,157 @@ static void draw_primitive(void)
                      s_gpu.blend_dfactor, s_gpu.blend_equation,
                      s_gpu.depth_test, s_gpu.depth_func, s_gpu.depth_mask,
                      s_gpu.tris_drawn - t0,
@@ -18162,7 +18272,7 @@ index fa82d87..558c347 100644
              if ((s_gpu.xf_mode & 3) == 2 && s_xf)
                  fprintf(stderr, "[FTRACE]     v0 %g %g %g %g  v1 %g %g  v2 %g %g%c",
                          s_xf[0].pos[0], s_xf[0].pos[1], s_xf[0].pos[2],
-@@ -3986,7 +6411,9 @@ static void draw_primitive(void)
+@@ -3986,7 +6485,9 @@ static void draw_primitive(void)
          }
      }
  
@@ -18173,7 +18283,7 @@ index fa82d87..558c347 100644
          static int shown;
          if (shown++ < 6) {
              fprintf(stderr, "  [GPU] prim %u, %u indices, pos attr:"
-@@ -4296,6 +6723,65 @@ static int imm_vertex_method(uint32_t method, uint32_t param)
+@@ -4296,6 +6797,65 @@ static int imm_vertex_method(uint32_t method, uint32_t param)
      }
      return 0;
  }
@@ -18239,7 +18349,7 @@ index fa82d87..558c347 100644
  /* The texture stage registers, all four stages. Stage i's registers are
   * 0x1B00 + 0x40*i onwards; only stage 0 used to be decoded, which was
   * enough for menus drawn one texture at a time and not for a 3D frame that
-@@ -4315,7 +6801,6 @@ static void tex_stage_method(uint32_t method, uint32_t param)
+@@ -4315,7 +6875,6 @@ static void tex_stage_method(uint32_t method, uint32_t param)
      case NV097_SET_TEXTURE_FORMAT:
          t->color = (param >> 8) & 0xFF;
          t->cube = (param >> 2) & 1;
@@ -18247,7 +18357,7 @@ index fa82d87..558c347 100644
          t->levels = (param >> 16) & 0xF;
          /* A swizzled texture carries its own dimensions here, as log2 in
           * BASE_SIZE_U/V. It has to: IMAGE_RECT describes a linear image, and
-@@ -4324,14 +6809,16 @@ static void tex_stage_method(uint32_t method, uint32_t param)
+@@ -4324,14 +6883,16 @@ static void tex_stage_method(uint32_t method, uint32_t param)
              t->width  = 1u << ((param >> 20) & 0xF);
              t->height = 1u << ((param >> 24) & 0xF);
          }
@@ -18266,7 +18376,7 @@ index fa82d87..558c347 100644
          t->addr_u =  param        & 0xF;
          t->addr_v = (param >>  8) & 0xF;
          break;
-@@ -4345,186 +6832,55 @@ static void tex_stage_method(uint32_t method, uint32_t param)
+@@ -4345,186 +6906,55 @@ static void tex_stage_method(uint32_t method, uint32_t param)
      case 0x1B14:                                  /* SET_TEXTURE_FILTER */
          t->filter = param;
          break;
@@ -18486,7 +18596,7 @@ index fa82d87..558c347 100644
          s_gpu.aa_sx = s_gpu.aa_sy = 1.0f;
          /* Stencil state as the hardware resets it: GL_ALWAYS, masks 0xFF,
           * GL_KEEP, until the title says otherwise. */
-@@ -4540,12 +6896,26 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4540,12 +6970,26 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          s_gpu.min_x = s_gpu.min_y = 1e30f;
          s_gpu.max_x = s_gpu.max_y = -1e30f;
      }
@@ -18515,7 +18625,7 @@ index fa82d87..558c347 100644
          static int shown[8];
          int slot = -1;
          switch (method) {
-@@ -4563,6 +6933,15 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4563,6 +7007,15 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                      subch, method, param);
      }
  
@@ -18531,7 +18641,7 @@ index fa82d87..558c347 100644
      if (s_ftrace == 2) {
          /* RECOMP_FRAME_TRACE_METHODS: every method of the traced frame,
           * less the bulk (vertex data, program and constant uploads). */
-@@ -4607,7 +6986,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4607,7 +7060,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
  
          if (!r)
              return;
@@ -18540,7 +18650,7 @@ index fa82d87..558c347 100644
              uint32_t va = xbox_Nv2aFenceWordVa();
  
              if (va) {
-@@ -4619,6 +6998,17 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4619,6 +7072,17 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          *r = param;
          return;
      }
@@ -18558,7 +18668,7 @@ index fa82d87..558c347 100644
      if (subch != 0) {                      /* 3D class lives on subchannel 0 */
          note_unhandled(method, param);
          return;
-@@ -4634,29 +7024,47 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4634,29 +7098,47 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          break;
      case NV097_SET_SURFACE_FORMAT:
          s_gpu.format = param;
@@ -18614,7 +18724,7 @@ index fa82d87..558c347 100644
          break;
      case NV097_SET_BLEND_EQUATION:
          s_gpu.blend_equation = param;
-@@ -4688,6 +7096,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4688,6 +7170,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      case 0x09C4: memcpy(&s_gpu.fog_param[1], &param, 4); break;
      case 0x17C8:                                  /* CLEAR_REPORT_VALUE */
          s_gpu.zpass_count = 0;
@@ -18622,7 +18732,7 @@ index fa82d87..558c347 100644
          break;
      case 0x17CC:                                  /* SET_ZPASS_PIXEL_COUNT_ENABLE */
          s_gpu.zpass_enable = param;
-@@ -4703,9 +7112,41 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4703,9 +7186,41 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
          uint32_t at = dma_resolve(param & 0x00FFFFFFu);
          uint64_t stamp = (uint64_t)s_gpu.reports++ * 1000u;
@@ -18667,7 +18777,7 @@ index fa82d87..558c347 100644
          break;
      }
      case NV097_SET_BLEND_COLOR:
-@@ -4718,11 +7159,42 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4718,11 +7233,42 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          s_gpu.blend_dfactor = param;
          break;
      case NV097_CLEAR_SURFACE:
@@ -18710,7 +18820,7 @@ index fa82d87..558c347 100644
          if (param & 0x01)                         /* Z */
              zbuf_clear();
          break;
-@@ -4737,6 +7209,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4737,6 +7283,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              /* Three ways a batch can have arrived, and only one is in use at
               * a time: vertices completed by SET_VERTEX4F, a payload written
               * with INLINE_ARRAY, or indices into the title's own arrays. */
@@ -18718,7 +18828,7 @@ index fa82d87..558c347 100644
              if (s_gpu.imm_count)
                  draw_immediate();
              else if (s_gpu.inline_count)
-@@ -4778,6 +7251,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4778,6 +7325,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
  
      case NV097_ARRAY_ELEMENT16:
          /* Two 16-bit indices per parameter word. */
@@ -18730,7 +18840,7 @@ index fa82d87..558c347 100644
          if (s_gpu.prim && s_gpu.idx_count + 2 <= NV_MAX_INDICES) {
              s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(param & 0xFFFF);
              s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(param >> 16);
-@@ -4788,25 +7266,6 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4788,25 +7340,6 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          if (s_gpu.prim && s_gpu.idx_count < NV_MAX_INDICES)
              s_gpu.idx[s_gpu.idx_count++] = param;
          break;
@@ -18756,7 +18866,7 @@ index fa82d87..558c347 100644
  
      case NV097_SET_FLIP_READ:
          if (s_ftrace == 2)
-@@ -4829,31 +7288,43 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4829,31 +7362,43 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                           ? (s_gpu.flip_write + 1) % s_gpu.flip_modulo
                           : s_gpu.flip_write + 1;
          s_gpu.flips++;
@@ -18816,7 +18926,7 @@ index fa82d87..558c347 100644
          /* Hand the window a copy of the frame just finished.
           *
           * The buffer the title has finished is the one the last batch drew
-@@ -4875,6 +7346,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4875,6 +7420,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              uint32_t pitch = s_gpu.drawn_offset ? s_gpu.drawn_pitch
                                                  : s_gpu.pitch;
              if (done) {
@@ -18825,7 +18935,7 @@ index fa82d87..558c347 100644
                  xbox_FramebufferWindowSet(dma_resolve(done), pitch);
                  xbox_FramebufferWindowSetAA(s_gpu.aa_sy > 1.5f ? 2 : 1);
                  xbox_FramebufferWindowPresent(dma_resolve(done), pitch);
-@@ -4897,15 +7370,26 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4897,15 +7444,26 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                      if (f) { fclose(f); on = 1; }
                  }
                  s_flip_dumping = on;
@@ -18854,7 +18964,7 @@ index fa82d87..558c347 100644
              static unsigned n;
              if (n++ < 8) {
                  fprintf(stderr, "  [GPU] flip %u: read=%u write=%u\n",
-@@ -4913,21 +7397,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4913,21 +7471,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                  fflush(stderr);
              }
          }
@@ -18877,7 +18987,7 @@ index fa82d87..558c347 100644
  
      /* Vertex programs and their constants: forwarded as they arrive. */
      case 0x1E94:                                  /* TRANSFORM_EXECUTION_MODE */
-@@ -4961,15 +7432,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4961,15 +7506,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      case 0x0354: s_gpu.depth_func = param; break; /* DEPTH_FUNC */
      case 0x035C: s_gpu.depth_mask = param; break; /* DEPTH_MASK */
      case 0x0214: s_gpu.zeta_offset = param; break;/* SURFACE_ZETA_OFFSET */
@@ -18895,7 +19005,7 @@ index fa82d87..558c347 100644
  
      default:
          if (method >= 0x0260 && method < 0x0280) {         /* ALPHA_ICW(i) */
-@@ -5001,25 +7467,60 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -5001,25 +7541,60 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
           * them -- so they are constants that happen to arrive by method.
           * Dropped, every vertex program put its whole batch at the origin:
           * no 3D anywhere, and a black car on the garage screen. */
@@ -18969,7 +19079,7 @@ index fa82d87..558c347 100644
              break;
          }
          if (method >= 0x0B00 && method < 0x0B80) {    /* TRANSFORM_PROGRAM(i) */
-@@ -5236,7 +7737,7 @@ void nv2a_pb_exec_report(void)
+@@ -5236,7 +7811,7 @@ void nv2a_pb_exec_report(void)
          last_flips = s_gpu.flips;
          last_ms = now;
      }
@@ -18978,7 +19088,7 @@ index fa82d87..558c347 100644
      fprintf(stderr, "[GPU] surface 0x%08X pitch %u clip %ux%u+%u+%u"
                      " clears %u | %u unhandled methods (%d distinct)\n",
              s_gpu.color_offset, s_gpu.pitch, s_gpu.clip_w, s_gpu.clip_h,
-@@ -5352,3 +7853,64 @@ void nv2a_pb_exec_report(void)
+@@ -5352,3 +7927,64 @@ void nv2a_pb_exec_report(void)
          s_unhandled_slot[(s_unhandled[i].method & 0x1FFC) / 4] = (uint16_t)(i + 1);
      fflush(stderr);
  }

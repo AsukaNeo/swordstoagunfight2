@@ -278,6 +278,20 @@ static void stg_spin_wait_hook(uint32_t va)
             last_round = now;
             if (limit > 0 && (xbox_Nv2aPbLag() <= (uint32_t)limit || xbox_IrqlAtDispatch()
                               || now - held_since > 100)) {
+                if (hist_on) {  /* time held per second, and how many holds */
+                    static LARGE_INTEGER f, t0, held_qpc;
+                    static unsigned holds, quick;
+                    LARGE_INTEGER c;
+                    QueryPerformanceCounter(&c);
+                    if (!f.QuadPart) { QueryPerformanceFrequency(&f); t0 = c; }
+                    if (now - held_since >= 1) holds++; else quick++;
+                    held_qpc.QuadPart += (LONGLONG)(now - held_since) * f.QuadPart / 1000;
+                    if (c.QuadPart - t0.QuadPart > f.QuadPart * 5) {
+                        fprintf(stderr, "[flush] last 5 s: %u flushes held >= 1 ms, %u answered at once; held %.0f ms in all\n",
+                                holds, quick, (double)held_qpc.QuadPart * 1000.0 / (double)f.QuadPart);
+                        holds = quick = 0; held_qpc.QuadPart = 0; t0 = c;
+                    }
+                }
                 holding = 0;
                 xbox_Nv2aAckKick();
                 return;
