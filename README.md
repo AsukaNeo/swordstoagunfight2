@@ -44,8 +44,17 @@ your own copy, which it checks at start-up (see
 
 ## What you get
 
+### Up to 16 fighters
+
+The console fills most arenas with 2 to 6 fighters. Here you choose: **Settings
+> Gameplay > Fighters**, from the game's own count up to **16**, you and the
+bots together, in every arena. Pick it on the title screen before you play, or
+in game (F10) and restart. The lobby lists eight; the rest drop in as the match
+starts.
+
 | | Xbox | Swords to a Gunfight 2 |
 |---|---|---|
+| Fighters per match | 2 to 6 by arena (8 at most) | **Up to 16** in every arena |
 | Resolution | 640x480 | Up to 5120x3840 |
 | Image options | None | Anisotropic filtering, sharpening, SMAA or FXAA, AMD FSR 1 upscaling, HUD upscaling |
 | Display | Your TV | Windowed or fullscreen |
@@ -139,20 +148,15 @@ the title card:
 - **PlayStation pads**: DualShock 4 and DualSense work directly, by USB or
   Bluetooth
 - **Master volume**, **Take screenshot**, **Save settings**, **Exit to Windows**
+- **Fighters** per match, up to 16 (see [Up to 16 fighters](#up-to-16-fighters))
 
 Everything is saved to `swordstoagunfight2.ini` next to the exe.
 
-**More bots.** Add this to `swordstoagunfight2.ini` for bigger matches:
-
-```ini
-[game]
-fighters=12
-```
-
-That is you and the bots together, 2 to 16, in every arena whose rules leave
-**Bots** on Auto. The lobby lists eight; the rest join as the match starts.
-Leave it out (or set 0) for the game's own numbers. Your game files aren't
-changed: an edited copy of the arena list goes into the cache folder.
+**Fighters** (Gameplay) works in every arena whose rules leave **Bots** on
+Auto, the default. Your game files aren't changed: an edited copy of the arena
+list goes into the cache folder. For a count the menu doesn't offer, put
+`fighters=` with any number from 2 to 16 under `[game]` in
+`swordstoagunfight2.ini`.
 
 ## If something goes wrong
 

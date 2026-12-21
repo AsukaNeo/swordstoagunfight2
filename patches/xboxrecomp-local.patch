@@ -27256,7 +27256,7 @@ index 0000000..273dcb8
 +#endif
 +#endif
 diff --git a/src/video/fb_present.c b/src/video/fb_present.c
-index cee70c0..6e2ac47 100644
+index cee70c0..f5ade21 100644
 --- a/src/video/fb_present.c
 +++ b/src/video/fb_present.c
 @@ -7,28 +7,92 @@
@@ -27363,7 +27363,7 @@ index cee70c0..6e2ac47 100644
  /* Which keys are down, for the pad stand-in in src/input: this window
   * records them in the shared key table (src/input/keyboard.c).
   *
-@@ -37,16 +101,31 @@
+@@ -37,16 +101,32 @@
   * drawing through GDI never sees it change. The window that has the focus
   * is the thing that receives the keys, so that is what has to remember
   * them. */
@@ -27376,6 +27376,7 @@ index cee70c0..6e2ac47 100644
 +#include "keyboard.h"
 +#include "fb_about.h"
 +#include "fb_ui.h"
++#include "game_options.h"
 +
 +#include <ctype.h>
 +
@@ -27401,7 +27402,7 @@ index cee70c0..6e2ac47 100644
  static uint32_t      s_fb_va, s_fb_pitch, s_fb_width = 640, s_fb_height = 480;
  static uint32_t     *s_rgb;           /* converted 32-bit copy for GDI */
  
-@@ -65,68 +144,59 @@ static uint32_t     *s_present[2];
+@@ -65,68 +145,59 @@ static uint32_t     *s_present[2];
  static LONG          s_present_idx = -1;   /* -1 until the first flip */
  static SRWLOCK       s_present_lock = SRWLOCK_INIT;
  
@@ -27523,7 +27524,7 @@ index cee70c0..6e2ac47 100644
  }
  
  void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch)
-@@ -201,16 +271,20 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
+@@ -201,16 +272,20 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
              memset(dst, 0, (size_t)s_fb_width * 4);
          }
      }
@@ -27546,7 +27547,7 @@ index cee70c0..6e2ac47 100644
          memcpy(dst, s_present[s_present_idx],
                 (size_t)s_fb_width * s_fb_height * 4);
          copied = 1;
-@@ -241,76 +315,453 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
+@@ -241,76 +316,534 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
      InterlockedExchange(&s_frame_draws, (LONG)draws);
  }
  
@@ -27750,6 +27751,86 @@ index cee70c0..6e2ac47 100644
 +    return cfg_int_in("display", env, key, def);
 +}
 +
++/* Options of the game's own (game_options.h): the Gameplay tab. The values
++ * are read by the title's threads, so each is one aligned int. */
++static const XboxGameOption *s_game_opts;
++static int s_game_nopts;
++static volatile LONG s_game_val[XBOX_GAME_OPTIONS_MAX];
++static LONG s_game_started[XBOX_GAME_OPTIONS_MAX];  /* the values the title started with */
++static void (*s_game_changed)(int opt, int value);
++
++void xbox_FramebufferSetGameOptions(const XboxGameOption *opts, int count,
++                                    void (*changed)(int opt, int value))
++{
++    s_game_opts = opts;
++    s_game_nopts = !opts || count < 0 ? 0
++                 : count > XBOX_GAME_OPTIONS_MAX ? XBOX_GAME_OPTIONS_MAX : count;
++    s_game_changed = changed;
++}
++
++int xbox_FramebufferGameOption(int opt)
++{
++    return opt >= 0 && opt < s_game_nopts ? (int)s_game_val[opt] : 0;
++}
++
++static int game_opt_count(int k)
++{
++    return s_game_opts[k].names ? s_game_opts[k].count : 2;
++}
++
++void xbox_FramebufferSetGameOption(int opt, int value)
++{
++    if (opt < 0 || opt >= s_game_nopts || value < 0 || value >= game_opt_count(opt))
++        return;
++    InterlockedExchange(&s_game_val[opt], value);
++    if (s_game_changed)
++        s_game_changed(opt, value);
++}
++
++/* The corner card of Aggro Royale's toolkit is not drawn in this one: the
++ * calls are kept so a port's code builds, and only log. */
++void xbox_FramebufferShowCard(const char *heading, const char *title, const char *line2, int ms)
++{
++    (void)ms;
++    if (title && *title)
++        fprintf(stderr, "  [FBWIN] %s: %s%s%s\n", heading ? heading : "", title,
++                line2 && *line2 ? " / " : "", line2 ? line2 : "");
++}
++
++void xbox_FramebufferShowNowPlaying(const char *title, const char *artist, int ms)
++{
++    xbox_FramebufferShowCard("Now playing", title, artist, ms);
++}
++
++/* The game's own options: RECOMP_GAMEPLAY_<KEY>, else [gameplay] key, else its default. */
++static int cfg_int_in(const char *sec, const char *env, const char *key, int def);
++static void game_opts_load(void)
++{
++    int k, v;
++    size_t i;
++    for (k = 0; k < s_game_nopts; k++) {
++        char env[80];
++        if (!s_game_opts[k].key)
++            continue;
++        snprintf(env, sizeof env, "RECOMP_GAMEPLAY_%s", s_game_opts[k].key);
++        for (i = 0; env[i]; i++)
++            env[i] = (char)toupper((unsigned char)env[i]);
++        v = cfg_int_in("gameplay", env, s_game_opts[k].key, s_game_opts[k].def);
++        s_game_val[k] = v > 0 && v < game_opt_count(k) ? v : 0;
++        s_game_started[k] = s_game_val[k];
++    }
++}
++
++/* An option the game reads once, changed since it started. */
++static int game_opts_restart(void)
++{
++    int k;
++    for (k = 0; k < s_game_nopts; k++)
++        if (s_game_opts[k].restart && s_game_val[k] != s_game_started[k])
++            return 1;
++    return 0;
++}
++
 +static int file_exists(const char *p)
 +{
 +    DWORD a = GetFileAttributesA(p);
@@ -27819,6 +27900,7 @@ index cee70c0..6e2ac47 100644
 +    if (s_cfg.volume > 100) s_cfg.volume = 100;
 +    fprintf(stderr, "  [FBWIN] volume %d%%, PlayStation pads %s\n", s_cfg.volume,
 +            s_cfg.playstation == XBOX_PS_ON ? "on" : s_cfg.playstation == XBOX_PS_OFF ? "off" : "auto");
++    game_opts_load();
 +    s_cfg.skip_intros = cfg_int_in("game", "RECOMP_SKIP_INTROS", "skip_intros", 0) != 0;
 +    s_cfg.render_scale = cfg_int("RECOMP_RENDER_SCALE", "render_scale", 1);
 +    if (s_cfg.render_scale < 1)
@@ -28042,17 +28124,17 @@ index cee70c0..6e2ac47 100644
 +            if (!(l & (1 << 30)))
 +                InterlockedExchange(&s_want_screenshot, 1);
 +            return 0;
-+        }
+         }
 +        if ((s_ov_open || s_launcher) && m == WM_KEYDOWN) {
 +            /* The overlay (or the launcher) has the keyboard; arrows repeat. */
 +            InterlockedExchange(&s_ov_key, (LONG)w);
 +            return 0;
-         }
++        }
 +        xbox_InputKeySet((int)w, 1);
          /* RECOMP_KEY_TRACE: each key as it arrives, edge-triggered.
           *
           * The obvious diagnostic -- sampling which keys are held, once a
-@@ -332,43 +783,23 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
+@@ -332,43 +865,23 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
      case WM_KEYUP:
      case WM_SYSKEYUP:
          xbox_InputKeySet((int)w, 0);
@@ -28107,7 +28189,7 @@ index cee70c0..6e2ac47 100644
      }
      return DefWindowProcA(h, m, w, l);
  }
-@@ -454,206 +885,3742 @@ int xbox_FramebufferDumpBmp(const char *path)
+@@ -454,190 +967,3753 @@ int xbox_FramebufferDumpBmp(const char *path)
      return 0;
  }
  
@@ -28128,8 +28210,9 @@ index cee70c0..6e2ac47 100644
 +enum { OV_FULLSCREEN, OV_VSYNC, OV_FILTER, OV_SCALE, OV_GPU, OV_RENDER, OV_WIDE,
 +       OV_ANISO, OV_SHARPEN, OV_FXAA, OV_FRAMEGEN, OV_FPS,
 +       OV_RUMBLE, OV_DEADZONE, OV_SQUARE, OV_PSPADS, OV_VOLUME, OV_SKIPINTRO, OV_SCREENSHOT, OV_SAVE, OV_RESTART, OV_EXIT, OV_CLOSE,
-+       OV_PLAY, OV_SETTINGS, OV_BACK, OV_UISCALE, OV_BRIGHT, OV_ABOUT, OV_ABOUTBACK, OV_ABOUT0, OV_ABOUTLAST = OV_ABOUT0 + FB_ABOUT_MAX_ROWS - 1, OV_ITEMS };
-+#define OV_MAX_ROWS 28
++       OV_PLAY, OV_SETTINGS, OV_BACK, OV_UISCALE, OV_BRIGHT, OV_ABOUT, OV_ABOUTBACK, OV_ABOUT0, OV_ABOUTLAST = OV_ABOUT0 + FB_ABOUT_MAX_ROWS - 1,
++       OV_GAME0, OV_GAMELAST = OV_GAME0 + XBOX_GAME_OPTIONS_MAX - 1, OV_ITEMS };
++#define OV_MAX_ROWS (28 + XBOX_GAME_OPTIONS_MAX)
 +
 +/* The renderer and widescreen picked in the overlay. The back end is chosen
 + * once and the title reads its video settings once, so during play a new
@@ -28139,10 +28222,21 @@ index cee70c0..6e2ac47 100644
 +static int s_gpu_pending = -1;
 +static int s_wide_pending = -1;
 +
-+enum { PG_DISPLAY, PG_GRAPHICS, PG_CONTROLS, PG_SYSTEM, PG_ABOUT, PG_COUNT };
++enum { PG_DISPLAY, PG_GRAPHICS, PG_CONTROLS, PG_GAME, PG_SYSTEM, PG_ABOUT, PG_COUNT };
 +static const char *const s_page_names[PG_COUNT] = {
-+    "Display", "Graphics", "Controls", "System", "About"
++    "Display", "Graphics", "Controls", "Gameplay", "System", "About"
 +};
++
++/* Gameplay is there only for a game with options of its own. */
++static int page_shown(int page)
++{
++    return page != PG_GAME || s_game_nopts > 0;
++}
++
++static int page_count(void)
++{
++    return PG_COUNT - (s_game_nopts > 0 ? 0 : 1);
++}
 +
 +static struct {
 +    int       sel;               /* a row of ov_rows() */
@@ -28176,6 +28270,13 @@ index cee70c0..6e2ac47 100644
 +}
 +
 +static void ov_status(const char *msg)
++{
++    snprintf(s_ov.status, sizeof s_ov.status, "%s", msg);
++    s_ov.status_until = GetTickCount() + 3000;
++    s_ov.dirty = 1;
++}
++
++static void ov_set_open(int on)
  {
 -    static LONG lw, lh;
 -    RECT c;
@@ -28183,13 +28284,6 @@ index cee70c0..6e2ac47 100644
 -    GetClientRect(hwnd, &c);
 -    cw = c.right - c.left; ch = c.bottom - c.top;
 -    if (cw <= 0 || ch <= 0)
-+    snprintf(s_ov.status, sizeof s_ov.status, "%s", msg);
-+    s_ov.status_until = GetTickCount() + 3000;
-+    s_ov.dirty = 1;
-+}
-+
-+static void ov_set_open(int on)
-+{
 +    if (s_launcher || on == (s_ov_open != 0))
          return;
 -    if (cw != lw || ch != lh) {
@@ -28228,7 +28322,8 @@ index cee70c0..6e2ac47 100644
 -    gdi_blit(hwnd, hdc, bi);
 -    return 0;
 +    return (s_gpu_pending >= 0 && s_gpu_pending != s_cfg.gpu)
-+        || (s_wide_pending >= 0 && s_wide_pending != s_cfg.widescreen);
++        || (s_wide_pending >= 0 && s_wide_pending != s_cfg.widescreen)
++        || game_opts_restart();
  }
  
 -static DWORD WINAPI fb_thread(LPVOID unused)
@@ -28295,19 +28390,15 @@ index cee70c0..6e2ac47 100644
 -                               work.top + ((work.bottom - work.top) - (r.bottom - r.top)) / 2,
 -                               r.right - r.left, r.bottom - r.top,
 -                               NULL, NULL, GetModuleHandleA(NULL), NULL);
--    }
--    if (!hwnd) {
--        InterlockedExchange(&s_fb_running, 0);
--        return 0;
 +        for (i = OV_FULLSCREEN; i <= OV_VOLUME; i++)
 +            if (!(no_wide && i == OV_WIDE))
 +                rows[n++] = i;
++        for (i = 0; i < s_game_nopts; i++)
++            rows[n++] = OV_GAME0 + i;
      }
--    hdc = GetDC(hwnd);
--    {
--        const char *fs = getenv("RECOMP_FULLSCREEN");
--        if (fs && *fs && *fs != '0')
--            fb_toggle_fullscreen(hwnd);
+-    if (!hwnd) {
+-        InterlockedExchange(&s_fb_running, 0);
+-        return 0;
 +    if (xbox_PathHasIntroMovies())
 +        rows[n++] = OV_SKIPINTRO;
 +    rows[n++] = OV_UISCALE;
@@ -28316,6 +28407,11 @@ index cee70c0..6e2ac47 100644
 +        rows[n++] = OV_BACK;
 +        return n;
      }
+-    hdc = GetDC(hwnd);
+-    {
+-        const char *fs = getenv("RECOMP_FULLSCREEN");
+-        if (fs && *fs && *fs != '0')
+-            fb_toggle_fullscreen(hwnd);
 +    rows[n++] = OV_SCREENSHOT;
 +    rows[n++] = OV_SAVE;
 +    if (restart_pending())
@@ -28324,22 +28420,13 @@ index cee70c0..6e2ac47 100644
 +    rows[n++] = OV_CLOSE;
 +    return n;
 +}
- 
--    memset(&bi, 0, sizeof(bi));
--    bi.bmiHeader.biSize        = sizeof(bi.bmiHeader);
--    bi.bmiHeader.biWidth       = (LONG)s_fb_width;
--    bi.bmiHeader.biHeight      = -(LONG)s_fb_height;   /* top-down */
--    bi.bmiHeader.biPlanes      = 1;
--    bi.bmiHeader.biBitCount    = 32;
--    bi.bmiHeader.biCompression = BI_RGB;
--
--    s_rgb = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height, 4);
--    /* A window pinned to one address shows that memory and nothing else. */
--    fb_pinned = getenv("RECOMP_FB_VA") != NULL;
++
 +/* The settings in categories, down the sidebar as the other ports have
 + * them: each row's category, and the rows of one. */
 +static int ov_page_of(int i)
 +{
++    if (i >= OV_GAME0 && i <= OV_GAMELAST)
++        return PG_GAME;
 +    switch (i) {
 +    case OV_FULLSCREEN: case OV_VSYNC: case OV_SCALE: case OV_WIDE:
 +    case OV_FRAMEGEN: case OV_FPS:
@@ -28351,13 +28438,16 @@ index cee70c0..6e2ac47 100644
 +        return PG_CONTROLS;
 +    default:
 +        return PG_SYSTEM;
-+    }
+     }
 +}
  
--    fprintf(stderr, "  [FBWIN] framebuffer window open (%ux%u)\n",
--            s_fb_width, s_fb_height);
--    if (gpu_present_enabled())
--        gpu_present_init(hwnd, s_fb_width, s_fb_height);
+-    memset(&bi, 0, sizeof(bi));
+-    bi.bmiHeader.biSize        = sizeof(bi.bmiHeader);
+-    bi.bmiHeader.biWidth       = (LONG)s_fb_width;
+-    bi.bmiHeader.biHeight      = -(LONG)s_fb_height;   /* top-down */
+-    bi.bmiHeader.biPlanes      = 1;
+-    bi.bmiHeader.biBitCount    = 32;
+-    bi.bmiHeader.biCompression = BI_RGB;
 +/* Where a row sits in its category, so each group's rows come together. */
 +static int ov_rank(int i)
 +{
@@ -28370,6 +28460,40 @@ index cee70c0..6e2ac47 100644
 +        if (order[k] == i)
 +            return k;
 +    return 100 + i;
++}
+ 
+-    s_rgb = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height, 4);
+-    /* A window pinned to one address shows that memory and nothing else. */
+-    fb_pinned = getenv("RECOMP_FB_VA") != NULL;
++static int ov_page_rows(int page, int *rows)
++{
++    int all[OV_MAX_ROWS], n, i, m = 0, keep = s_ov.page;
++    s_ov.page = page;
++    n = ov_rows_all(all);
++    s_ov.page = keep;
++    if (s_launcher == LAUNCHER_CARD || page == PG_ABOUT) {
++        memcpy(rows, all, sizeof all[0] * n);
++        return n;
++    }
++    for (i = 0; i < n; i++) {
++        int j, r = all[i];
++        if (ov_page_of(r) != page)
++            continue;
++        for (j = m++; j > 0 && ov_rank(rows[j - 1]) > ov_rank(r); j--)
++            rows[j] = rows[j - 1];
++        rows[j] = r;
++    }
++    return m;
++}
+ 
+-    fprintf(stderr, "  [FBWIN] framebuffer window open (%ux%u)\n",
+-            s_fb_width, s_fb_height);
+-    if (gpu_present_enabled())
+-        gpu_present_init(hwnd, s_fb_width, s_fb_height);
++/* The rows the menu shows now: the title card's, or the open category's. */
++static int ov_rows(int *rows)
++{
++    return ov_page_rows(s_ov.page, rows);
 +}
  
 -    while (InterlockedCompareExchange(&s_fb_running, 1, 1)) {
@@ -28405,84 +28529,15 @@ index cee70c0..6e2ac47 100644
 -             * what the CRTC scans and therefore what a person sees; the
 -             * pushbuffer executor's own dump follows its draw surface. With
 -             * double buffering those are different buffers, and measuring
--             * progress from the executor's dump reports a blank screen while
--             * the window is showing the title's logo. Ask the window. */
--            const char *dump = getenv("RECOMP_FB_DUMP");
--            const char *every = getenv("RECOMP_FB_WINDOW_DUMP_EVERY");
--            static int frames;
--            int period = every ? atoi(every) : 0;
--            frames++;
--            if (dump && period > 0) {
--                if (frames % period == 0)
--                    xbox_FramebufferDumpBmp(dump);
--            } else if (dump && frames == 600) {
--                xbox_FramebufferDumpBmp(dump);
--            }
--        }
--        {
--            static DWORD t0;
--            static LONG f0;
--            DWORD now = GetTickCount();
--            if (now - t0 >= 1000) {
--                LONG f = s_flips;
--                wchar_t tb[128];
--                _snwprintf(tb, 127, L"%ls | FPS: %.1f | draws: %ld", s_title,
--                           t0 ? (f - f0) * 1000.0 / (now - t0) : 0.0,
--                           (long)s_frame_draws);
--                tb[127] = 0;
--                SetWindowTextW(hwnd, tb);
--                t0 = now; f0 = f;
--            }
--        }
--        if (!paced)
--            Sleep(16);                  /* D3D11's Present waited for vsync */
-+static int ov_page_rows(int page, int *rows)
-+{
-+    int all[OV_MAX_ROWS], n, i, m = 0, keep = s_ov.page;
-+    s_ov.page = page;
-+    n = ov_rows_all(all);
-+    s_ov.page = keep;
-+    if (s_launcher == LAUNCHER_CARD || page == PG_ABOUT) {
-+        memcpy(rows, all, sizeof all[0] * n);
-+        return n;
-+    }
-+    for (i = 0; i < n; i++) {
-+        int j, r = all[i];
-+        if (ov_page_of(r) != page)
-+            continue;
-+        for (j = m++; j > 0 && ov_rank(rows[j - 1]) > ov_rank(r); j--)
-+            rows[j] = rows[j - 1];
-+        rows[j] = r;
-     }
-+    return m;
-+}
- 
--    gpu_present_shutdown();
--    ReleaseDC(hwnd, hdc);
--    DestroyWindow(hwnd);
--    free(s_rgb);
--    s_rgb = NULL;
--    free(s_pvideo_source);
--    s_pvideo_source = NULL;
--    return 0;
-+/* The rows the menu shows now: the title card's, or the open category's. */
-+static int ov_rows(int *rows)
-+{
-+    return ov_page_rows(s_ov.page, rows);
- }
- 
--void xbox_FramebufferWindowStart(void)
 +/* The item under the selection, keeping the selection on the list. */
 +static int ov_current(void)
- {
--    HANDLE th;
++{
 +    int rows[OV_MAX_ROWS], n = ov_rows(rows);
 +    if (s_ov.sel >= n) s_ov.sel = n - 1;
 +    if (s_ov.sel < 0) s_ov.sel = 0;
 +    return rows[s_ov.sel];
 +}
- 
--    if (!getenv("RECOMP_FB_WINDOW"))
++
 +
 +static const char *scale_name(int s)
 +{
@@ -28494,18 +28549,19 @@ index cee70c0..6e2ac47 100644
 +{
 +    if (i >= OV_ABOUT0 && i <= OV_ABOUTLAST) {
 +        *label = fb_about_item(i - OV_ABOUT0, s_about_version, value, n);
-         return;
--    if (InterlockedCompareExchange(&s_fb_running, 1, 0) != 0)
++        return;
 +    }
 +    if (i == OV_ABOUT || i == OV_ABOUTBACK) {
 +        *label = i == OV_ABOUT ? "About and more ports" : "Back";
 +        value[0] = 0;
-         return;
--    th = CreateThread(NULL, 0, fb_thread, NULL, 0, NULL);
--    if (th)
--        CloseHandle(th);
--    else
--        InterlockedExchange(&s_fb_running, 0);
++        return;
++    }
++    if (i >= OV_GAME0 && i <= OV_GAMELAST) {
++        const XboxGameOption *o = &s_game_opts[i - OV_GAME0];
++        int v = (int)s_game_val[i - OV_GAME0];
++        *label = o->label;
++        snprintf(value, n, "%s", o->action ? "" : o->names ? o->names[v] : v ? "On" : "Off");
++        return;
 +    }
 +    static const char *const labels[OV_ITEMS] = {
 +        "Fullscreen", "VSync", "Filter", "Scale", "Renderer", "Render resolution",
@@ -28642,6 +28698,15 @@ index cee70c0..6e2ac47 100644
 +    ok &= WritePrivateProfileStringA("audio", "volume", v, s_ini);
 +    if (xbox_PathHasIntroMovies())
 +        ok &= WritePrivateProfileStringA("game", "skip_intros", xbox_PathGetSkipIntros() ? "1" : "0", s_ini);
++    {
++        int k;
++        for (k = 0; k < s_game_nopts; k++) {
++            if (!s_game_opts[k].key)
++                continue;
++            snprintf(v, sizeof v, "%d", (int)s_game_val[k]);
++            ok &= WritePrivateProfileStringA("gameplay", s_game_opts[k].key, v, s_ini);
++        }
++    }
 +    if (ok) {
 +        char msg[160];
 +        const char *base = strrchr(s_ini, '\\');
@@ -28711,6 +28776,11 @@ index cee70c0..6e2ac47 100644
 +static void launcher_play(void)
 +{
 +    ov_save_to_ini(1);
++    {
++        int k;                          /* the title starts with these */
++        for (k = 0; k < s_game_nopts; k++)
++            s_game_started[k] = s_game_val[k];
++    }
 +    fprintf(stderr, "  [FBWIN] launcher: play\n");
 +    InterlockedExchange(&s_launcher, LAUNCHER_OFF);
 +    s_ov.dirty = 1;
@@ -28735,6 +28805,21 @@ index cee70c0..6e2ac47 100644
 +    int i;
 +    if (s_launcher == LAUNCHER_CARD) {  /* the title card's buttons are a row; Enter changes one */
 +        ov_move(dir);
++        return;
++    }
++    i = ov_current() - OV_GAME0;
++    if (i >= 0 && i < s_game_nopts) {
++        int count = game_opt_count(i);
++        if (s_game_opts[i].action)
++            return;
++        InterlockedExchange(&s_game_val[i], (s_game_val[i] + count + (dir < 0 ? -1 : 1)) % count);
++        if (s_game_changed)
++            s_game_changed(i, (int)s_game_val[i]);
++        if (!s_launcher && s_game_opts[i].restart)
++            ov_status(s_game_val[i] != s_game_started[i]
++                      ? "Takes effect after a restart: System > Restart now to apply."
++                      : "Back to what the game started with.");
++        s_ov.dirty = 1;
 +        return;
 +    }
 +    switch (ov_current()) {
@@ -28858,6 +28943,13 @@ index cee70c0..6e2ac47 100644
 +        about_show(ov_current() == OV_ABOUT);
 +        return;
 +    }
++    if (ov_current() >= OV_GAME0 && ov_current() <= OV_GAMELAST
++        && s_game_opts[ov_current() - OV_GAME0].action) {
++        const char *msg = s_game_opts[ov_current() - OV_GAME0].action();
++        if (msg)
++            ov_status(msg);
++        return;
++    }
 +    switch (ov_current()) {
 +    case OV_SCREENSHOT: take_screenshot(); ov_status(s_notice); break;
 +    case OV_SAVE:       ov_save(); break;
@@ -28883,7 +28975,9 @@ index cee70c0..6e2ac47 100644
 +{
 +    if (s_launcher == LAUNCHER_CARD)
 +        return;
-+    s_ov.page = (s_ov.page + PG_COUNT + dir) % PG_COUNT;
++    do
++        s_ov.page = (s_ov.page + PG_COUNT + dir) % PG_COUNT;
++    while (!page_shown(s_ov.page) && (dir = dir < 0 ? -1 : 1) != 0);
 +    s_ov.sel = 0;
 +    s_ov.dirty = 1;
 +}
@@ -29358,6 +29452,8 @@ index cee70c0..6e2ac47 100644
 +{
 +    if (i >= OV_ABOUT0 && i <= OV_ABOUTLAST)
 +        return fb_about_group(i - OV_ABOUT0);
++    if (i >= OV_GAME0 && i <= OV_GAMELAST)
++        return s_game_opts[i - OV_GAME0].group;
 +    switch (i) {
 +    case OV_FULLSCREEN: case OV_VSYNC:                  return "Screen";
 +    case OV_SCALE: case OV_WIDE:                        return "Picture";
@@ -29378,6 +29474,8 @@ index cee70c0..6e2ac47 100644
 +{
 +    if (i >= OV_ABOUT0 && i <= OV_ABOUTLAST)
 +        return fb_about_help(i - OV_ABOUT0);
++    if (i >= OV_GAME0 && i <= OV_GAMELAST)
++        return s_game_opts[i - OV_GAME0].help;
 +    switch (i) {
 +    case OV_FULLSCREEN: return "Fills the screen at the desktop's resolution. Alt+Enter or F11 also switch.";
 +    case OV_VSYNC:      return "Wait for the display between frames: no tearing, slightly more input lag.";
@@ -29604,7 +29702,7 @@ index cee70c0..6e2ac47 100644
 +    theme_load();
 +    logo_load();
 +    {
-+        int need = ov_list_max_h(15, 12) + 70, side = 69 + 17 * PG_COUNT + 30;
++        int need = ov_list_max_h(15, 12) + 70, side = 69 + 17 * page_count() + 30;
 +        int by_h, by_w = cw / (48 + 2);
 +        if (need < side) need = side;
 +        by_h = ch * 10 / (need + 10);
@@ -29660,8 +29758,8 @@ index cee70c0..6e2ac47 100644
 +            pw = sw + lwid + dw;
 +        }
 +        ph = bar + pad + row * 2 + listh + foot_h + pad / 2;
-+        if (ph < bar + pad + sw * 5 / 8 + row * 11 / 10 * PG_COUNT + row * 2)
-+            ph = bar + pad + sw * 5 / 8 + row * 11 / 10 * PG_COUNT + row * 2;
++        if (ph < bar + pad + sw * 5 / 8 + row * 11 / 10 * page_count() + row * 2)
++            ph = bar + pad + sw * 5 / 8 + row * 11 / 10 * page_count() + row * 2;
 +        SetRect(&p, (cw - pw) / 2, (ch - ph) / 2, (cw + pw) / 2, (ch - ph) / 2 + ph);
 +        ov_fill(&p, s_th.panel);
 +        SetRect(&r, p.left, p.top, p.right, p.top + bar);
@@ -29683,6 +29781,10 @@ index cee70c0..6e2ac47 100644
 +        for (i = 0; i < PG_COUNT; i++) {
 +            int on = i == s_ov.page;
 +            RECT t;
++            if (!page_shown(i)) {       /* keeps its place, so tab_hit is by page */
++                SetRectEmpty(&s_ov.tab_hit[s_ov.ntab_hit++]);
++                continue;
++            }
 +            SetRect(&r, side.left, y, side.right, y + row);
 +            if (on) {
 +                RECT edge;
@@ -31874,17 +31976,21 @@ index cee70c0..6e2ac47 100644
 +             * what the CRTC scans and therefore what a person sees; the
 +             * pushbuffer executor's own dump follows its draw surface. With
 +             * double buffering those are different buffers, and measuring
-+             * progress from the executor's dump reports a blank screen while
+              * progress from the executor's dump reports a blank screen while
+-             * the window is showing the title's logo. Ask the window. */
 +             * the window is showing the title's logo. Ask the window.
 +             *
 +             * Counted in 16 ms ticks, as when this loop slept 16 ms a turn,
 +             * so existing periods keep their meaning at any present rate. */
-+            const char *dump = getenv("RECOMP_FB_DUMP");
-+            const char *every = getenv("RECOMP_FB_WINDOW_DUMP_EVERY");
+             const char *dump = getenv("RECOMP_FB_DUMP");
+             const char *every = getenv("RECOMP_FB_WINDOW_DUMP_EVERY");
 +            static DWORD tick0;
-+            static int frames;
+             static int frames;
 +            DWORD now = GetTickCount();
-+            int period = every ? atoi(every) : 0;
+             int period = every ? atoi(every) : 0;
+-            frames++;
+-            if (dump && period > 0) {
+-                if (frames % period == 0)
 +            if (!tick0)
 +                tick0 = now;
 +            while (now - tick0 >= 16) {
@@ -31894,16 +32000,27 @@ index cee70c0..6e2ac47 100644
 +                    if (frames % period == 0)
 +                        xbox_FramebufferDumpBmp(dump);
 +                } else if (dump && frames == 600) {
-+                    xbox_FramebufferDumpBmp(dump);
+                     xbox_FramebufferDumpBmp(dump);
+-            } else if (dump && frames == 600) {
+-                xbox_FramebufferDumpBmp(dump);
 +                }
-+            }
-+        }
-+        {
+             }
+         }
+         {
+-            static DWORD t0;
+-            static LONG f0;
 +            static DWORD t0, shown_until;
 +            static LONG f0, p0;
-+            DWORD now = GetTickCount();
-+            if (now - t0 >= 1000) {
-+                LONG f = s_flips;
+             DWORD now = GetTickCount();
+             if (now - t0 >= 1000) {
+                 LONG f = s_flips;
+-                wchar_t tb[128];
+-                _snwprintf(tb, 127, L"%ls | FPS: %.1f | draws: %ld", s_title,
+-                           t0 ? (f - f0) * 1000.0 / (now - t0) : 0.0,
+-                           (long)s_frame_draws);
+-                tb[127] = 0;
+-                SetWindowTextW(hwnd, tb);
+-                t0 = now; f0 = f;
 +                double fps = t0 ? (f - f0) * 1000.0 / (now - t0) : 0.0;
 +                double shown = t0 ? (s_fg_presents - p0) * 1000.0 / (now - t0) : 0.0;
 +                t0 = now; f0 = f; p0 = s_fg_presents;
@@ -31939,20 +32056,25 @@ index cee70c0..6e2ac47 100644
 +            if (s_notice_until != shown_until && (LONG)(s_notice_until - now) > 0) {
 +                shown_until = s_notice_until;    /* a new notice: show it now */
 +                SetWindowTextA(hwnd, s_notice);
-+            }
-+        }
-+    }
-+
+             }
+         }
+-        if (!paced)
+-            Sleep(16);                  /* D3D11's Present waited for vsync */
+     }
+ 
+-    gpu_present_shutdown();
 +    if (use_d3d) {
 +        if (s_is_fullscreen)
 +            toggle_fullscreen(hwnd);
 +        d3d_release();
 +    }
 +    ov_free();
-+    ReleaseDC(hwnd, hdc);
-+    DestroyWindow(hwnd);
-+    free(s_rgb);
-+    s_rgb = NULL;
+     ReleaseDC(hwnd, hdc);
+     DestroyWindow(hwnd);
+     free(s_rgb);
+     s_rgb = NULL;
+-    free(s_pvideo_source);
+-    s_pvideo_source = NULL;
 +    if (s_fb_closed) {
 +        /* Not exit(): its static destructors free the GPU back end's caches
 +         * while the pushbuffer walker is still drawing with them (a read of
@@ -31962,24 +32084,22 @@ index cee70c0..6e2ac47 100644
 +        fflush(NULL);
 +        TerminateProcess(GetCurrentProcess(), 0);
 +    }
-+    return 0;
-+}
-+
-+void xbox_FramebufferWindowStart(void)
-+{
-+    HANDLE th;
-+
+     return 0;
+ }
+ 
+@@ -645,7 +4721,7 @@ void xbox_FramebufferWindowStart(void)
+ {
+     HANDLE th;
+ 
+-    if (!getenv("RECOMP_FB_WINDOW"))
 +    if (!getenv("RECOMP_FB_WINDOW") || s_fb_closed)
-+        return;
-+    if (InterlockedCompareExchange(&s_fb_running, 1, 0) != 0)
-+        return;
-+    th = CreateThread(NULL, 0, fb_thread, NULL, 0, NULL);
-+    if (th)
-+        CloseHandle(th);
-+    else
-+        InterlockedExchange(&s_fb_running, 0);
-+}
-+
+         return;
+     if (InterlockedCompareExchange(&s_fb_running, 1, 0) != 0)
+         return;
+@@ -656,4 +4732,47 @@ void xbox_FramebufferWindowStart(void)
+         InterlockedExchange(&s_fb_running, 0);
+ }
+ 
 +/* The launcher: open the window on a title card -- the project's wordmark
 + * (RECOMP_TITLE_CARD), Play, Settings and Exit to Windows, the version and
 + * the author's mark (RECOMP_TITLE_MARK) -- and return once Play is chosen.
@@ -32021,8 +32141,8 @@ index cee70c0..6e2ac47 100644
 +{
 +    cfg_load_once();
 +    return s_cfg.gpu;
- }
- 
++}
++
  #endif /* _WIN32: POSIX hosts get the SDL2 window in fb_present_sdl.c */
 diff --git a/src/video/fb_present_sdl.c b/src/video/fb_present_sdl.c
 index b9b8c3e..97c9da0 100644
@@ -36280,6 +36400,65 @@ index 0000000..4e0b3d5
 +  cR=ASatH2(nR+AGtZeroH2(dit-rR)*AH2_(1.0/1023.0));
 +  cG=ASatH2(nG+AGtZeroH2(dit-rG)*AH2_(1.0/1023.0));
 +  cB=ASatH2(nB+AGtZeroH2(dit-rB)*AH2_(1.0/1023.0));}
++#endif
+diff --git a/src/video/game_options.h b/src/video/game_options.h
+new file mode 100644
+index 0000000..509f6b9
+--- /dev/null
++++ b/src/video/game_options.h
+@@ -0,0 +1,53 @@
++/* Options of the game's own in the settings menu: a Gameplay tab beside the
++ * toolkit's, shown only when the game registers some. They are kept under
++ * [gameplay] in the settings ini, never in the title's saves. */
++#ifndef XBOX_GAME_OPTIONS_H
++#define XBOX_GAME_OPTIONS_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define XBOX_GAME_OPTIONS_MAX 14
++
++typedef struct {
++    const char *key;            /* its ini key; NULL for an action */
++    const char *label;
++    const char *group;          /* the small heading it sits under */
++    const char *help;           /* the description beside the list */
++    const char *const *names;   /* a choice's values; NULL for an on/off switch */
++    int count;                  /* how many names */
++    const char *(*action)(void);/* a row that does something when pressed
++                                 * instead of holding a value. Returns the
++                                 * status line to show, or NULL */
++    int def;                    /* its value when the ini has none (0 if left out) */
++    int restart;                /* the game reads it once at start: a change made
++                                 * in game shows "Restart now to apply" */
++} XboxGameOption;
++
++/* Register the options: opts must stay valid. Call before
++ * xbox_FramebufferSettingsLoad, which reads their saved values. changed runs
++ * on the window's thread each time the player changes one (not for the values
++ * read at start: ask xbox_FramebufferGameOption for those). On the launcher
++ * that is before the title's memory exists. An option starts at its def. */
++void xbox_FramebufferSetGameOptions(const XboxGameOption *opts, int count,
++                                    void (*changed)(int opt, int value));
++
++/* An option's current value: 0 or 1 for a switch, else an index into names. */
++int xbox_FramebufferGameOption(int opt);
++
++/* Set one from the game, as a hotkey does (any thread): the change callback
++ * runs, and the value is saved with the settings the next time they are. */
++void xbox_FramebufferSetGameOption(int opt, int value);
++
++/* Show what music just started: a small card in the bottom-left corner for
++ * ms milliseconds, over the game and under the settings menu. Any thread.
++ * artist may be NULL or empty. */
++void xbox_FramebufferShowNowPlaying(const char *title, const char *artist, int ms);
++/* The same card with any heading: a title, and a second line if not empty. */
++void xbox_FramebufferShowCard(const char *heading, const char *title, const char *line2, int ms);
++
++#ifdef __cplusplus
++}
++#endif
 +#endif
 diff --git a/src/video/make_post_inc.py b/src/video/make_post_inc.py
 new file mode 100644

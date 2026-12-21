@@ -363,8 +363,48 @@ static void stg_mods(void)
         _putenv_s("RECOMP_MODS", list);
 }
 
-/* Fighters per match: [game] fighters in swordstoagunfight2.ini (or
- * STG_FIGHTERS), 2 to 16, you and the bots together. With the rules' Bots
+/* The Gameplay tab (the toolkit's game_options.h). */
+#include "game_options.h"
+static const char *const s_fighter_names[] = {
+    "Game's own", "4", "6", "8", "10", "12", "14", "16"
+};
+static const int s_fighter_counts[] = { 0, 4, 6, 8, 10, 12, 14, 16 };
+enum { STG_OPT_FIGHTERS, STG_OPT_COUNT };
+static const XboxGameOption s_stg_opts[STG_OPT_COUNT] = {
+    { "fighters", "Fighters", "Matches",
+      "You and the bots together, in every arena whose rules leave Bots on Auto. "
+      "The game's own count is 2 to 6 by arena; this fills every arena up to 16. "
+      "The lobby lists eight and the rest join as the match starts. "
+      "Takes effect when the game starts.",
+      s_fighter_names, 8, NULL, 0, 1 },
+};
+
+/* The settings file the window reads (fb_present.c): RECOMP_INI, then the
+ * working directory, then beside the exe. */
+static void stg_ini_path(char *ini, size_t n)
+{
+    const char *v = getenv("RECOMP_INI");
+    char *slash;
+    DWORD a;
+    if (v && *v) {
+        snprintf(ini, n, "%s", v);
+        return;
+    }
+    ini[0] = 0;
+    if (GetCurrentDirectoryA((DWORD)n, ini))
+        strncat(ini, "\\swordstoagunfight2.ini", n - strlen(ini) - 1);
+    a = GetFileAttributesA(ini);
+    if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY)) {
+        GetModuleFileNameA(NULL, ini, (DWORD)n);
+        if ((slash = strrchr(ini, '\\')) != NULL)
+            *slash = 0;
+        strncat(ini, "\\swordstoagunfight2.ini", n - strlen(ini) - 1);
+    }
+}
+
+/* Fighters per match: Settings > Gameplay > Fighters per match ([gameplay]
+ * fighters, an index into s_fighter_counts), or any number from 2 to 16 in
+ * [game] fighters or STG_FIGHTERS, which win. You and the bots together. With the rules' Bots
  * left on Auto the game fills each arena up to that arena's
  * RecommendedPlayers in System\Gametypes.ini (2 to 6 for most). So a copy of
  * your own Gametypes.ini -- a mod's, if one replaces it -- is written with
@@ -375,26 +415,23 @@ static void stg_mods(void)
  * the match starts. */
 static void stg_fighters(const char *cache_dir)
 {
-    char ini[MAX_PATH], val[16], src[MAX_PATH], dir[MAX_PATH], out[MAX_PATH], *slash;
+    char ini[MAX_PATH], val[16], src[MAX_PATH], dir[MAX_PATH], out[MAX_PATH];
     const char *env = getenv("STG_FIGHTERS"), *mods = getenv("RECOMP_MODS");
     FILE *in, *fo;
     char line[1024];
     int n, lines = 0;
 
+    stg_ini_path(ini, sizeof ini);
     if (env && *env)
         n = atoi(env);
     else {
-        const char *v = getenv("RECOMP_INI");
-        if (v && *v)
-            snprintf(ini, sizeof ini, "%s", v);
-        else {
-            GetModuleFileNameA(NULL, ini, MAX_PATH);
-            if ((slash = strrchr(ini, '\\')) != NULL)
-                *slash = 0;
-            strncat(ini, "\\swordstoagunfight2.ini", sizeof ini - strlen(ini) - 1);
-        }
         GetPrivateProfileStringA("game", "fighters", "0", val, sizeof val, ini);
         n = atoi(val);
+        if (n <= 0) {
+            int k = (int)GetPrivateProfileIntA("gameplay", "fighters", 0, ini);
+            n = k > 0 && k < (int)(sizeof s_fighter_counts / sizeof s_fighter_counts[0])
+                ? s_fighter_counts[k] : 0;
+        }
     }
     if (n <= 0 || !cache_dir || !s_game_dir[0])
         return;
@@ -783,6 +820,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
     /* Step 1: Load XBE */
     stg_default_env();
+    xbox_FramebufferSetGameOptions(s_stg_opts, STG_OPT_COUNT, NULL);
     {
         /* A downloaded build has no game yet. A disc image, default.xbe or
          * the game's folder dropped onto the exe is set up first; with no
