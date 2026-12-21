@@ -365,6 +365,7 @@ static void stg_mods(void)
 
 /* The Gameplay tab (the toolkit's game_options.h). */
 #include "game_options.h"
+int recomp_dispatch_init(void);   /* generated recomp_dispatch.c */
 static const char *const s_fighter_names[] = {
     "Game's own", "4", "6", "8", "10", "12", "14", "16"
 };
