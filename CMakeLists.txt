@@ -25,6 +25,7 @@ add_executable(${PROJECT_NAME} WIN32
     src/game_check.c             # is this the supported default.xbe?
     src/game_import.c            # first-run setup from a disc image or folder
     src/xiso.c                   # Xbox disc image reader
+    src/dsound_guard.c           # DirectSound voice service, its list walk checked
     src/prof_sampler.c           # sampling profiler, off unless RECOMP_PROF=1
     ${RECOMP_GEN_SOURCES}
 )

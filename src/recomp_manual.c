@@ -791,6 +791,21 @@ void sub_00386B30(void)
     g_esp += 12;                           /* ret 8 */
 }
 
+
+/* DirectSound's voice service: the checked walk in dsound_guard.c, or the
+ * generated body with STG_DSOUND_GUARD=0. */
+extern void sub_002F9374_gen(void);
+extern void stg_dsound_service(void);
+
+void sub_002F9374(void)
+{
+    static int off = -1;
+    if (stg_off(&off, "STG_DSOUND_GUARD"))
+        sub_002F9374_gen();
+    else
+        stg_dsound_service();
+}
+
 /* Called from main.c just before the lifted entry point. */
 void stg_manual_init(void)
 {
