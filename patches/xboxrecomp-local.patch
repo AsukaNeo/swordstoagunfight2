@@ -1303,7 +1303,7 @@ index 3a3996f..115f6fe 100644
  static inline void stl_le_phys(void *as, hwaddr addr, uint32_t val) {
      (void)as;
 diff --git a/src/apu/apu_vp.c b/src/apu/apu_vp.c
-index 2f74341..24cc3a0 100644
+index 2f74341..0153bcc 100644
 --- a/src/apu/apu_vp.c
 +++ b/src/apu/apu_vp.c
 @@ -73,6 +73,10 @@ static const struct {
@@ -1761,7 +1761,7 @@ index 2f74341..24cc3a0 100644
              d->regs[next] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
                                 NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
              bool idle = !voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
-@@ -1838,11 +2121,15 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1838,13 +2121,44 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
               * reached, the idle voices behind it never reported, and the
               * title spun waiting on one of them (JSRF froze after minutes of
               * play, voice 0x17 behind 0x13 in the 3D list). An idle one is
@@ -1776,11 +1776,41 @@ index 2f74341..24cc3a0 100644
              if (d->regs[next] == v) {
                  d->regs[next] = 0xFFFF;
 -                if (idle) {
+-                    static unsigned healed;
 +                {
-                     static unsigned healed;
++                    static unsigned healed, skipped;
++                    uint32_t now_prev;
                      AcquireSRWLockExclusive(&s_fe_lock);
++                    /* DirectSound takes a voice out by pointing the one before
++                     * past it, then linking it to itself; the walk can reach
++                     * it in between. If the voice before no longer points at
++                     * it, it is out already: walk on from where that voice
++                     * points now. Cutting the list there (as before) dropped
++                     * every voice after it, and a voice DirectSound linked in
++                     * meanwhile with it -- "fell out of the list", put back by
++                     * guesswork in vp_orphans (Swords to a Gunfight 2 froze
++                     * with DirectSound's heap free list looped). While the
++                     * front end is trapped, DirectSound's handler may be
++                     * halfway through its links: end the walk, write nothing. */
++                    now_prev = prev == 0xFFFF ? d->regs[top]
++                             : voice_get_mask(d, prev, NV_PAVS_VOICE_TAR_PITCH_LINK,
++                                              NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
++                    if (fe_trapped(d)) {
++                        ReleaseSRWLockExclusive(&s_fe_lock);
++                        break;
++                    }
++                    if (now_prev != v) {
++                        ReleaseSRWLockExclusive(&s_fe_lock);
++                        if (++skipped <= 5)
++                            fprintf(stderr, "[APU] list %d: voice %04X was taken out while walked:"
++                                            " on from %04X (%u)\n", list, v, (unsigned)now_prev, skipped);
++                        d->regs[current] = now_prev;
++                        continue;
++                    }
                      if (voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
-@@ -1854,9 +2141,9 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+                                        NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE) == v) {
+                         if (prev == 0xFFFF)
+@@ -1854,9 +2168,9 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
                                             NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE,
                                             0xFFFF);
                          if (++healed <= 20)
@@ -1792,7 +1822,7 @@ index 2f74341..24cc3a0 100644
                      }
                      ReleaseSRWLockExclusive(&s_fe_lock);
                      break;
-@@ -1881,6 +2168,8 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1881,6 +2195,8 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
          }
      }
  
@@ -1801,7 +1831,7 @@ index 2f74341..24cc3a0 100644
      /* One trap at a time: a second idle voice in the same frame would
       * overwrite FEDECPARAM before the ISR has read the first; the rest trap
       * on later frames, once the ISR has resumed the front end. Each frame
-@@ -1969,6 +2258,7 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
+@@ -1969,6 +2285,7 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
      memset(d->vp.submix_headroom, 0, sizeof(d->vp.submix_headroom));
      memset((void *)d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
      d->vp.idle_trap_last = 0xFFFF;
@@ -6433,10 +6463,10 @@ index 299dd69..893aebe 100644
           * and KeReleaseSpinLock included, while the caller still holds the
           * one-CPU gate; a hand-off there queues the gate holder behind
 diff --git a/src/kernel/kernel_hal.c b/src/kernel/kernel_hal.c
-index 38aeeaf..f485057 100644
+index 38aeeaf..cf0a9e8 100644
 --- a/src/kernel/kernel_hal.c
 +++ b/src/kernel/kernel_hal.c
-@@ -57,6 +57,408 @@ extern RECOMP_TLS uint32_t g_fs_base;
+@@ -57,6 +57,415 @@ extern RECOMP_TLS uint32_t g_fs_base;
   * guest memory on its behalf uses the same one. */
  extern ptrdiff_t g_xbox_mem_offset;
  
@@ -6479,6 +6509,13 @@ index 38aeeaf..f485057 100644
 +}
 +
 +int xbox_GdlockEnabled(void) { return gd_enabled(); }
++/* For diagnostics: bit 0 this thread holds the dispatch lock, bit 1 it is
++ * in a host-delivered ISR, bit 2 in a host-delivered DPC; bits 8+ its IRQL. */
++int xbox_GdlockThreadState(void)
++{
++    return (s_gd_disp.owner == (LONG)GetCurrentThreadId() ? 1 : 0)
++         | (t_gd_isr ? 2 : 0) | (t_gd_dpc ? 4 : 0) | ((int)g_current_irql << 8);
++}
 +
 +static int gd_thread_dead(LONG tid)
 +{
@@ -6845,7 +6882,7 @@ index 38aeeaf..f485057 100644
  /* Set by the lower that gave the one-CPU gate back (irql_track_gated): the
   * release point runs once the new level is written, below. */
  static XBOX_THREAD_LOCAL int t_release_due;
-@@ -64,6 +466,7 @@ static void irql_release_due(void);
+@@ -64,6 +473,7 @@ static void irql_release_due(void);
  
  static void irql_publish(void)
  {
@@ -6853,7 +6890,7 @@ index 38aeeaf..f485057 100644
      if (g_fs_base)
          *(volatile uint8_t *)((uintptr_t)g_xbox_mem_offset + g_fs_base
                                + 0x24) = (uint8_t)g_current_irql;
-@@ -91,6 +494,7 @@ static volatile LONG g_irql_raised_count = 0;
+@@ -91,6 +501,7 @@ static volatile LONG g_irql_raised_count = 0;
   * so a deferred interrupt is delivered on the next poll rather than lost. */
  int xbox_IrqlBlocksInterrupts(void)
  {
@@ -6861,7 +6898,7 @@ index 38aeeaf..f485057 100644
      return InterlockedCompareExchange(&g_irql_raised_count, 0, 0) != 0;
  }
  
-@@ -349,6 +753,13 @@ static int s_dpc_on;            /* RECOMP_DPC_ON_RAISE, under the gate */
+@@ -349,6 +760,13 @@ static int s_dpc_on;            /* RECOMP_DPC_ON_RAISE, under the gate */
   * kind that drains queued DPCs at its raise and release (dpc_run_here). */
  static XBOX_THREAD_LOCAL int t_guest_thread;
  static XBOX_THREAD_LOCAL int t_in_dpc;
@@ -6875,7 +6912,7 @@ index 38aeeaf..f485057 100644
  static uint64_t s_irq_wait_ns;
  static const char *const s_irq_names[XBOX_IRQ_LINES] = { "vblank", "apu", "ohci", "pgraph" };
  
-@@ -911,6 +1322,8 @@ static void irql_track(KIRQL old_level, KIRQL new_level, void *ra)
+@@ -911,6 +1329,8 @@ static void irql_track(KIRQL old_level, KIRQL new_level, void *ra)
  int xbox_IrqlEnterInterrupt(int level)
  {
      int saved = (int)g_current_irql;
@@ -6884,7 +6921,7 @@ index 38aeeaf..f485057 100644
      if (g_current_irql != (KIRQL)level) {
          /* A DPC (DISPATCH_LEVEL) goes through the gate; a device ISR does
           * not (see s_dispatch_gate). */
-@@ -919,10 +1332,38 @@ int xbox_IrqlEnterInterrupt(int level)
+@@ -919,10 +1339,38 @@ int xbox_IrqlEnterInterrupt(int level)
          g_current_irql = (KIRQL)level;
          irql_publish();
      }
@@ -6924,7 +6961,7 @@ index 38aeeaf..f485057 100644
  {
      if (g_current_irql != (KIRQL)saved) {
          irql_track(g_current_irql, (KIRQL)saved, IRQL_CALLER());
-@@ -1774,12 +2215,16 @@ ULONGLONG __stdcall xbox_KeQueryInterruptTime(void)
+@@ -1774,12 +2222,16 @@ ULONGLONG __stdcall xbox_KeQueryInterruptTime(void)
   * ========================================================================= */
  #define XBOX_TSC_HZ 733333333ull
  
