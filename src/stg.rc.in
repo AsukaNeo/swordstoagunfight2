@@ -1,0 +1,43 @@
+/* Resources linked into the exe (CMakeLists.txt configures this file).
+ *
+ * RECOMP_ICON: the exe's icon, also on the window and taskbar.
+ * RECOMP_OVERLAY_LOGO: the project art, at the left of the F10 settings
+ * overlay (xboxrecomp src/video/fb_present.c).
+ * RECOMP_TITLE_CARD: the wordmark on the launcher's title card.
+ * RECOMP_TITLE_MARK: the author's mark, in a corner of that card.
+ * RECOMP_THEME: the settings menu's colours and fonts.
+ * Embedded so a packaged build needs no assets folder beside it. */
+#include <winver.h>
+
+RECOMP_ICON ICON "@STG_ICON@"
+RECOMP_OVERLAY_LOGO RCDATA "@STG_LOGO@"
+RECOMP_TITLE_CARD RCDATA "@STG_TITLE@"
+RECOMP_TITLE_MARK RCDATA "@STG_TITLE_MARK@"
+RECOMP_THEME RCDATA "@STG_THEME@"
+
+/* What Explorer shows under Properties > Details. */
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     @STG_VERSION_RC@
+PRODUCTVERSION  @STG_VERSION_RC@
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "AsukaNeo"
+            VALUE "FileDescription",  "Swords to a Gunfight 2"
+            VALUE "FileVersion",      "@STG_VERSION@"
+            VALUE "InternalName",     "Swords to a Gunfight 2"
+            VALUE "LegalCopyright",   "Swords to a Gunfight 2 is MIT licensed. The game belongs to its rights holders."
+            VALUE "OriginalFilename", "swords_to_a_gunfight_2.exe"
+            VALUE "ProductName",      "Swords to a Gunfight 2"
+            VALUE "ProductVersion",   "@STG_VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

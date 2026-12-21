@@ -63,3 +63,19 @@ endif()
 
 set(STG_VERSION "dev" CACHE STRING "Version shown on the launcher")
 target_compile_definitions(${PROJECT_NAME} PRIVATE STG_VERSION="${STG_VERSION}")
+
+# The exe's icon, the settings sidebar's logo, the title screen's wordmark and
+# the menu theme, from assets/ (src/stg.rc.in). Absolute paths, so rc.exe
+# finds them from any folder. The version in the four numbers a VERSIONINFO
+# takes: "dev" is 0,0,0,0.
+set(STG_ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/stg.ico")
+set(STG_LOGO "${CMAKE_CURRENT_SOURCE_DIR}/assets/stg-logo.png")
+set(STG_TITLE "${CMAKE_CURRENT_SOURCE_DIR}/assets/stg-logo.png")
+set(STG_TITLE_MARK "${CMAKE_CURRENT_SOURCE_DIR}/assets/asukaneo-mark.png")
+set(STG_THEME "${CMAKE_CURRENT_SOURCE_DIR}/assets/stg-theme.txt")
+set(STG_VERSION_RC "0,0,0,0")
+if(STG_VERSION MATCHES "([0-9]+)\\.([0-9]+)\\.([0-9]+)")
+    set(STG_VERSION_RC "${CMAKE_MATCH_1},${CMAKE_MATCH_2},${CMAKE_MATCH_3},0")
+endif()
+configure_file(src/stg.rc.in ${CMAKE_CURRENT_BINARY_DIR}/stg.rc @ONLY)
+target_sources(${PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/stg.rc)

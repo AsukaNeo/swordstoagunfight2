@@ -1,0 +1,15 @@
+; The settings menu's look, linked into the exe as RECOMP_THEME
+; (xboxrecomp src/video/fb_present.c, theme_load). The layout and fonts
+; are the same in every AsukaNeo port; the accent follows the logo's cyan
+; glow.
+accent  = #3CC8E6
+panel   = #0C0C0E
+side    = #000000
+select  = #0A2A34
+text    = #D2D2D2
+dim     = #84848A
+value   = #FFFFFF
+hot     = #8CE6F8
+font    = Segoe UI
+heading = Bahnschrift
+caps    = 1
