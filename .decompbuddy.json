@@ -1,0 +1,5 @@
+{
+  "title": "Unreal Championship 2: The Liandri Conflict (Swords to a Gunfight 2)",
+  "description": "Swords to a Gunfight 2 is Unreal Championship 2: The Liandri Conflict for the original Xbox, recompiled to run natively on Windows: no emulator. Beta: matches against bots play from the menus to the scoreboard with music, speech and effects at about 45-60 fps on Direct3D 11, up to 8x the Xbox resolution, with SMAA and FSR 1. Shadows can still flicker and sound can be a little garbled at times.",
+  "install_notes": "Needs your own Unreal Championship 2: The Liandri Conflict for the original Xbox, the USA/Europe release (title 4D570021 v1, default.xbe SHA-1 1f6e3417b6a912b5d3503593fd54d9b7a92c4bd0), as a disc image (.iso) or its files. Unzip the release anywhere outside Program Files, start swordstoagunfight2.exe and choose your disc image or game folder when it asks. A disc image is unpacked next to the exe, so leave about 3 GB free. Needs 64-bit Windows 10 or 11 and a graphics card with Direct3D 11."
+}

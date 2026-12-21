@@ -1,0 +1,47 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Unreal Championship 2: The Liandri Conflict",
+  "system": "Xbox",
+  "type": "recomp",
+  "original": {
+    "region": "USA, Europe",
+    "revision": "1",
+    "sha1": "1f6e3417b6a912b5d3503593fd54d9b7a92c4bd0"
+  },
+  "project": "Swords to a Gunfight 2",
+  "status": "released",
+  "targets": [
+    "Windows"
+  ],
+  "toolchain": "Xboxrecomp",
+  "started": "2026-10-27",
+  "notes": "Beta (0.9). Matches against bots play from the menus to the scoreboard with music, speech and effects at about 45-60 fps on Direct3D 11, up to 8x the Xbox resolution, with SMAA, FSR 1 and HUD upscaling. Needs your own copy (title 4D570021 v1, USA/Europe). Known: shadows can flicker, sound can be a little garbled, and rarely the menus before a match slow to a crawl.",
+  "approach": "Static recompilation of the XBE to C with xboxrecomp; NV2A pushbuffers, including the game's prebuilt ones, drawn by a Direct3D 11 back end (Vulkan optional)",
+  "maintainers": [
+    {
+      "name": "AsukaNeo",
+      "link": "https://github.com/AsukaNeo"
+    }
+  ],
+  "links": [
+    {
+      "label": "Download",
+      "url": "https://github.com/AsukaNeo/swordstoagunfight2/releases"
+    },
+    {
+      "label": "Source",
+      "url": "https://github.com/AsukaNeo/swordstoagunfight2"
+    }
+  ],
+  "tags": [
+    "beta",
+    "upscaling",
+    "launcher"
+  ],
+  "help": [
+    "Shadow flicker",
+    "Garbled audio at times",
+    "Rare slowdown in the menus before a match",
+    "Testing on more graphics cards"
+  ]
+}
