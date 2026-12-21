@@ -4,7 +4,7 @@ Run from the repo root:  py -3 tools/debug/sym.py 0x1234AB [0x...]   or   py -3 
 """
 import bisect, re, sys
 
-MAP = "build/Release/swords_to_a_gunfight_2.map"
+MAP = "build/Release/swordstoagunfight2.map"
 rx = re.compile(r'^\s*[0-9a-fA-F]{4}:[0-9a-fA-F]{8}\s+(\S+)\s+([0-9a-fA-F]{8,16})\s+(?:f\s+)?(?:i\s+)?(\S+)\s*$')
 pref, syms = None, []
 for ln in open(MAP, errors="replace"):

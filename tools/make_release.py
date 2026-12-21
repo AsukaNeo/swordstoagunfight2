@@ -5,14 +5,14 @@
                               [--skip-build] [--allow-dirty]
 
 Release builds can only be made on a machine with the game: the code inside
-swords_to_a_gunfight_2.exe is lifted from the player's own default.xbe (src/recomp/gen,
+swordstoagunfight2.exe is lifted from the player's own default.xbe (src/recomp/gen,
 never committed), so no CI can build it. Build from clean worktrees of the
 tag (this folder and ../xboxrecomp at v0.19.0 with patches/ applied), with
 src/recomp/gen copied in. This script:
 
   1. configures build-release/ with -DSTG_RELEASE=ON (no search of this
      machine's game folders; see CMakeLists.txt) and builds it;
-  2. assembles dist/SwordsToAGunfight2-<version>/ from an allow-list: the game, a short
+  2. assembles dist/swordstoagunfight2-<version>/ from an allow-list: the game, a short
      player README, the licences (no ini: the first settings save writes one);
   3. zips it, then checks the zip holds exactly the allow-list, no game files,
      and no piece of the --xbe (the game's own program) inside the exe.
@@ -34,10 +34,10 @@ DIST = os.path.join(ROOT, "dist")
 # Published name -> source. Nothing else may be in the zip.
 def allow_list(game_exe):
     return {
-        "swords_to_a_gunfight_2.exe": game_exe,
+        "swordstoagunfight2.exe": game_exe,
         "README.txt": None,                     # generated
-        "licenses/SwordsToAGunfight2-LICENSE.txt": os.path.join(ROOT, "LICENSE"),
-        "licenses/SwordsToAGunfight2-NOTICE.txt": os.path.join(ROOT, "NOTICE"),
+        "licenses/swordstoagunfight2-LICENSE.txt": os.path.join(ROOT, "LICENSE"),
+        "licenses/swordstoagunfight2-NOTICE.txt": os.path.join(ROOT, "NOTICE"),
         "licenses/xboxrecomp-LICENSE.txt": os.path.join(TOOLKIT, "LICENSE"),
         "licenses/xboxrecomp-NOTICE.txt": os.path.join(TOOLKIT, "NOTICE"),
         "licenses/LGPL-2.1.txt": os.path.join(TOOLKIT, "LICENSES", "LGPL-2.1.txt"),
@@ -128,12 +128,12 @@ def main():
     if not args.skip_build:
         run(["cmake", "-S", ".", "-B", BUILD, "-A", "x64", "-DSTG_RELEASE=ON",
              "-DSTG_VERSION=" + version])
-        run(["cmake", "--build", BUILD, "--config", "Release", "--target", "swords_to_a_gunfight_2", "--", "-m"])
-    game = os.path.join(BUILD, "Release", "swords_to_a_gunfight_2.exe")
+        run(["cmake", "--build", BUILD, "--config", "Release", "--target", "swordstoagunfight2", "--", "-m"])
+    game = os.path.join(BUILD, "Release", "swordstoagunfight2.exe")
     if not os.path.isfile(game):
         sys.exit("no release exe at %s; build it first" % game)
 
-    name = "SwordsToAGunfight2-%s" % version
+    name = "swordstoagunfight2-%s" % version
     stage = os.path.join(DIST, name)
     if os.path.isdir(stage):
         shutil.rmtree(stage)

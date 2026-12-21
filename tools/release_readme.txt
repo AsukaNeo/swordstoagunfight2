@@ -1,10 +1,10 @@
 SWORDS TO A GUNFIGHT 2 {version}
 A recompilation of a 2005 Xbox arena shooter, running natively on Windows.
-https://github.com/AsukaNeo/swords-to-a-gunfight-2
+https://github.com/AsukaNeo/swordstoagunfight2
 
 This is a BETA. Matches play from the menus to the scoreboard with sound, but
 some things are still rough (see KNOWN PROBLEMS). If something goes wrong,
-report it at https://github.com/AsukaNeo/swords-to-a-gunfight-2/issues with
+report it at https://github.com/AsukaNeo/swordstoagunfight2/issues with
 xbox_kernel.log from this folder. Never attach game files.
 
 WHAT YOU NEED
@@ -18,7 +18,7 @@ WHAT YOU NEED
 
 FIRST START
   1. Unzip this folder anywhere you like (not Program Files).
-  2. Double-click swords_to_a_gunfight_2.exe and choose your copy when it
+  2. Double-click swordstoagunfight2.exe and choose your copy when it
      asks (or drop the disc image or game folder onto the exe). It checks
      that this is the supported release. A disc image is unpacked into the
      "game" folder here (about 3 GB); a folder of game files is used where
@@ -54,4 +54,4 @@ LEGAL
   works only with your own copy. Parts of the xboxrecomp toolkit compiled
   into it are LGPL-2.1 (from xemu); their source is available at
   https://github.com/sp00nznet/xboxrecomp and this project's patch at
-  https://github.com/AsukaNeo/swords-to-a-gunfight-2.
+  https://github.com/AsukaNeo/swordstoagunfight2.

@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/AsukaNeo/swords-to-a-gunfight-2/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/AsukaNeo/swords-to-a-gunfight-2?include_prereleases&label=download&color=3cc8e6"></a>
+  <a href="https://github.com/AsukaNeo/swordstoagunfight2/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/AsukaNeo/swordstoagunfight2?include_prereleases&label=download&color=3cc8e6"></a>
   <img alt="Version: 0.9 beta" src="https://img.shields.io/badge/version-0.9%20beta-orange">
   <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-blue">
   <img alt="Original: Xbox" src="https://img.shields.io/badge/original-Xbox-107C10">
@@ -16,12 +16,12 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/AsukaNeo/swords-to-a-gunfight-2/releases"><b>Download</b></a>
+  <a href="https://github.com/AsukaNeo/swordstoagunfight2/releases"><b>Download</b></a>
   &nbsp;·&nbsp; <a href="#getting-started">Getting started</a>
   &nbsp;·&nbsp; <a href="#controls">Controls</a>
   &nbsp;·&nbsp; <a href="#settings">Settings</a>
   &nbsp;·&nbsp; <a href="#if-something-goes-wrong">Troubleshooting</a>
-  &nbsp;·&nbsp; <a href="https://github.com/AsukaNeo/swords-to-a-gunfight-2/issues">Report a bug</a>
+  &nbsp;·&nbsp; <a href="https://github.com/AsukaNeo/swordstoagunfight2/issues">Report a bug</a>
   &nbsp;·&nbsp; <a href="#more-ports">More ports</a>
   &nbsp;·&nbsp; <a href="https://ko-fi.com/asukaneo">Support on Ko-fi</a>
 </p>
@@ -30,7 +30,7 @@
 > **Beta (0.9).** Matches play from the menus to the scoreboard, with bots,
 > weapons, effects and sound, at about 45-60 fps. Some things are still rough:
 > see [Known problems](#known-problems). If something goes wrong, please
-> [open an issue](https://github.com/AsukaNeo/swords-to-a-gunfight-2/issues)
+> [open an issue](https://github.com/AsukaNeo/swordstoagunfight2/issues)
 > with `xbox_kernel.log` attached.
 
 ## About
@@ -93,10 +93,10 @@ graphics cards are very welcome.
 
 **Then:**
 
-1. Grab the latest `SwordsToAGunfight2-…-windows-x64.zip` from
-   [Releases](https://github.com/AsukaNeo/swords-to-a-gunfight-2/releases) and
+1. Grab the latest `swordstoagunfight2-…-windows-x64.zip` from
+   [Releases](https://github.com/AsukaNeo/swordstoagunfight2/releases) and
    unzip it wherever you like (not Program Files).
-2. Run `swords_to_a_gunfight_2.exe` and point it at your disc image or
+2. Run `swordstoagunfight2.exe` and point it at your disc image or
    `default.xbe`, or drop either onto the exe. It checks that it's the right
    release first. A disc image is unpacked into a `game` folder next to the
    exe; a folder of game files is used where it is.
@@ -144,7 +144,7 @@ Everything is saved to `swordstoagunfight2.ini` next to the exe.
 ## If something goes wrong
 
 **It froze, closed or slowed right down.** Please open an
-[issue](https://github.com/AsukaNeo/swords-to-a-gunfight-2/issues) saying where
+[issue](https://github.com/AsukaNeo/swordstoagunfight2/issues) saying where
 it happened (which menu or map, how long you'd been playing) and attach
 `xbox_kernel.log`, next to the exe. Each start replaces the log, so grab it
 before you run the game again. Please don't attach game files.
@@ -172,16 +172,16 @@ with **Desktop development with C++**, [CMake](https://cmake.org/download/),
    with this project's patch (the toolkit folder must be called `xboxrecomp`):
    ```bash
    git clone --branch v0.19.0 https://github.com/sp00nznet/xboxrecomp.git
-   cd xboxrecomp && git apply ../swords-to-a-gunfight-2/patches/xboxrecomp-local.patch
+   cd xboxrecomp && git apply ../swordstoagunfight2/patches/xboxrecomp-local.patch
    ```
-2. Put your game in `swords-to-a-gunfight-2/game` (`default.xbe` and the rest
+2. Put your game in `swordstoagunfight2/game` (`default.xbe` and the rest
    of the disc's files).
 3. In Git Bash, in the repository: `./lift.sh` turns the game's code into C in
    `src/recomp/gen/` (a few minutes). It is made from your copy and never
    committed.
 4. `cmake -S . -B build -A x64`, then
-   `cmake --build build --config Release --target swords_to_a_gunfight_2`.
-5. Run `build/Release/swords_to_a_gunfight_2.exe`.
+   `cmake --build build --config Release --target swordstoagunfight2`.
+5. Run `build/Release/swordstoagunfight2.exe`.
 
 For testing, `./run.sh <name>` runs the build with its log in
 `logs/<name>.log`. Release zips come from `tools/make_release.py`, which builds

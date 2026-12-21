@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.20)
 # (../xboxrecomp), and the game's code is lifted into src/recomp/gen/ by
 # lift.sh from your own copy. That folder is never committed.
 
-project(swords_to_a_gunfight_2 C)
+project(swordstoagunfight2 C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)

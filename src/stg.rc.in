@@ -31,7 +31,7 @@ BEGIN
             VALUE "FileVersion",      "@STG_VERSION@"
             VALUE "InternalName",     "Swords to a Gunfight 2"
             VALUE "LegalCopyright",   "Swords to a Gunfight 2 is MIT licensed. The game belongs to its rights holders."
-            VALUE "OriginalFilename", "swords_to_a_gunfight_2.exe"
+            VALUE "OriginalFilename", "swordstoagunfight2.exe"
             VALUE "ProductName",      "Swords to a Gunfight 2"
             VALUE "ProductVersion",   "@STG_VERSION@"
         END

@@ -12,9 +12,9 @@
 cd "$(dirname "$0")"
 mkdir -p logs
 LOG=logs/$1.log
-RECOMP_WATCHDOG_SECS=${2:-30} ./build/Release/swords_to_a_gunfight_2.exe > $LOG 2>&1 &
+RECOMP_WATCHDOG_SECS=${2:-30} ./build/Release/swordstoagunfight2.exe > $LOG 2>&1 &
 PID=$!
-( sleep ${3:-60}; taskkill //F //IM swords_to_a_gunfight_2.exe >/dev/null 2>&1 ) &
+( sleep ${3:-60}; taskkill //F //IM swordstoagunfight2.exe >/dev/null 2>&1 ) &
 KILLER=$!
 wait $PID; echo "exit=$?"
 kill $KILLER 2>/dev/null
