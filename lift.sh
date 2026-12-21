@@ -24,3 +24,9 @@ py -3 -m tools.disasm "$XBE" --analysis-json $AJ --text-only --extra-sections $S
 py -3 -m tools.func_id "$XBE" | tail -3
 py -3 -m tools.abi_analysis "$XBE" | tail -3
 py -3 -m tools.recomp "$XBE" --all --split 250 --back-edge-yield --cxx-eh --entry-stubs $SPIN --gen-dir "$ROOT/src/recomp/gen" --exclude-manual "$ROOT/src/recomp_manual.c" 2>&1 | tail -8
+# Registers in locals per function (tools/recomp/reg_locals.py): about 17 %
+# less game-thread work per frame. STG_REG_LOCALS=0 keeps the plain output.
+if [ "${STG_REG_LOCALS:-1}" != 0 ]; then
+  cp templates/runtime/recomp_types.h "$ROOT/src/recomp/gen/recomp_types.h"
+  py -3 tools/recomp/reg_locals.py "$ROOT/src/recomp/gen"
+fi

@@ -1,5 +1,8 @@
 # derived from the game: never commit
 src/recomp/gen/
+src/recomp/gen-locals/
+build-clang/
+build-locals/
 game/
 game_files/
 texdump/

@@ -17,7 +17,10 @@ add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
 
 # CONFIGURE_DEPENDS so a re-lift that adds or removes a file is picked up
 # without re-running cmake by hand.
-file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "src/recomp/gen/*.c")
+# STG_GEN_DIR: the generated C to build (src/recomp/gen; a copy run through
+# xboxrecomp/tools/recomp/reg_locals.py, say, to compare).
+set(STG_GEN_DIR "src/recomp/gen" CACHE STRING "Directory of the lifted C")
+file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "${STG_GEN_DIR}/*.c")
 
 add_executable(${PROJECT_NAME} WIN32
     src/main.c
