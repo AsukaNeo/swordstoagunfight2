@@ -3,13 +3,12 @@
 </p>
 
 <p align="center">
-  <b>A recompilation of <i>Unreal Championship 2: The Liandri Conflict</i> for the original Xbox, running natively on Windows.</b><br>
+  <b><i>Unreal Championship 2: The Liandri Conflict</i> for the original Xbox, recompiled to run natively on Windows.</b><br>
   You bring your own copy of the game.
 </p>
 
 <p align="center">
   <a href="https://github.com/AsukaNeo/swordstoagunfight2/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/AsukaNeo/swordstoagunfight2?include_prereleases&label=download&color=3cc8e6"></a>
-  <img alt="Version: 0.9 beta" src="https://img.shields.io/badge/version-0.9%20beta-orange">
   <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-blue">
   <img alt="Original: Xbox" src="https://img.shields.io/badge/original-Xbox-107C10">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-lightgrey"></a>
@@ -23,9 +22,9 @@
 <p align="center">
   <a href="https://github.com/AsukaNeo/swordstoagunfight2/releases"><b>Download</b></a>
   &nbsp;·&nbsp; <a href="#getting-started">Getting started</a>
-  &nbsp;·&nbsp; <a href="#controls">Controls</a>
   &nbsp;·&nbsp; <a href="#settings">Settings</a>
   &nbsp;·&nbsp; <a href="#if-something-goes-wrong">Troubleshooting</a>
+  &nbsp;·&nbsp; <a href="CHANGELOG.md">Changelog</a>
   &nbsp;·&nbsp; <a href="https://github.com/AsukaNeo/swordstoagunfight2/issues">Report a bug</a>
   &nbsp;·&nbsp; <a href="#more-ports">More ports</a>
   &nbsp;·&nbsp; <a href="https://ko-fi.com/asukaneo">Support on Ko-fi</a>
@@ -274,3 +273,7 @@ every start. Please don't ask for game files or disc images, and don't share the
 
 The MIT licence ([LICENSE](LICENSE), [NOTICE](NOTICE)) covers this project's own
 code. The software comes as is, without warranty of any kind.
+
+<p align="center">
+  <img src="assets/asukaneo-mark.png" alt="AsukaNeo" width="96">
+</p>
