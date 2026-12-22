@@ -22,7 +22,7 @@
 <p align="center">
   <a href="https://github.com/AsukaNeo/swordstoagunfight2/releases"><b>Download</b></a>
   &nbsp;·&nbsp; <a href="#getting-started">Getting started</a>
-  &nbsp;·&nbsp; <a href="#settings">Settings</a>
+  &nbsp;·&nbsp; <a href="#controls-and-settings">Settings</a>
   &nbsp;·&nbsp; <a href="#if-something-goes-wrong">Troubleshooting</a>
   &nbsp;·&nbsp; <a href="CHANGELOG.md">Changelog</a>
   &nbsp;·&nbsp; <a href="https://github.com/AsukaNeo/swordstoagunfight2/issues">Report a bug</a>
@@ -121,48 +121,11 @@ graphics cards are very welcome.
 To update, unzip the new version over the old one. Your saves and settings stay
 put.
 
-## Controls
+## Controls and settings
 
-Any Xbox-style controller works, and so do the DualShock 4 and DualSense, with
-the game's own layout.
+Any Xbox-style controller works, and so do the DualShock 4 and DualSense, with rumble. The keyboard works too.
 
-**Keyboard:** WASD or the keypad is the left stick, IJKL the right stick, the
-arrow keys the D-pad, Z/X/C/V the A/B/X/Y buttons, 1 and 3 the triggers, Q and
-E White and Black, Shift and Ctrl the stick clicks, Enter Start and Backspace
-Back.
-
-| Key | What it does |
-|---|---|
-| F10, or Back+Start | Settings menu |
-| Alt+Enter or F11 | Windowed or fullscreen |
-| F12 | Screenshot |
-
-## Settings
-
-Press **F10**, or **Back+Start** on the pad, at any time, or choose Settings on
-the title card:
-
-- **Fullscreen**, **VSync**, **Scale** (fit, integer or stretch) and the
-  **Filter** used to scale the picture to your window
-- **Renderer**: Direct3D 11 (the default) or Vulkan on the GPU, or the console's
-  way on the CPU
-- **Render resolution**: up to 8x the Xbox's (5120x3840)
-- **Anisotropic filtering** up to 16x, **Sharpening** (AMD FidelityFX CAS),
-  **Anti-aliasing** (SMAA or FXAA), **FSR 1** as the window filter, **HUD and
-  menu upscaling** and **Brightness**
-- **Rumble**, an extra **stick dead zone** and **square stick**
-- **PlayStation pads**: DualShock 4 and DualSense work directly, by USB or
-  Bluetooth
-- **Master volume**, **Take screenshot**, **Save settings**, **Exit to Windows**
-- **Fighters** per match, up to 16 (see [Up to 16 fighters](#up-to-16-fighters))
-
-Everything is saved to `swordstoagunfight2.ini` next to the exe.
-
-**Fighters** (Gameplay) works in every arena whose rules leave **Bots** on
-Auto, the default. Your game files aren't changed: an edited copy of the arena
-list goes into the cache folder. For a count the menu doesn't offer, put
-`fighters=` with any number from 2 to 16 under `[game]` in
-`swordstoagunfight2.ini`.
+Press **F10** (or **Back+Start** on a pad) at any time for the settings menu. Everything is there, including the controls for your pad or keyboard, and it's saved in `swordstoagunfight2.ini` next to the game. **F11** switches between windowed and fullscreen, and **F12** takes a screenshot.
 
 ## If something goes wrong
 
