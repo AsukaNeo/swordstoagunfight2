@@ -7532,10 +7532,10 @@ index 0000000..69f2a53
 +#endif
 diff --git a/src/kernel/nv2a_gpu_d3d11.cpp b/src/kernel/nv2a_gpu_d3d11.cpp
 new file mode 100644
-index 0000000..4743664
+index 0000000..b5ecac9
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu_d3d11.cpp
-@@ -0,0 +1,4818 @@
+@@ -0,0 +1,5144 @@
 +#include "nv2a_gpu.h"
 +#include <d3d11.h>
 +#include <d3d11_1.h>
@@ -7605,6 +7605,7 @@ index 0000000..4743664
 +    uint64_t color_clear_publications, depth_clear_publications, clear_readback_bytes_avoided;
 +    uint64_t texture_created, texture_updated, texture_update_bytes;
 +    uint64_t texture_evicted, texture_cache_entries, texture_cache_bytes;
++    uint64_t shaders_deferred, shaders_swapped;
 +    uint64_t texture_decode_failures, texture_create_failures;
 +    uint64_t fixed_draws, lit_draws, skinned_draws, texgen_draws, texture_matrix_draws;
 +    uint64_t signed_texture_stages, packed_texture_stages;
@@ -7660,6 +7661,9 @@ index 0000000..4743664
 +                 (unsigned long long)gpu_timing.texture_cache_entries,
 +                 (double)gpu_timing.texture_cache_bytes / 1048576.0,
 +                 (unsigned long long)gpu_timing.texture_evicted);
++    if (gpu_timing.shaders_deferred)                                     /* [as1] */
++        std::fprintf(stderr, "[GPU-D3D11] shaders: %llu drawn quick first, %llu optimised swapped in\n",
++                     (unsigned long long)gpu_timing.shaders_deferred, (unsigned long long)gpu_timing.shaders_swapped);
 +    std::fprintf(stderr, "[GPU-D3D11] surfaces: %llu color created, %llu depth created; %llu color refreshed, %llu depth refreshed\n",
 +                 (unsigned long long)gpu_timing.color_created, (unsigned long long)gpu_timing.depth_surface_created,
 +                 (unsigned long long)gpu_timing.color_refreshed, (unsigned long long)gpu_timing.depth_refreshed);
@@ -8053,6 +8057,8 @@ index 0000000..4743664
 +    ComPtr<ID3D11VertexShader> shader;
 +    ComPtr<ID3D11InputLayout> layout;
 +    uint64_t last_used, bytecode_bytes;
++    bool interpreted = false;      /* [as1] drawn by the interpreter until compiled */
++    uint64_t program_id = 0;
 +};
 +static std::vector<VertexVariant> vertex_variants;
 +
@@ -8067,8 +8073,10 @@ index 0000000..4743664
 + * file read. Under the Vulkan back end the blobs are the shim's (SPIR-V) and
 + * its optimisation flag carries a tag, so the two back ends never read each
 + * other's files. RECOMP_SHADER_CACHE=0 turns it off. */
++enum { CACHE_COMPILE = 0, CACHE_ONLY = 1, COMPILE_NO_STORE = 2 };
 +static HRESULT compile_cached(const char *source, size_t size, const char *name, const D3D_SHADER_MACRO *macros,
-+                              const char *entry, const char *target, UINT flags, ID3DBlob **code, ID3DBlob **errors)
++                              const char *entry, const char *target, UINT flags, ID3DBlob **code, ID3DBlob **errors,
++                              int mode = CACHE_COMPILE)
 +{
 +    static std::string directory;
 +    static int enabled = -1;
@@ -8096,7 +8104,7 @@ index 0000000..4743664
 +    char file[32];
 +    std::snprintf(file, sizeof file, "\\%016llx.cso", (unsigned long long)hash);
 +    std::string path = directory + file;
-+    if (enabled) {
++    if (enabled && mode != COMPILE_NO_STORE) {
 +        if (FILE *f = std::fopen(path.c_str(), "rb")) {
 +            std::fseek(f, 0, SEEK_END);
 +            long bytes = std::ftell(f);
@@ -8108,8 +8116,9 @@ index 0000000..4743664
 +            if (*code) { (*code)->Release(); *code = nullptr; }
 +        }
 +    }
++    if (mode == CACHE_ONLY) return E_FAIL;
 +    HRESULT result = D3DCompile(source, size, name, macros, nullptr, entry, target, flags, 0, code, errors);
-+    if (SUCCEEDED(result) && enabled) {
++    if (SUCCEEDED(result) && enabled && mode != COMPILE_NO_STORE) {
 +        std::string temporary = path + ".tmp";
 +        if (FILE *f = std::fopen(temporary.c_str(), "wb")) {
 +            bool written = std::fwrite((*code)->GetBufferPointer(), 1, (*code)->GetBufferSize(), f) == (*code)->GetBufferSize();
@@ -8288,10 +8297,250 @@ index 0000000..4743664
 +    return source;
 +}
 +
++/* [as1] Shaders without the hitch. A guest vertex program or combiner setup
++ * seen for the first time compiled at full optimisation on the walker's
++ * thread: 30-150 ms with the frame held, at any optimisation level. Swords to
++ * a Gunfight 2 builds vertex programs per material and light mix all match
++ * long (often a word or two apart), so the disk cache never holds them all:
++ * the stutter players saw. Now a new shader that is not in the disk cache is
++ * drawn at once by a generic one -- an interpreter of NV2A vertex programs
++ * (the program in a constant buffer), and for combiners the uncompiled
++ * ps_main, which reads its stages from the constants -- while a worker
++ * thread compiles the exact shader into the disk cache; it replaces the
++ * generic one at the next lookup after it is ready. D3D11 build only.
++ * RECOMP_ASYNC_SHADERS=0 compiles on the spot, as before; =generic never
++ * swaps the generic shaders out (to check them). */
++#ifndef VKD_SHADER_CACHE_TAG
++#define NV2A_ASYNC_SHADERS 1
++#endif
++#ifdef NV2A_ASYNC_SHADERS
++struct ShaderJob {
++    int kind;                                   /* 0 vertex, 1 pixel */
++    std::vector<uint32_t> key;
++    std::string source, name, entry, target;
++    std::vector<std::pair<std::string, std::string>> macros;
++    ComPtr<ID3DBlob> code;
++};
++static std::mutex shader_job_lock;
++static std::condition_variable shader_job_wake;
++static std::deque<ShaderJob> shader_jobs, shader_done;
++static volatile LONG shader_done_count;
++static ComPtr<ID3D11VertexShader> interpreter_vertex;
++static ComPtr<ID3D11InputLayout> interpreter_layout;
++static ComPtr<ID3D11PixelShader> generic_pixel;
++static ComPtr<ID3D11Buffer> interpreter_program;
++static uint64_t interpreter_uploaded, interpreter_next_id;
++
++static bool async_shaders()
++{
++    static const bool enabled = []() {
++        const char *value = std::getenv("RECOMP_ASYNC_SHADERS");
++        return !value || std::strcmp(value, "0") != 0;
++    }();
++    return enabled;
++}
++
++static void shader_worker()
++{
++    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
++    for (;;) {
++        ShaderJob job;
++        {
++            std::unique_lock<std::mutex> hold(shader_job_lock);
++            shader_job_wake.wait(hold, [] { return !shader_jobs.empty(); });
++            job = std::move(shader_jobs.front());
++            shader_jobs.pop_front();
++        }
++        std::vector<D3D_SHADER_MACRO> macros;
++        for (const auto &m : job.macros) macros.push_back({m.first.c_str(), m.second.c_str()});
++        macros.push_back({nullptr, nullptr});
++        ComPtr<ID3DBlob> errors;
++        if (FAILED(compile_cached(job.source.data(), job.source.size(), job.name.c_str(), macros.data(),
++                                  job.entry.c_str(), job.target.c_str(),
++                                  D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, &job.code, &errors))) {
++            std::fprintf(stderr, "[GPU-D3D11] background %s compile failed: %s\n", job.target.c_str(),
++                         errors ? (const char *)errors->GetBufferPointer() : "?");
++            continue;                               /* the generic shader stays */
++        }
++        std::lock_guard<std::mutex> hold(shader_job_lock);
++        shader_done.push_back(std::move(job));
++        InterlockedIncrement(&shader_done_count);
++    }
++}
++
++static void queue_shader_job(int kind, const std::vector<uint32_t> &key, const char *source, size_t size,
++                             const char *name, const D3D_SHADER_MACRO *macros, const char *entry, const char *target)
++{
++    static std::once_flag started;
++    static const bool keep_generic = [] { const char *v = std::getenv("RECOMP_ASYNC_SHADERS"); return v && !std::strcmp(v, "generic"); }();
++    gpu_timing.shaders_deferred++;
++    if (keep_generic) return;          /* =generic: draw with the generic shaders only (a check of them) */
++    std::call_once(started, [] { std::thread(shader_worker).detach(); });
++    ShaderJob job;
++    job.kind = kind; job.key = key; job.source.assign(source, size);
++    job.name = name; job.entry = entry; job.target = target;
++    for (const D3D_SHADER_MACRO *m = macros; m && m->Name; m++) job.macros.emplace_back(m->Name, m->Definition);
++    std::lock_guard<std::mutex> hold(shader_job_lock);
++    shader_jobs.push_back(std::move(job));
++    shader_job_wake.notify_one();
++}
++
++static void take_finished_shaders();
++
++/* The interpreter: vertex_program_source's translation, done per vertex from
++ * the program words (GuestProgram, b2) instead of unrolled at compile time. */
++static const char interpreter_vertex_source[] = R"HLSL(
++cbuffer GuestProgram : register(b2) { uint4 programCount; uint4 programWords[136]; };
++float4 vp_swizzle(float4 v,uint s){ return float4(v[(s>>6)&3],v[(s>>4)&3],v[(s>>2)&3],v[s&3]); }
++float4 vp_mask(float4 target,float4 result,uint mask){ return bool4((mask&8)!=0,(mask&4)!=0,(mask&2)!=0,(mask&1)!=0)?result:target; }
++Pixel vs_guest(GuestVertex input) {
++ float4 attributes[16];
++ attributes[0]=input.attribute0; attributes[1]=input.attribute1; attributes[2]=input.attribute2; attributes[3]=input.attribute3;
++ attributes[4]=input.attribute4; attributes[5]=input.attribute5; attributes[6]=input.attribute6; attributes[7]=input.attribute7;
++ attributes[8]=input.attribute8; attributes[9]=input.attribute9; attributes[10]=input.attribute10; attributes[11]=input.attribute11;
++ attributes[12]=input.attribute12; attributes[13]=input.attribute13; attributes[14]=input.attribute14; attributes[15]=input.attribute15;
++ float4 temporary[13]; float4 outputs[16]; int address=0;
++ [unroll]for(uint t=0;t<13;t++)temporary[t]=0; [unroll]for(uint o=0;o<16;o++)outputs[o]=float4(0,0,0,1);
++ [loop]for(uint pc=0;pc<programCount.x;pc++){
++  uint4 w=programWords[pc];
++  uint mac=(w.y>>21)&15, ilu=(w.y>>25)&7, inputIndex=(w.y>>9)&15, constantIndex=(w.y>>13)&255;
++  uint destination=(w.w>>20)&15, output=(w.w>>3)&255;
++  uint macMask=(w.w>>24)&15, iluMask=(w.w>>16)&15, outputMask=(w.w>>12)&15;
++  bool relative=(w.w&2)!=0;
++  uint usage=(mac!=0?1u:0u)|((mac==2||(mac>=4&&mac<=12))?2u:0u)|((mac==3||mac==4||ilu!=0)?4u:0u);
++  uint constantSlot=relative?(uint)clamp((int)constantIndex+address,0,191):constantIndex;
++  float4 operand[3];
++  [unroll]for(uint k=0;k<3;k++){
++   uint mux,tmp,swz,neg;
++   if(k==0){mux=(w.z>>26)&3; tmp=w.z>>28; swz=w.y&255; neg=(w.y>>8)&1;}
++   else if(k==1){mux=(w.z>>11)&3; tmp=(w.z>>13)&15; swz=(w.z>>17)&255; neg=(w.z>>25)&1;}
++   else {mux=(w.w>>28)&3; tmp=((w.z&3)<<2)|(w.w>>30); swz=(w.z>>2)&255; neg=(w.z>>10)&1;}
++   float4 v=0;
++   if(usage&(1u<<k)){
++    if(mux==1)v=tmp==12?outputs[0]:temporary[min(tmp,12u)];
++    else if(mux==2)v=attributes[inputIndex];
++    else if(mux==3)v=vertexConstants[min(constantSlot,191u)];
++    v=vp_swizzle(v,swz); if(neg)v=-v;
++   }
++   operand[k]=v;
++  }
++  float4 aa=operand[0],bb=operand[1],cc=operand[2];
++  precise float4 macResult=0; float4 iluResult=0;
++  if(mac==1)macResult=aa;
++  else if(mac==2)macResult=guest_multiply(aa,bb);
++  else if(mac==3)macResult=aa+cc;
++  else if(mac==4)macResult=guest_multiply(aa,bb)+cc;
++  else if(mac>=5&&mac<=7){ float4 product=guest_multiply(aa,bb); float sum=product.x+product.y+product.z;
++   if(mac==6)sum+=bb.w; else if(mac==7)sum+=product.w; macResult=sum; }
++  else if(mac==8)macResult=float4(1,guest_multiply(aa,bb).y,aa.z,bb.w);
++  else if(mac==9)macResult=min(aa,bb);
++  else if(mac==10)macResult=max(aa,bb);
++  else if(mac==11)macResult=float4(aa<bb);
++  else if(mac==12)macResult=float4(aa>=bb);
++  if(ilu==1)iluResult=cc;
++  else if(ilu==2)iluResult=1/cc.x;
++  else if(ilu==3){ float reciprocal=1/cc.x; iluResult=(reciprocal<0?-1:1)*clamp(abs(reciprocal),5.421010862427522e-20,1.8446744073709552e19); }
++  else if(ilu==4)iluResult=1/sqrt(abs(cc.x));
++  else if(ilu==5)iluResult=float4(exp2(floor(cc.x)),cc.x-floor(cc.x),exp2(cc.x),1);
++  else if(ilu==6){ float scalar=abs(cc.x); float exponent=log2(scalar); iluResult=float4(floor(exponent),scalar==0?1:scalar/exp2(floor(exponent)),exponent,1); }
++  else if(ilu==7)iluResult=float4(1,max(cc.x,0),cc.x>0?pow(max(cc.y,0),clamp(cc.w,-127.99609375,127.99609375)):0,1);
++  bool selectedIlu=(w.w&4)!=0;
++  if(outputMask!=0 && (selectedIlu?ilu!=0:mac!=0) && (w.w&0x800)!=0){
++   float4 result=selectedIlu?iluResult:macResult;
++   uint slot=output&15;
++   if(slot==15)address=(int)floor(result.x+0.001);
++   else if(slot==5)outputs[5].x=(outputMask&8)?result.x:(outputMask&4)?result.y:(outputMask&2)?result.z:result.w;
++   else outputs[slot]=vp_mask(outputs[slot],result,outputMask);
++  }
++  if(mac==13)address=(int)floor(aa.x+0.001);
++  else if(mac!=0 && macMask!=0 && !(ilu!=0 && destination==1)){
++   if(destination==12)outputs[0]=vp_mask(outputs[0],macResult,macMask);
++   else temporary[min(destination,12u)]=vp_mask(temporary[min(destination,12u)],macResult,macMask);
++  }
++  if(ilu!=0 && iluMask!=0){
++   uint iluDestination=mac!=0?1u:destination;
++   if(iluDestination==12)outputs[0]=vp_mask(outputs[0],iluResult,iluMask);
++   else temporary[min(iluDestination,12u)]=vp_mask(temporary[min(iluDestination,12u)],iluResult,iluMask);
++  }
++ }
++ Vertex bridge=(Vertex)0; bridge.position=outputs[0]; if(asuint(bridge.position.w)==0)bridge.position.w=1; bridge.diffuse=saturate(outputs[3]); bridge.specular=saturate(outputs[4]); bridge.tex0=outputs[9]; bridge.tex1=outputs[10]; bridge.tex2=outputs[11]; bridge.tex3=outputs[12]; bridge.fogCoordinate=outputs[5].x; Pixel result=vs_main(bridge); result.fog=fog_factor(outputs[5].x); return result;
++}
++)HLSL";
++
++/* Build the generic shaders once (through the disk cache). Without them a
++ * new shader compiles on the spot, as before. */
++static bool create_generic_shaders()
++{
++    static int state = 0;                       /* 0 untried, 1 ready, -1 failed */
++    if (state) return state > 0;
++    state = -1;
++    std::string source = "#define NV_FIXED_TRANSFORM 0\n";
++    source += nv2a_gpu_shader_source;
++    source += "\nstruct GuestVertex {\n";
++    for (uint32_t attribute = 0; attribute < 16; attribute++)
++        source += "float4 attribute" + std::to_string(attribute) + ":TEXCOORD" + std::to_string(attribute) + ";\n";
++    source += "};\n";
++    source += interpreter_vertex_source;
++    const UINT optimised = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS;
++    ComPtr<ID3DBlob> code, errors;
++    if (FAILED(compile_cached(source.data(), source.size(), "NV2A-interpreter", nullptr, "vs_guest", "vs_5_0",
++                              optimised, &code, &errors))) {
++        std::fprintf(stderr, "[GPU-D3D11] vertex interpreter: %s\n", errors ? (const char *)errors->GetBufferPointer() : "failed");
++        return false;
++    }
++    D3D11_INPUT_ELEMENT_DESC elements[16] = {};
++    for (uint32_t attribute = 0; attribute < 16; attribute++) {
++        elements[attribute].SemanticName = "TEXCOORD"; elements[attribute].SemanticIndex = attribute;
++        elements[attribute].Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
++        elements[attribute].AlignedByteOffset = (UINT)offsetof(Nv2aGpuVertex, attributes) + attribute * 16;
++        elements[attribute].InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
++    }
++    if (FAILED(device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &interpreter_vertex)) ||
++        FAILED(device->CreateInputLayout(elements, 16, code->GetBufferPointer(), code->GetBufferSize(), &interpreter_layout)))
++        return false;
++    code.Reset(); errors.Reset();
++    if (FAILED(compile_cached(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1, "NV2A-generic", nullptr,
++                              "ps_main", "ps_5_0", optimised, &code, &errors))) {
++        std::fprintf(stderr, "[GPU-D3D11] generic pixel shader: %s\n", errors ? (const char *)errors->GetBufferPointer() : "failed");
++        return false;
++    }
++    if (FAILED(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &generic_pixel)))
++        return false;
++    D3D11_BUFFER_DESC desc = {};
++    desc.ByteWidth = 16 * 137; desc.Usage = D3D11_USAGE_DYNAMIC;
++    desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER; desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
++    if (FAILED(device->CreateBuffer(&desc, nullptr, &interpreter_program))) return false;
++    std::fprintf(stderr, "[GPU-D3D11] generic shaders ready: new shaders compile in the background\n");
++    state = 1;
++    return true;
++}
++
++/* Before a draw with an interpreted variant: its program into b2. */
++static void bind_interpreter_program(const VertexVariant &variant)
++{
++    if (interpreter_uploaded != variant.program_id) {
++        D3D11_MAPPED_SUBRESOURCE map;
++        if (SUCCEEDED(context->Map(interpreter_program.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) {
++            uint32_t *words = (uint32_t *)map.pData;
++            std::memset(words, 0, 16 * 137);
++            words[0] = (uint32_t)(variant.key.size() / 4);
++            std::memcpy(words + 4, variant.key.data(), variant.key.size() * sizeof(uint32_t));
++            context->Unmap(interpreter_program.Get(), 0);
++        }
++        interpreter_uploaded = variant.program_id;
++    }
++    ID3D11Buffer *buffer = interpreter_program.Get();
++    context->VSSetConstantBuffers(2, 1, &buffer);
++}
++#endif
++
 +static VertexVariant *get_vertex_shader(const Nv2aGpuDraw &state)
 +{
 +    uint32_t words = vertex_program_word_count(state);
 +    if (!words) return nullptr;
++#ifdef NV2A_ASYNC_SHADERS
++    if (shader_done_count) take_finished_shaders();
++#endif
 +    for (auto &cached : vertex_variants) if (cached.key.size() == words &&
 +        !std::memcmp(cached.key.data(), state.vertex_program + state.vertex_start, words * sizeof(uint32_t))) {
 +        cached.last_used = ++shader_use_serial;
@@ -8306,8 +8555,19 @@ index 0000000..4743664
 +    std::string source = vertex_program_source(variant.key, false);
 +    if (source.empty()) return nullptr;
 +    ComPtr<ID3DBlob> code, errors;
-+    HRESULT result = compile_cached(source.data(), source.size(), "NV2A-vertex", nullptr, "vs_guest", "vs_5_0",
-+                                    D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, &code, &errors);
++    const UINT optimised = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS;
++#ifdef NV2A_ASYNC_SHADERS
++    if (async_shaders() && variant.key.size() <= 136 * 4 && create_generic_shaders() &&
++        FAILED(compile_cached(source.data(), source.size(), "NV2A-vertex", nullptr, "vs_guest", "vs_5_0",
++                              optimised, &code, &errors, CACHE_ONLY))) {
++        queue_shader_job(0, variant.key, source.data(), source.size(), "NV2A-vertex", nullptr, "vs_guest", "vs_5_0");
++        variant.shader = interpreter_vertex; variant.layout = interpreter_layout;
++        variant.interpreted = true; variant.bytecode_bytes = 1; variant.program_id = ++interpreter_next_id;
++        return cache_shader_variant(vertex_variants, std::move(variant));
++    }
++#endif
++    HRESULT result = code ? S_OK : compile_cached(source.data(), source.size(), "NV2A-vertex", nullptr, "vs_guest",
++                                                  "vs_5_0", optimised, &code, &errors);
 +    if (FAILED(result)) {
 +        gpu_timing.vertex_shader_failures++;
 +        std::fprintf(stderr, "[GPU-D3D11] vertex compile: %s\n", errors ? (const char *)errors->GetBufferPointer() : "failed");
@@ -8404,6 +8664,9 @@ index 0000000..4743664
 +        variant.key[4+stage*4] = state.combiners.rgb_input[stage]; variant.key[5+stage*4] = state.combiners.alpha_input[stage];
 +        variant.key[6+stage*4] = state.combiners.rgb_output[stage]; variant.key[7+stage*4] = state.combiners.alpha_output[stage];
 +    }
++#ifdef NV2A_ASYNC_SHADERS
++    if (shader_done_count) take_finished_shaders();
++#endif
 +    for (auto &cached : shader_variants) if (cached.key == variant.key) {
 +        cached.last_used = ++shader_use_serial;
 +        gpu_timing.pixel_shader_hits++;
@@ -8443,8 +8706,21 @@ index 0000000..4743664
 +        {"NV_DEPTH_SEMANTIC",variant.key[36] ? "SV_DepthGreaterEqual" : "SV_DEPTH"}, {nullptr,nullptr}
 +    };
 +    ComPtr<ID3DBlob> code, errors;
-+    HRESULT result = compile_cached(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1, "NV2A-guest", definitions,
-+                                    "ps_main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, &code, &errors);
++    const UINT optimised = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS;
++#ifdef NV2A_ASYNC_SHADERS
++    if (async_shaders() && create_generic_shaders() &&
++        FAILED(compile_cached(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1, "NV2A-guest", definitions,
++                              "ps_main", "ps_5_0", optimised, &code, &errors, CACHE_ONLY))) {
++        queue_shader_job(1, std::vector<uint32_t>(variant.key.begin(), variant.key.end()), nv2a_gpu_shader_source,
++                         sizeof nv2a_gpu_shader_source - 1, "NV2A-guest", definitions, "ps_main", "ps_5_0");
++        variant.shader = generic_pixel; variant.bytecode_bytes = 1;
++        auto *cached = cache_shader_variant(shader_variants, std::move(variant));
++        return cached ? cached->shader.Get() : nullptr;
++    }
++#endif
++    HRESULT result = code ? S_OK : compile_cached(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1,
++                                                  "NV2A-guest", definitions, "ps_main", "ps_5_0", optimised,
++                                                  &code, &errors);
 +    if (FAILED(result)) {
 +        gpu_timing.pixel_shader_failures++;
 +        std::fprintf(stderr, "[GPU-D3D11] guest shader compile: %s\n", errors ? (const char *)errors->GetBufferPointer() : "failed");
@@ -8455,6 +8731,53 @@ index 0000000..4743664
 +    auto *cached = cache_shader_variant(shader_variants, std::move(variant));
 +    return cached ? cached->shader.Get() : nullptr;
 +}
++
++#ifdef NV2A_ASYNC_SHADERS
++static void take_finished_shaders()
++{
++    std::deque<ShaderJob> done;
++    {
++        std::lock_guard<std::mutex> hold(shader_job_lock);
++        done.swap(shader_done);
++        shader_done_count = 0;
++    }
++    for (auto &job : done) {
++        if (job.kind == 0) {
++            for (auto &cached : vertex_variants)
++                if (cached.key == job.key) {
++                    D3D11_INPUT_ELEMENT_DESC elements[16] = {};
++                    for (uint32_t attribute = 0; attribute < 16; attribute++) {
++                        elements[attribute].SemanticName = "TEXCOORD"; elements[attribute].SemanticIndex = attribute;
++                        elements[attribute].Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
++                        elements[attribute].AlignedByteOffset = (UINT)offsetof(Nv2aGpuVertex, attributes) + attribute * 16;
++                        elements[attribute].InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
++                    }
++                    ComPtr<ID3D11VertexShader> shader; ComPtr<ID3D11InputLayout> layout;
++                    if (SUCCEEDED(device->CreateVertexShader(job.code->GetBufferPointer(), job.code->GetBufferSize(),
++                                                             nullptr, &shader)) &&
++                        SUCCEEDED(device->CreateInputLayout(elements, 16, job.code->GetBufferPointer(),
++                                                            job.code->GetBufferSize(), &layout))) {
++                        cached.shader = shader; cached.layout = layout; cached.interpreted = false;
++                        cached.bytecode_bytes = job.code->GetBufferSize();
++                    }
++                    break;
++                }
++        } else {
++            for (auto &cached : shader_variants)
++                if (job.key.size() == cached.key.size() &&
++                    std::equal(cached.key.begin(), cached.key.end(), job.key.begin())) {
++                    ComPtr<ID3D11PixelShader> shader;
++                    if (SUCCEEDED(device->CreatePixelShader(job.code->GetBufferPointer(), job.code->GetBufferSize(),
++                                                            nullptr, &shader))) {
++                        cached.shader = shader; cached.bytecode_bytes = job.code->GetBufferSize();
++                    }
++                    break;
++                }
++        }
++        gpu_timing.shaders_swapped++;
++    }
++}
++#endif
 +
 +template<typename SurfaceType>
 +static void mark_written_mask(SurfaceType &surface, const D3D11_BOX &region)
@@ -12218,6 +12541,9 @@ index 0000000..4743664
 +                                    state->topology == NV2A_GPU_TOPOLOGY_POINTS ? D3D11_PRIMITIVE_TOPOLOGY_POINTLIST :
 +                                    D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 +    context->VSSetShader(guest_vertex ? guest_vertex->shader.Get() : vertex_shader.Get(), nullptr, 0);
++#ifdef NV2A_ASYNC_SHADERS
++    if (guest_vertex && guest_vertex->interpreted) bind_interpreter_program(*guest_vertex);
++#endif
 +    ID3D11GeometryShader *geometry = state->topology == NV2A_GPU_TOPOLOGY_LINES ? line_geometry_shader.Get() :
 +        state->topology == NV2A_GPU_TOPOLOGY_POINTS ? point_geometry_shader.Get() :
 +        guest_vertex || state->fixed_transform || state->flat_shading ? geometry_shader.Get() : nullptr;
