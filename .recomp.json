@@ -15,7 +15,7 @@
   ],
   "toolchain": "Xboxrecomp",
   "started": "2026-10-27",
-  "notes": "Beta (0.9). Matches against bots play from the menus to the scoreboard with music, speech and effects at about 45-60 fps on Direct3D 11, up to 8x the Xbox resolution, with SMAA, FSR 1 and HUD upscaling. Needs your own copy (title 4D570021 v1, USA/Europe). Known: shadows can flicker, sound can be a little garbled, and rarely the menus before a match slow to a crawl.",
+  "notes": "Beta (0.9.1). Matches against bots, up to 16 fighters, play from the menus to the scoreboard with music, speech and effects at about 55-60 fps on Direct3D 11, up to 8x the Xbox resolution, with SMAA, FSR 1 and HUD upscaling. Needs your own copy (title 4D570021 v1, USA/Europe). Known: short stutters now and then, shadows can flicker, sound can be a little garbled, and rarely the menus before a match slow to a crawl.",
   "approach": "Static recompilation of the XBE to C with xboxrecomp; NV2A pushbuffers, including the game's prebuilt ones, drawn by a Direct3D 11 back end (Vulkan optional)",
   "maintainers": [
     {
@@ -39,6 +39,7 @@
     "launcher"
   ],
   "help": [
+    "Short stutters",
     "Shadow flicker",
     "Garbled audio at times",
     "Rare slowdown in the menus before a match",

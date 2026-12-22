@@ -16,6 +16,11 @@
 </p>
 
 <p align="center">
+  <a href="https://decompbuddy.com/games/unreal-championship-2-the-liandri-conflict-swords-to-a-gunfight-2-xbox"><img alt="Listed on Decomp Buddy" src="https://decompbuddy.com/badge.svg"></a>
+  <a href="https://decompbuddy.com/games/unreal-championship-2-the-liandri-conflict-swords-to-a-gunfight-2-xbox?install"><img alt="Install With Decomp Buddy" src="https://decompbuddy.com/install-button.svg"></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/AsukaNeo/swordstoagunfight2/releases"><b>Download</b></a>
   &nbsp;·&nbsp; <a href="#getting-started">Getting started</a>
   &nbsp;·&nbsp; <a href="#controls">Controls</a>
@@ -78,8 +83,10 @@ graphics cards are very welcome.
 - **Sound can sound a little garbled** at times.
 - Rarely, the game **slows to a crawl in the menus before a match** and doesn't
   recover; restart it if that happens.
-- The frame rate dips below 60 in busy moments.
-- The Vulkan renderer hasn't been tested with this game yet; Direct3D 11 is the
+- The frame rate dips below 60 in busy moments, and there's a **short stutter**
+  now and then.
+- Now and then a **stretched shape flashes up** for a single frame.
+- The Vulkan renderer plays matches but has had less testing; Direct3D 11 is the
   default.
 - Online play (Xbox Live) and split-screen haven't been tried.
 
