@@ -44,3 +44,7 @@ logs/
 # other local trees
 build-fix/
 patches-wip/
+
+# decompressed UC1 maps and walker output (game-derived)
+*.bin
+*.pkl
