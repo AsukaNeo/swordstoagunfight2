@@ -205,7 +205,7 @@ index 7e96f14..ebb4642 100644
      apu_xaudio2.c
      apu_sdl2.c
 diff --git a/src/apu/apu_core.c b/src/apu/apu_core.c
-index e54497f..eb4c6cf 100644
+index e54497f..db654ed 100644
 --- a/src/apu/apu_core.c
 +++ b/src/apu/apu_core.c
 @@ -25,6 +25,9 @@
@@ -456,7 +456,7 @@ index e54497f..eb4c6cf 100644
  #if defined(__APPLE__)
      /* At the default QoS, XNU coalesces this thread's timed waits: a 5 ms
       * pace wait came back after up to 73 ms while the game loaded its title
-@@ -1325,6 +1401,12 @@ static void *mcpx_apu_frame_thread(void *arg)
+@@ -1325,6 +1401,17 @@ static void *mcpx_apu_frame_thread(void *arg)
                          " pace waits may run late\n");
  #endif
      ApuFrameGap gap = { 0 };
@@ -465,11 +465,16 @@ index e54497f..eb4c6cf 100644
 +     * tick each one oversleeps by up to a period and more, pace_step
 +     * restarts the late schedule, and the APU ran ~10 % slow. */
 +    timeBeginPeriod(1);
++    /* #445: at normal priority this thread misses its 0.67 ms deadline under
++     * load and the device queue runs dry (crackle, garbled sound). */
++    if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST))
++        fprintf(stderr, "[APU] frame thread: SetThreadPriority(HIGHEST) refused (%lu)\n",
++                (unsigned long)GetLastError());
 +#endif
      qemu_mutex_lock(&d->lock);
  
      while (!qatomic_read(&d->exiting)) {
-@@ -1443,9 +1525,20 @@ static void *mcpx_apu_frame_thread(void *arg)
+@@ -1443,9 +1530,20 @@ static void *mcpx_apu_frame_thread(void *arg)
           * it (voice_lock). A critical section is not fair, so the title's
           * thread starved there indefinitely: Burnout 3 froze on its vehicle
           * select, blocked in voice_lock at raised IRQL, which in turn held
@@ -492,7 +497,7 @@ index e54497f..eb4c6cf 100644
          qemu_mutex_lock(&d->lock);
          if (fe_trapped &&
              (qatomic_read(&d->regs[NV_PAPU_FECTL]) &
-@@ -1463,6 +1556,9 @@ static void *mcpx_apu_frame_thread(void *arg)
+@@ -1463,6 +1561,9 @@ static void *mcpx_apu_frame_thread(void *arg)
      }
  
      qemu_mutex_unlock(&d->lock);
@@ -502,7 +507,7 @@ index e54497f..eb4c6cf 100644
      return NULL;
  }
  
-@@ -1605,7 +1701,7 @@ void mcpx_apu_shutdown(MCPXAPUState *d)
+@@ -1605,7 +1706,7 @@ void mcpx_apu_shutdown(MCPXAPUState *d)
  
      fprintf(stderr, "[APU] Shutting down MCPX APU...\n");
  
@@ -511,7 +516,7 @@ index e54497f..eb4c6cf 100644
      mcpx_apu_wait_for_idle(d);
      qatomic_set(&d->exiting, true);
      qemu_cond_signal(&d->cond);
-@@ -1716,7 +1812,7 @@ void mcpx_apu_play_test_tone(MCPXAPUState *d)
+@@ -1716,7 +1817,7 @@ void mcpx_apu_play_test_tone(MCPXAPUState *d)
      g_test_tone.active = true;
  
      /* Make sure waveOut is running - enable SECTL and resume APU thread */
@@ -520,7 +525,7 @@ index e54497f..eb4c6cf 100644
      d->regs[NV_PAPU_SECTL] = NV_PAPU_SECTL_XCNTMODE & ~NV_PAPU_SECTL_XCNTMODE_OFF;
      d->regs[NV_PAPU_FECTL] = NV_PAPU_FECTL_FEMETHMODE_FREE_RUNNING;
      /* Initialize empty voice lists so VP frame doesn't crash */
-@@ -1835,7 +1931,7 @@ void apu_mixer_play(int slot, int looping)
+@@ -1835,7 +1936,7 @@ void apu_mixer_play(int slot, int looping)
      /* The frame thread takes the APU lock before the mixer lock. */
      extern MCPXAPUState *g_state;
      if (g_state) {
