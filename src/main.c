@@ -138,6 +138,14 @@ static void stg_default_env(void)
         { "RECOMP_VBLANK",          "1" },   /* the intro waits on vblank */
         { "RECOMP_AC97_READY",      "1" },   /* APU: audio, voice stops */
         { "RECOMP_HEAP_RECLAIM",    "1" },
+        /* Freed contiguous blocks stay out of use for the next 512 frees.
+         * Something (the sound DPC or the APU, on their own host threads)
+         * still writes a block for a while after DirectSound frees it; with
+         * the pages reused at once that write landed in live DirectSound
+         * objects and the APU's voice list, and about 1 match in 3 crashed
+         * or froze in DirectSound. Held back: 8 of 8 clean (was 5 of 8
+         * failed). Costs about 10 MB of the arena. */
+        { "RECOMP_CONTIG_QUARANTINE", "512" },
         { "RECOMP_USB",             "1" },
         { "RECOMP_USB_PADS",        "1" },
         { "RECOMP_USB_NDP",         "4" },   /* pad on the player 1 port */

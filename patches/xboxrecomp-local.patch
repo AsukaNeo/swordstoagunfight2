@@ -24965,7 +24965,7 @@ index 0000000..635ef6d
 +#endif /* XR_VK_DYNAMIC */
 +#endif /* RECOMP_VK_DYN_H */
 diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
-index 36739a1..40e56b2 100644
+index 36739a1..ccc6f0b 100644
 --- a/src/kernel/xbox_memory_layout.c
 +++ b/src/kernel/xbox_memory_layout.c
 @@ -74,6 +74,17 @@ static HANDLE g_mapping_handle = NULL;
@@ -26020,7 +26020,7 @@ index 36739a1..40e56b2 100644
      return on;
  }
  
-@@ -4442,6 +4945,130 @@ static void contig_take(uint32_t first, uint32_t n)
+@@ -4442,6 +4945,188 @@ static void contig_take(uint32_t first, uint32_t n)
          g_contig_first_free++;
  }
  
@@ -26063,7 +26063,7 @@ index 36739a1..40e56b2 100644
 + * RECOMP_CONTIG_DEFER=0, and idle until the poll thread has seen a kick (no
 + * pushbuffer walk, nothing to wait for). Caller holds the arena lock. */
 +#define CONTIG_DEFER_MAX 16384
-+typedef struct { uint32_t first, n; LONG until; } ContigHeld;
++typedef struct { uint32_t first, n; LONG until; ULONGLONG freed_ms; } ContigHeld;
 +static ContigHeld s_held[CONTIG_DEFER_MAX];
 +static unsigned s_held_head, s_held_count, s_held_forced, s_held_full;
 +
@@ -26102,9 +26102,46 @@ index 36739a1..40e56b2 100644
 +#endif
 +}
 +
++/* RECOMP_CONTIG_POISON=1 (diagnostics): a held block is filled with a marker
++ * when freed and checked when released, and any words that changed are
++ * logged -- a write into memory the title already freed, and by its offsets
++ * and values, whose. */
++#define CONTIG_POISON_WORD 0xF4EEB10Cu
++static int contig_poison_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *e = getenv("RECOMP_CONTIG_POISON");
++        on = e && *e == '1';
++    }
++    return on;
++}
++
++static void contig_poison_check(const ContigHeld *h)
++{
++    static int reports;
++    uint32_t *w = (uint32_t *)((uint8_t *)g_contig_memory + (size_t)h->first * CONTIG_PAGE);
++    uint32_t words = h->n * (CONTIG_PAGE / 4), i, changed = 0, shown = 0;
++    char buf[512];
++    int len = 0;
++    for (i = 0; i < words; i++) {
++        if (w[i] == CONTIG_POISON_WORD)
++            continue;
++        if (shown < 8 && len < (int)sizeof(buf) - 40)
++            len += snprintf(buf + len, sizeof(buf) - len, " +%X=%08X", i * 4, w[i]), shown++;
++        changed++;
++    }
++    if (changed && reports++ < 40)
++        fprintf(stderr, "  [CONTIG-POISON] block 0x%08X (%u KB) written %llu ms after its free:"
++                " %u words changed:%s\n", XBOX_CONTIG_BASE + h->first * CONTIG_PAGE,
++                h->n * 4, (unsigned long long)(GetTickCount64() - h->freed_ms), changed, buf);
++}
++
 +static void contig_release_held_one(void)
 +{
 +    ContigHeld *h = &s_held[s_held_head];
++    if (contig_poison_on())
++        contig_poison_check(h);
 +    contig_tell_gpu(h->first, h->n);
 +    memset(&g_contig_used[h->first], 0, h->n);
 +    g_contig_pages_in_use -= h->n;
@@ -26116,11 +26153,26 @@ index 36739a1..40e56b2 100644
 +
 +/* Release the held blocks the GPU is done with, or all of them. In free
 + * order, which is also the order of their release counts. */
++/* RECOMP_CONTIG_QUARANTINE=<n>: keep at least the last n freed blocks out of
++ * use whatever the GPU says, for device models and DPCs that still touch a
++ * block for a while after the title frees it. */
++static int contig_quarantine(void)
++{
++    static int q = -1;
++    if (q < 0) {
++        const char *e = getenv("RECOMP_CONTIG_QUARANTINE");
++        q = e ? atoi(e) : 0;
++        if (q < 0) q = 0;
++        if (q > CONTIG_DEFER_MAX - 16) q = CONTIG_DEFER_MAX - 16;
++    }
++    return q;
++}
++
 +static int contig_release_held(int all)
 +{
 +    LONG done = g_pb_kicks_done;
-+    int any = 0;
-+    while (s_held_count && (all || done - s_held[s_held_head].until >= 0)) {
++    int any = 0, keep = all ? 0 : contig_quarantine();
++    while (s_held_count > keep && (all || done - s_held[s_held_head].until >= 0)) {
 +        contig_release_held_one();
 +        any = 1;
 +    }
@@ -26142,8 +26194,14 @@ index 36739a1..40e56b2 100644
 +                    " oldest early\n", CONTIG_DEFER_MAX);
 +        contig_release_held_one();
 +    }
++    if (contig_poison_on()) {
++        uint32_t *w = (uint32_t *)((uint8_t *)g_contig_memory + (size_t)first * CONTIG_PAGE);
++        uint32_t i, words = n * (CONTIG_PAGE / 4);
++        for (i = 0; i < words; i++)
++            w[i] = CONTIG_POISON_WORD;
++    }
 +    s_held[(s_held_head + s_held_count) % CONTIG_DEFER_MAX] =
-+        (ContigHeld){ first, n, g_pb_kicks_seen + 3 };
++        (ContigHeld){ first, n, g_pb_kicks_seen + 3, GetTickCount64() };
 +    s_held_count++;
 +    g_contig_len[first] = 0;
 +}
@@ -26151,7 +26209,7 @@ index 36739a1..40e56b2 100644
  /* Whether page q may start or extend a new block.
   *
   * The first pass also keeps out of the loaded image's physical range. Here
-@@ -4497,6 +5124,8 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4497,6 +5182,8 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      if (limit > CONTIG_USABLE) limit = CONTIG_USABLE;
  
      contig_lock();
@@ -26160,7 +26218,7 @@ index 36739a1..40e56b2 100644
      if (lo_page < g_contig_first_free) lo_page = g_contig_first_free;
      for (pass = contig_avoid_image() ? 0 : 1; pass < 2 && !result; pass++) {
          int avoid = pass == 0;
-@@ -4523,6 +5152,15 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4523,6 +5210,15 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      if (result) {
          g_contig_allocs++;
          contig_report("alloc", result, n);
@@ -26176,7 +26234,7 @@ index 36739a1..40e56b2 100644
      } else {
          uint32_t best = 0, run = 0;
          for (q = 0; q < CONTIG_USABLE; q++) {
-@@ -4539,12 +5177,18 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4539,12 +5235,18 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      }
      contig_unlock();
  
@@ -26197,7 +26255,7 @@ index 36739a1..40e56b2 100644
          memset((void *)((uintptr_t)result + g_memory_offset), 0,
                 (size_t)n * CONTIG_PAGE);
      }
-@@ -4613,13 +5257,19 @@ int xbox_ContiguousFree(uint32_t va)
+@@ -4613,13 +5315,19 @@ int xbox_ContiguousFree(uint32_t va)
          }
          return 0;
      }
@@ -26222,7 +26280,7 @@ index 36739a1..40e56b2 100644
      contig_unlock();
      return 1;
  }
-@@ -4672,190 +5322,52 @@ uint32_t xbox_ContiguousInUseBytes(void)
+@@ -4672,190 +5380,52 @@ uint32_t xbox_ContiguousInUseBytes(void)
      return g_contig_pages_in_use * CONTIG_PAGE;
  }
  
@@ -26447,7 +26505,7 @@ index 36739a1..40e56b2 100644
  }
  
  
-@@ -5063,7 +5575,7 @@ void xbox_HeapFree(uint32_t xbox_va)
+@@ -5063,7 +5633,7 @@ void xbox_HeapFree(uint32_t xbox_va)
           * An emptied slot keeps its address: heap_block_at binary-searches
           * the table by address. */
          {
@@ -26456,7 +26514,7 @@ index 36739a1..40e56b2 100644
              if (xbox_HeapReclaimEnabled()) {
                  while (n < g_heap_block_count && g_heap_blocks[n].size == 0) n++;
                  while (p >= 0 && g_heap_blocks[p].size == 0) p--;
-@@ -5077,12 +5589,7 @@ void xbox_HeapFree(uint32_t xbox_va)
+@@ -5077,12 +5647,7 @@ void xbox_HeapFree(uint32_t xbox_va)
                  g_heap_blocks[p].addr + g_heap_blocks[p].size == g_heap_blocks[i].addr) {
                  g_heap_blocks[p].size += g_heap_blocks[i].size;
                  g_heap_blocks[i].size = 0;
