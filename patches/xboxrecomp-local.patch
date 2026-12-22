@@ -24965,7 +24965,7 @@ index 0000000..635ef6d
 +#endif /* XR_VK_DYNAMIC */
 +#endif /* RECOMP_VK_DYN_H */
 diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
-index 36739a1..ccc6f0b 100644
+index 36739a1..6669116 100644
 --- a/src/kernel/xbox_memory_layout.c
 +++ b/src/kernel/xbox_memory_layout.c
 @@ -74,6 +74,17 @@ static HANDLE g_mapping_handle = NULL;
@@ -26020,7 +26020,7 @@ index 36739a1..ccc6f0b 100644
      return on;
  }
  
-@@ -4442,6 +4945,188 @@ static void contig_take(uint32_t first, uint32_t n)
+@@ -4442,6 +4945,194 @@ static void contig_take(uint32_t first, uint32_t n)
          g_contig_first_free++;
  }
  
@@ -26182,6 +26182,12 @@ index 36739a1..ccc6f0b 100644
 +static void contig_hold(uint32_t first, uint32_t n)
 +{
 +    static int said;
++    /* Tell the GPU now, not only at release: its back end keeps publishing a
++     * surface it still holds over these pages for as long as it has not
++     * heard, so a block held for later reuse still took the old surface's
++     * pixels, and the drop it queues at the release came after the reuse
++     * had begun. */
++    contig_tell_gpu(first, n);
 +    if (!said) {
 +        said = 1;
 +        fprintf(stderr, "  [CONTIG] freed blocks wait for the GPU before reuse"
@@ -26209,7 +26215,7 @@ index 36739a1..ccc6f0b 100644
  /* Whether page q may start or extend a new block.
   *
   * The first pass also keeps out of the loaded image's physical range. Here
-@@ -4497,6 +5182,8 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4497,6 +5188,8 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      if (limit > CONTIG_USABLE) limit = CONTIG_USABLE;
  
      contig_lock();
@@ -26218,7 +26224,7 @@ index 36739a1..ccc6f0b 100644
      if (lo_page < g_contig_first_free) lo_page = g_contig_first_free;
      for (pass = contig_avoid_image() ? 0 : 1; pass < 2 && !result; pass++) {
          int avoid = pass == 0;
-@@ -4523,6 +5210,15 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4523,6 +5216,15 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      if (result) {
          g_contig_allocs++;
          contig_report("alloc", result, n);
@@ -26234,7 +26240,7 @@ index 36739a1..ccc6f0b 100644
      } else {
          uint32_t best = 0, run = 0;
          for (q = 0; q < CONTIG_USABLE; q++) {
-@@ -4539,12 +5235,18 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4539,12 +5241,18 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      }
      contig_unlock();
  
@@ -26255,7 +26261,7 @@ index 36739a1..ccc6f0b 100644
          memset((void *)((uintptr_t)result + g_memory_offset), 0,
                 (size_t)n * CONTIG_PAGE);
      }
-@@ -4613,13 +5315,19 @@ int xbox_ContiguousFree(uint32_t va)
+@@ -4613,13 +5321,19 @@ int xbox_ContiguousFree(uint32_t va)
          }
          return 0;
      }
@@ -26280,7 +26286,7 @@ index 36739a1..ccc6f0b 100644
      contig_unlock();
      return 1;
  }
-@@ -4672,190 +5380,52 @@ uint32_t xbox_ContiguousInUseBytes(void)
+@@ -4672,190 +5386,52 @@ uint32_t xbox_ContiguousInUseBytes(void)
      return g_contig_pages_in_use * CONTIG_PAGE;
  }
  
@@ -26505,7 +26511,7 @@ index 36739a1..ccc6f0b 100644
  }
  
  
-@@ -5063,7 +5633,7 @@ void xbox_HeapFree(uint32_t xbox_va)
+@@ -5063,7 +5639,7 @@ void xbox_HeapFree(uint32_t xbox_va)
           * An emptied slot keeps its address: heap_block_at binary-searches
           * the table by address. */
          {
@@ -26514,7 +26520,7 @@ index 36739a1..ccc6f0b 100644
              if (xbox_HeapReclaimEnabled()) {
                  while (n < g_heap_block_count && g_heap_blocks[n].size == 0) n++;
                  while (p >= 0 && g_heap_blocks[p].size == 0) p--;
-@@ -5077,12 +5647,7 @@ void xbox_HeapFree(uint32_t xbox_va)
+@@ -5077,12 +5653,7 @@ void xbox_HeapFree(uint32_t xbox_va)
                  g_heap_blocks[p].addr + g_heap_blocks[p].size == g_heap_blocks[i].addr) {
                  g_heap_blocks[p].size += g_heap_blocks[i].size;
                  g_heap_blocks[i].size = 0;
