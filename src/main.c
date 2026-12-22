@@ -163,6 +163,14 @@ static void stg_default_env(void)
          * draws and call them visible; proper tests write no colour and are
          * untouched. */
         { "RECOMP_VIS_STRAY",       "133" },
+        /* Visibility tests answered at once, not left to the GPU to answer
+         * later. The engine culls world zones with them, and with the answer
+         * late in busy scenes it dropped whole zones for a frame: black,
+         * white, depth-coloured or last frame's world behind the fighters
+         * (the user's flicker). 12-fighter busy matches went from 2-5 such
+         * frames every 30 s to at most 1 in 150 s, at 56-59 fps
+         * (2026-12-22). */
+        { "RECOMP_VIS_SYNC",        "1" },
         /* D3D draws prebuilt index lists by JUMPing out of the ring and back.
          * The walk used to stop at each such JUMP and lose the list and the
          * rest of the segment after it, state included: shadow maps drawn as

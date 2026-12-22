@@ -7532,10 +7532,10 @@ index 0000000..69f2a53
 +#endif
 diff --git a/src/kernel/nv2a_gpu_d3d11.cpp b/src/kernel/nv2a_gpu_d3d11.cpp
 new file mode 100644
-index 0000000..c134c60
+index 0000000..4743664
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu_d3d11.cpp
-@@ -0,0 +1,4806 @@
+@@ -0,0 +1,4818 @@
 +#include "nv2a_gpu.h"
 +#include <d3d11.h>
 +#include <d3d11_1.h>
@@ -9671,6 +9671,7 @@ index 0000000..c134c60
 +    InterlockedExchange(&released_pending, 1);
 +}
 +
++static uintptr_t guest_physical(const uint8_t *p);
 +static void drop_released_targets()
 +{
 +    if (!InterlockedExchange(&released_pending, 0)) return;
@@ -9678,8 +9679,19 @@ index 0000000..c134c60
 +    AcquireSRWLockExclusive(&released_lock);
 +    ranges.swap(released_ranges);
 +    ReleaseSRWLockExclusive(&released_lock);
++    /* Compared as physical addresses: the allocator reports a free through
++     * the 0x80000000 contiguous window, but a title often draws to the same
++     * pages through the low mirror (Swords to a Gunfight 2's back buffers at
++     * 0x003C8000 are freed as 0x803C8000). Host pointers of the two views
++     * differ, so a raw compare never matched and the dead target went on
++     * being written back over whatever the title put there next. */
++    for (auto &range : ranges) {
++        uintptr_t size = range.second - range.first;
++        range.first = guest_physical((const uint8_t *)range.first);
++        range.second = range.first + size;
++    }
 +    auto hits = [&](const uint8_t *memory, size_t bytes) {
-+        uintptr_t begin = (uintptr_t)memory, end = begin + bytes;
++        uintptr_t begin = guest_physical(memory), end = begin + bytes;
 +        for (const auto &range : ranges)
 +            if (begin < range.second && end > range.first) return true;
 +        return false;
