@@ -10,6 +10,7 @@ class R:
             while True:
                 b = s.d[s.o]; s.o += 1; v |= (b & 0x7F) << sh; sh += 7
                 if not b & 0x80: break
+                if sh > 27: break           # 5 bytes at most; junk runs of 0xFF would grow forever
         return -v if neg else v
     def name(s):
         n = struct.unpack_from('<H', s.d, s.o)[0]; s.o += 2

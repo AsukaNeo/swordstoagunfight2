@@ -22,6 +22,7 @@ def _props(d,o,names,limit):
         elif sc==5: sz=d[r.o]; r.o+=1
         elif sc==6: sz=struct.unpack_from('<H',d,r.o)[0]; r.o+=2
         else: sz=struct.unpack_from('<I',d,r.o)[0]; r.o+=4
+        if sz>0x40000 or r.o+sz>len(d): return None,r.o     # junk: no real tag is this big
         idx=0
         if arr and t!=3:
             b=d[r.o]; r.o+=1
