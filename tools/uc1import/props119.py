@@ -27,7 +27,7 @@ def _props(d,o,names,limit):
             b=d[r.o]; r.o+=1
             if b&0x80: r.o+=1 if not b&0x40 else 3
         val=d[r.o:r.o+sz] if t!=3 else bool(arr); r.o+=(sz if t!=3 else 0)
-        out.append((nm,TYPES.get(t,t),st,val))
+        out.append((nm,TYPES.get(t,t),st,val) if not arr or t==3 else (nm,TYPES.get(t,t),st,val,'arr'))
     return None,r.o
 
 def tag_starts(d,o,names,limit=200):
