@@ -1,9 +1,10 @@
 """Pull a UC1 map's level geometry out of its decompressed .lin stream.
 
-    python geometry.py <map.bin> <out.obj>
+    python geometry.py <map.bin> <out.obj> [walk.pkl]
 
-Writes the BSP (the level Model's node polygons) and the terrain grid as one
-Wavefront OBJ, in Unreal units (Z up). Static meshes are not included yet.
+Writes the BSP (the level Model's node polygons), the terrain grid and, given
+linwalk.py's output, every placed static mesh, as one Wavefront OBJ in Unreal
+units (Z up).
 
 Formats (version 119, licensee 30), all found by search rather than by
 following the stream, since the walker can't place native objects reliably:
@@ -26,6 +27,24 @@ UModel
 ATerrainInfo native data
     ... TArray<FVector> Vertices (HeightmapX * HeightmapY, row-major, world
     space), i32 SectorsX, i32 SectorsY, TArray<FVector> normals ...
+
+UStaticMesh
+    None, FBox, FSphere (as UPrimitive)
+    TArray<FStaticMeshSection>, each i32 IsStrip + u16 FirstIndex,
+        MinVertexIndex, MaxVertexIndex, NumTriangles, NumPrimitives
+    FBox again (same bytes as the first: the search key), 24 bytes (licensee)
+    vertex stream: compact n, n x (FVector Position, FVector Normal), i32 rev
+    color stream, alpha stream: compact n, n x 4 bytes, i32 rev
+    TArray of UV streams: compact n, n x 2 floats, i32 coord index, i32 rev
+    index buffer: compact n, n x u16, i32 rev; then wireframe indices ...
+
+UStaticMeshInstance (one per placed mesh, in the map package)
+    None, color stream (compact n = the mesh's vertex count, 4n, i32 rev),
+    TArray of lights: compact actor, compact m, m = ceil(n/8) visibility
+    bytes, i32 applied.
+    Mesh blocks carry no name, so each mesh is matched through its actors'
+    instance sizes (which give its vertex count) and the stream order: meshes
+    are loaded in the order actors first reference them.
 
 The level Model is told apart from static meshes' collision Models (same
 layout) by its surfaces: their Actor fields point at the map's Brush actors.
@@ -159,7 +178,109 @@ def find_terrain(d, start=0):
     return best
 
 
-def write_obj(path, M, terrain):
+def mesh_headers(d, start=0):
+    out = []
+    for p in range(start, len(d) - 200):
+        if d[p] != 0 or d[p + 25] != 1: continue
+        r = R(d, p + 42)
+        try: ns = r.ci()
+        except IndexError: continue
+        if 1 <= ns <= 64 and d[r.o + 14 * ns:r.o + 14 * ns + 25] == d[p + 1:p + 26]:
+            out.append(p)
+    return out
+
+
+def read_mesh(d, p):
+    r = R(d, p + 42); ns = r.ci(); r.o += 14 * ns + 25 + 24
+    nv = r.ci(); V = [struct.unpack_from('<3f', d, r.o + 24 * k) for k in range(nv)]
+    r.o += 24 * nv + 4
+    for size in (4, 4):                        # color and alpha streams
+        n = r.ci(); r.o += size * n + 4        # (r.ci() moves r.o: never r.o += r.ci())
+    for _ in range(r.ci()):                    # UV streams
+        n = r.ci(); r.o += 8 * n + 8
+    ni = r.ci(); I = struct.unpack_from('<%dH' % ni, d, r.o)
+    if ni % 3 or (I and max(I) >= nv): raise ValueError('bad mesh')
+    return V, I
+
+
+def _ci_len(v):
+    return 1 if v < 64 else (2 if v < 8192 else 3)
+
+
+def instance_fit(sizes, n):
+    """How many StaticMeshInstance sizes fit a mesh of n vertices exactly."""
+    nb = (n + 7) // 8; base = 1 + _ci_len(n) + 4 * n + 4; k = 0
+    for S in sizes:
+        if any(base + _ci_len(L) + L * (_ci_len(nb) + nb + 4 + w) == S
+               for L in range(64) for w in (1, 2)):
+            k += 1
+    return k
+
+
+def placed_meshes(d, m, walk):
+    """[(mesh name, Location, Rotation, scale3)] for StaticMeshActors, and the
+    mesh name -> instance sizes, in first-reference order."""
+    from props119 import props
+    names, exps, imps = m['names'], m['exps'], m['imps']
+    def objname(i):
+        if i > 0: return exps[i - 1]['name']
+        im = imps[-i - 1]; s = im[3]; pk = im[2]
+        while pk < 0: s = imps[-pk - 1][3] + '.' + s; pk = imps[-pk - 1][2]
+        return s
+    actors, sizes, order = [], {}, []
+    for p, e in sorted(walk, key=lambda t: t[0]):
+        r = R(d, p)
+        if e['flags'] & 0x02000000:
+            node = r.ci(); r.ci(); r.o += 12
+            if node: r.ci()
+        pr, _ = props(d, r.o, names)
+        P = {t[0]: t for t in pr or []}
+        if 'StaticMesh' not in P or P['StaticMesh'][1] != 'Object': continue
+        name = objname(R(P['StaticMesh'][3], 0).ci())
+        if name not in sizes: sizes[name] = set(); order.append(name)
+        if not e['name'].startswith('StaticMeshActor'): continue
+        if 'StaticMeshInstance' in P:
+            sizes[name].add(exps[R(P['StaticMeshInstance'][3], 0).ci() - 1]['size'])
+        loc = struct.unpack('<3f', P['Location'][3]) if 'Location' in P else (0, 0, 0)
+        rot = struct.unpack('<3i', P['Rotation'][3]) if 'Rotation' in P else (0, 0, 0)
+        sc = struct.unpack('<f', P['DrawScale'][3])[0] if 'DrawScale' in P else 1.0
+        s3 = struct.unpack('<3f', P['DrawScale3D'][3]) if 'DrawScale3D' in P else (1, 1, 1)
+        actors.append((name, loc, rot, tuple(sc * v for v in s3)))
+    return actors, sizes, order
+
+
+def match_meshes(d, sizes, order):
+    """mesh name -> (V, I): the best instance-size fit, earliest in the stream
+    after the previous mesh's block."""
+    blocks = []
+    for p in mesh_headers(d, 0x40000):
+        try: blocks.append((p,) + read_mesh(d, p))
+        except (ValueError, IndexError, struct.error): pass
+    out, last, used = {}, 0, set()
+    for name in order:
+        if not sizes[name]: continue
+        fits = [(instance_fit(sizes[name], len(V)), p, V, I) for p, V, I in blocks if p not in used]
+        best = max((f[0] for f in fits), default=0)
+        if not best: continue
+        c = [f for f in fits if f[0] == best]
+        after = [f for f in c if f[1] > last]
+        _, p, V, I = min(after or c, key=lambda f: f[1])
+        out[name] = (V, I); used.add(p); last = max(last, p)
+    return out
+
+
+def rot_matrix(pitch, yaw, roll):
+    import math
+    k = 2 * math.pi / 65536
+    sp, cp = math.sin(pitch * k), math.cos(pitch * k)
+    sy, cy = math.sin(yaw * k), math.cos(yaw * k)
+    sr, cr = math.sin(roll * k), math.cos(roll * k)
+    return ((cp * cy, cp * sy, sp),
+            (sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp),
+            (-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp))
+
+
+def write_obj(path, M, terrain, meshes=(), actors=()):
     with open(path, 'w') as out:
         out.write('# UC1 level geometry: BSP then terrain, Unreal units, Z up\n')
         P = M['points']
@@ -181,7 +302,21 @@ def write_obj(path, M, terrain):
                 for i in range(w - 1):
                     a = base + j * w + i + 1
                     out.write('f %d %d %d %d\n' % (a, a + 1, a + w + 1, a + w)); tf += 1
-    return faces, tf
+            base += len(V)
+        else:
+            base = len(P)
+        placed = 0
+        for name, loc, rot, s3 in actors:
+            if name not in meshes: continue
+            V, I = meshes[name]; X, Y, Z = rot_matrix(*rot)
+            out.write('g sm_%s\n' % name.replace('.', '_'))
+            for x, y, z in V:
+                x, y, z = x * s3[0], y * s3[1], z * s3[2]
+                out.write('v %g %g %g\n' % tuple(loc[i] + x * X[i] + y * Y[i] + z * Z[i] for i in range(3)))
+            for k in range(0, len(I), 3):
+                out.write('f %d %d %d\n' % (base + I[k] + 1, base + I[k + 1] + 1, base + I[k + 2] + 1))
+            base += len(V); placed += 1
+    return faces, tf, placed
 
 
 if __name__ == '__main__':
@@ -195,5 +330,13 @@ if __name__ == '__main__':
     t = find_terrain(d)
     if t: print('terrain %dx%d at %#x' % (t[0], t[0], t[1]))
     else: print('no terrain found')
-    faces, tf = write_obj(sys.argv[2], M, t)
-    print('wrote', sys.argv[2], faces, 'BSP faces,', tf, 'terrain quads')
+    meshes, actors = {}, []
+    if len(sys.argv) > 3:
+        import pickle
+        walk, _ = pickle.load(open(sys.argv[3], 'rb'))
+        actors, sizes, order = placed_meshes(d, m, walk)
+        meshes = match_meshes(d, sizes, order)
+        print('static meshes: %d of %d named, %d actors'
+              % (len(meshes), sum(1 for n in order if sizes[n]), len(actors)))
+    faces, tf, placed = write_obj(sys.argv[2], M, t, meshes, actors)
+    print('wrote', sys.argv[2], faces, 'BSP faces,', tf, 'terrain quads,', placed, 'static meshes')
