@@ -195,3 +195,82 @@ def patch_body(b, o, verts, tris):
     old = struct.unpack_from('<3f', b, cpos)
     struct.pack_into('<3f', b, cpos, *c)
     return bytes(b), (lo, hi, c, e, r), old
+
+
+# ---- collision ---------------------------------------------------------------
+# After a one-section StaticMesh's section (body + 0xB6) comes its collision:
+#   i32 CollisionModel (a Model, or 0: the triangles below are used)
+#   u32 N, N box-tree nodes: 6f min/max, u32 leaf,
+#       u16 left/right (inner) or u16 count, u16 first triangle (leaf)
+#   u32 T, T triangles: u16 a, b, c (rendered vertex numbers), u16 material
+#   8 bytes (0e 00 00 00 00 00 00 00 in every stock mesh)
+COLL_AT = 0xB6
+LEAF_TRIS = 4
+
+
+def collision(verts, tris, pad=0.1):
+    """The collision block (box tree + triangles) for one-material geometry."""
+    import numpy as np
+    P = np.array([v[0] for v in verts], np.float64)
+    T = np.array(tris, np.int64)
+    if not len(T):
+        return empty_collision()
+    corners = P[T]                       # (n, 3, 3)
+    tlo, thi = corners.min(1), corners.max(1)
+    cen = corners.mean(1)
+    nodes, order = [None], []
+
+    def build(idx, at):
+        lo, hi = tlo[idx].min(0) - pad, thi[idx].max(0) + pad
+        if len(idx) <= LEAF_TRIS:
+            nodes[at] = struct.pack('<6fIHH', *lo, *hi, 1, len(idx), len(order))
+            order.extend(idx.tolist())
+            return
+        axis = int(np.argmax(hi - lo))
+        s = idx[np.argsort(cen[idx, axis], kind='stable')]
+        left = len(nodes)
+        nodes.extend([None, None])
+        nodes[at] = struct.pack('<6fIHH', *lo, *hi, 0, left, left + 1)
+        build(s[:len(s) // 2], left)
+        build(s[len(s) // 2:], left + 1)
+
+    build(np.arange(len(T)), 0)
+    assert len(nodes) < 65536 and len(T) < 65536 and len(P) < 65536
+    out = struct.pack('<iI', 0, len(nodes)) + b''.join(nodes)
+    out += struct.pack('<I', len(T))
+    out += b''.join(struct.pack('<4H', *T[k], 0) for k in order)
+    return out
+
+
+def empty_collision():
+    """No collision at all: one empty leaf, no triangles, no model."""
+    big = 3.4028234e38
+    return (struct.pack('<iI', 0, 1) + struct.pack('<6fIHH', big, big, big, -big, -big, -big, 1, 0, 0)
+            + struct.pack('<I', 0))
+
+
+def collision_at(b, o):
+    """Where the collision block of the StaticMesh body at o starts, and where
+    it ends (the 8 closing bytes), or None if the layout isn't the known one."""
+    def fits(at):
+        if at + 12 > len(b):
+            return None
+        t_at = at + 8 + 32 * struct.unpack_from('<I', b, at + 4)[0]
+        if t_at + 4 > len(b):
+            return None
+        end = t_at + 4 + 8 * struct.unpack_from('<I', b, t_at)[0]
+        return (at, end) if end + 8 == len(b) else None
+    nsec = struct.unpack_from('<I', b, o + 0x2C)[0]
+    span = fits(o + 0x30 + 134 * nsec)
+    if span:
+        return span
+    # some sections are longer: the one start that parses to the end
+    spans = [s for s in (fits(a) for a in range(o + 0x30, len(b) - 12)) if s]
+    return spans[0] if len(spans) == 1 else None
+
+
+def set_collision(b, o, block):
+    """The body with its collision block replaced."""
+    span = collision_at(b, o)
+    assert span, 'unknown StaticMesh layout'
+    return bytes(b[:span[0]]) + block + bytes(b[span[1]:])

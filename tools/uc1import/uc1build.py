@@ -26,6 +26,10 @@ import uc2tex
 from uc2pkg import Package
 
 SKY = ('SKY_', 'NK_Remnant_Sky')
+# UC1_COLLIDE=1: the UC1 level collides and the host's own collision goes.
+# Off by default: opening the host's BSP (needed for starts outside its old
+# play space) stops the level drawing; see the README.
+COLLIDE = os.environ.get('UC1_COLLIDE', '0') == '1'
 EMPTY_PB = struct.pack('<IIII', 0x000417FC, 5, 0x000417FC, 0)
 
 
@@ -139,6 +143,7 @@ def build(game, host, dump, m1, out, offset=None):
         f0, t0, r0 = uc2props.read(p, group[0]['data'])
         loc = struct.unpack('<3f', uc2props.get(p, t0, 'Location').value)
         region = bytes(uc2props.get(p, t0, 'Region').value)
+        print('slot %s: zone %d leaf %d' % (mesh, region[26], struct.unpack_from('<i', region, 16)[0]))
         # level coordinates, moved by offset, less the actor's location
         if MOVE_ACTORS:
             lverts = [(tuple(v[0][k] + offset[k] - loc[k] for k in range(3)), v[1], v[2])
@@ -151,6 +156,9 @@ def build(game, host, dump, m1, out, offset=None):
         f, t, r = uc2props.read(p, e['data'], 0)
         o = len(e['data']) - len(r)
         e['data'], (lo, hi, c, ext, rad), _ = uc2mesh.patch_body(e['data'], o, lverts, tris)
+        if COLLIDE:
+            # its own triangles (in the mesh's space, like the drawing)
+            e['data'] = uc2mesh.set_collision(e['data'], o, uc2mesh.collision(lverts, tris))
         vs, cs, as_, uv = uc2mesh.streams(lverts, c, ext)
         n = len(lverts)
         vs_off, cs_off, uv_off = uma.append(vs, 4), uma.append(cs, 4), uma.append(uv, 4)
@@ -178,6 +186,11 @@ def build(game, host, dump, m1, out, offset=None):
                         uma.set(name + '_CS', [spare_n, spare_cs])
                 elif name + '_CS' in uma.res:
                     uma.set(name + '_CS', [n, white])
+                if a is group[0] and COLLIDE:
+                    for flag in ('bCollideActors', 'bBlockActors', 'bBlockPlayers',
+                                 'bBlockZeroExtentTraces', 'bBlockNonZeroExtentTraces'):
+                        set_tag(p, ta, flag, 3, True)
+                    a['data'] = uc2props.write(fa, ta, ra)
                 continue
             si = uc2props.get(p, ta, 'StaticMeshInstance')
             name = p.obj_name(struct.unpack('<i', si.value)[0])
@@ -226,6 +239,8 @@ def build(game, host, dump, m1, out, offset=None):
             com = pb.get(name, 4)[0] & 0x7FFFFFFF
             pb.set(name, [com, len(EMPTY_PB), len(EMPTY_PB), pb.append(EMPTY_PB, 16)])
             hidden += 1
+    if COLLIDE:
+        open_host(p, used, sky)
     # its player starts go to the UC1 map's
     starts = [a for a in json.load(open(os.path.join(dump, 'level', m1, 'actors.json')))
               if a['cls'] == 'PlayerStart']
@@ -240,8 +255,11 @@ def build(game, host, dump, m1, out, offset=None):
                 l = dict(starts[j]['Location'])
                 l['X'] += float(os.environ.get('UC1_SPAWN_STEP', '70')) * k
                 starts[k] = dict(starts[k], Rotation=starts[j].get('Rotation'))
+            # UC2's pawns stand taller than UC1's: a start at UC1 height is
+            # in the floor once the floor collides, and nobody spawns
+            lift = float(os.environ.get('UC1_START_LIFT', '40')) if COLLIDE else 0.0
             set_tag(p, t, 'Location', 10, struct.pack('<3f', l['X'] + offset[0],
-                    l['Y'] + offset[1], l['Z'] + offset[2]), 'Vector')
+                    l['Y'] + offset[1], l['Z'] + offset[2] + lift), 'Vector')
             set_tag(p, t, 'Rotation', 10, struct.pack('<3i', 0,
                     (starts[k].get('Rotation') or {}).get('Yaw', 0), 0), 'Rotator')
             a['data'] = uc2props.write(f, t, r)
@@ -304,6 +322,115 @@ def build(game, host, dump, m1, out, offset=None):
 os.environ.setdefault('STG_SWAP_ALLBOXES', '1')
 MOVE_ACTORS = os.environ.get('UC1_MOVE_ACTORS') == '1'
 OPAQUE = os.environ.get('UC1_OPAQUE', '1') == '1'
+
+
+def open_host(p, used, sky):
+    """Take the host's own collision away: its other meshes', its BSP's, its
+    volumes', terrain's, water's and movers'."""
+    n = 0
+    for i, e in enumerate(p.exports):
+        if p.class_of(e) == 'StaticMesh' and i + 1 not in used and i + 1 not in sky:
+            f, t, r = uc2props.read(p, e['data'], 0)
+            e['data'] = uc2mesh.set_collision(e['data'], len(e['data']) - len(r),
+                                              uc2mesh.empty_collision())
+            n += 1
+    # The BSP: the engine finds a point's zone, and whether it is solid, by
+    # walking the node tree from node 0. Node 0 gets a plane every point is
+    # in front of and no children, so every point is in its front leaf: open
+    # space in the main zone. (82-byte nodes after the vectors and points;
+    # children as doubled i16s at 31, zones in bytes 51/52 and 69/70, leaves
+    # as i16s at 72/74.)
+    if os.environ.get('UC1_BSP_OPEN', '1') != '1':
+        model = None
+    else:
+        model = max((e for e in p.exports if p.class_of(e) == 'Model'),
+                    key=lambda e: len(e['data']))
+    nodes = zone = 0
+    leaf = None
+    while model is not None:
+        d = bytearray(model['data'])
+        f, t, r = uc2props.read(p, bytes(d), 0)
+        o = len(d) - len(r) + 40                     # bounding box + sphere
+        o += 4 + 12 * struct.unpack_from('<I', d, o)[0]      # vectors
+        o += 4 + 12 * struct.unpack_from('<I', d, o)[0]      # points
+        nodes = struct.unpack_from('<I', d, o)[0]
+        root = o + 4
+        zone = d[root + 52]
+        # its leaf: the one most actors in that zone are in (a leaf of -1
+        # puts the camera outside the world and nothing draws)
+        leaves = {}
+        for a in p.exports:
+            try:
+                fa, ta, ra = uc2props.read(p, a['data'])
+            except Exception:
+                continue
+            g = uc2props.get(p, ta, 'Region')
+            if g is not None:
+                v = bytes(g.value)
+                if v[26] == zone:
+                    lf = struct.unpack_from('<i', v, 16)[0]
+                    leaves[lf] = leaves.get(lf, 0) + 1
+        leaf = max((k for k in leaves if k >= 0), key=leaves.get)
+        if os.environ.get('UC1_ROOT_LEAF'):
+            leaf = int(os.environ['UC1_ROOT_LEAF'])
+        struct.pack_into('<4f', d, root, 0.0, 0.0, 1.0, -1.0e6)
+        struct.pack_into('<6h', d, root + 31, *([-1] * 6))
+        d[root + 51] = d[root + 52] = d[root + 69] = d[root + 70] = zone
+        struct.pack_into('<2h', d, root + 72, leaf, leaf)
+        # and bounds round everything: the renderer culls the tree by them
+        struct.pack_into('<4f', d, root + 53, 0.0, 0.0, 0.0, 1.0e7)
+        rb = struct.unpack_from('<h', d, root + 49)[0]
+        q = root + 82 * nodes
+        q += 4 + 52 * struct.unpack_from('<I', d, q)[0]           # surfs
+        q += 4 + 8 * struct.unpack_from('<I', d, q)[0]            # verts
+        q += 4                                                    # shared sides
+        q += 4 + 4 * struct.unpack_from('<I', d, q)[0]            # zones
+        q += 4                                                    # polys
+        nb = struct.unpack_from('<I', d, q)[0]
+        if 0 <= rb < nb:
+            struct.pack_into('<6f', d, q + 4 + 24 * rb, -1e6, -1e6, -1e6, 1e6, 1e6, 1e6)
+        # static actors keep the Region they were saved with: all of them
+        # into that leaf, or the ones elsewhere are never drawn
+        zone_ref = None
+        for a in p.exports:
+            try:
+                fa, ta, ra = uc2props.read(p, a['data'])
+            except Exception:
+                continue
+            g = uc2props.get(p, ta, 'Region')
+            if g is not None and bytes(g.value)[26] == zone:
+                zone_ref = bytes(g.value)[6:10]
+                break
+        for a in p.exports:
+            try:
+                fa, ta, ra = uc2props.read(p, a['data'])
+            except Exception:
+                continue
+            g = uc2props.get(p, ta, 'Region')
+            if g is not None:
+                v = bytearray(g.value)
+                v[6:10] = zone_ref
+                struct.pack_into('<i', v, 16, leaf)
+                v[26] = zone
+                g.value = bytes(v)
+                a['data'] = uc2props.write(fa, ta, ra)
+        model['data'] = bytes(d)
+        break
+    # volumes, terrain, water and movers go far below
+    moved = 0
+    for e in p.exports:
+        c = p.class_of(e)
+        if c in ('BlockingVolume', 'Volume', 'TerrainInfo', 'FluidSurfaceInfo', 'Mover'):
+            f, t, r = uc2props.read(p, e['data'])
+            for key in ('Location', 'BasePos'):
+                g = uc2props.get(p, t, key)
+                if g is not None:
+                    x, y, z = struct.unpack('<3f', g.value)
+                    g.value = struct.pack('<3f', x, y, z - 200000.0)
+            e['data'] = uc2props.write(f, t, r)
+            moved += 1
+    print('host collision off: %d meshes, BSP root of %d nodes open (zone %d leaf %s), '
+          '%d actors moved' % (n, nodes, zone, leaf if model else '-', moved))
 
 
 def to_local(p, tags, loc, verts, offset):

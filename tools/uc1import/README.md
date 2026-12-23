@@ -31,8 +31,15 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   lists (1 s fence stalls, HUD gone): stock meshes are strips.
 - Corners shared between triangles draw wrongly in the game, cause not yet
   found, so each triangle keeps its own vertices (`UC1_DEDUPE=1` to try).
-- The host's collision (BSP, terrain, old meshes) stays, invisible; the UC1
-  geometry has none yet. Its terrain still draws.
+- Collision (`UC1_COLLIDE=1`, off by default): each chunk gets its own box
+  tree and triangles (uc2mesh.collision; layout in its comments), the host's
+  other meshes get none, and its volumes, terrain, water and movers go far
+  below. The host's BSP is the blocker: most UC1 starts lie outside its old
+  play space, which counts as solid, so nobody spawns. Opening BSP node 0
+  (82-byte nodes: children as doubled i16s at 31, zones at 51/52 and 69/70,
+  leaves as i16s at 72/74) lets everyone spawn but stops static meshes
+  drawing, even with huge bounds on that node. Next: write a real BSP from
+  the UC1 one, or fit the level inside the host's space.
 
 ## How a `.lin` works
 
