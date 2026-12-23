@@ -205,7 +205,7 @@ index 7e96f14..ebb4642 100644
      apu_xaudio2.c
      apu_sdl2.c
 diff --git a/src/apu/apu_core.c b/src/apu/apu_core.c
-index e54497f..db654ed 100644
+index e54497f..289d8f1 100644
 --- a/src/apu/apu_core.c
 +++ b/src/apu/apu_core.c
 @@ -25,6 +25,9 @@
@@ -347,7 +347,27 @@ index e54497f..db654ed 100644
      {
          static unsigned n;
          if (n++ < 3) {
-@@ -437,6 +442,15 @@ void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val,
+@@ -399,7 +404,11 @@ uint64_t mcpx_apu_read(void *opaque, hwaddr addr, unsigned int size)
+          * advanced by the frame thread while the sequencer runs. It used to
+          * return the host clock divided by 100, which advances far too fast
+          * and in the wrong units for a title comparing it against SSL. */
+-        r = d->sample_count;
++        /* [sv3] XGSCNT runs free and wraps at 32 bits. It used to read back
++         * the SSL phase (0-2047, falling back every 43 ms), and XACT, which
++         * counts a lower value as no time passed, barely moved its clock:
++         * streamed music stopped (upstream #466). */
++        r = (uint32_t)d->sample_count;
+         break;
+     default:
+         if (addr < 0x20000) {
+@@ -431,12 +440,22 @@ void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val,
+          * the title writes (0, so far, always) becomes the new start. */
+         qatomic_set(&d->regs[addr], (uint32_t)val);
+         d->sample_count = val;
++        d->ssl_phase = 0;                                    /* [sv3] */
+         break;
+     case NV_PAPU_ISTS:
+         qatomic_and(&d->regs[NV_PAPU_ISTS], ~(uint32_t)val);
          update_irq(d);
          qemu_cond_broadcast(&d->cond);
          break;
@@ -363,7 +383,7 @@ index e54497f..db654ed 100644
      case NV_PAPU_FECTL:
      case NV_PAPU_SECTL:
          qatomic_set(&d->regs[addr], (uint32_t)val);
-@@ -1086,6 +1100,11 @@ static int64_t pace_frames(MCPXAPUState *d, int64_t now_us)
+@@ -1086,6 +1105,11 @@ static int64_t pace_frames(MCPXAPUState *d, int64_t now_us)
   * first call) restarts from now instead of rendering the backlog in a burst.
   *
   * With pace_frames, pace_frames() above paces instead. */
@@ -375,7 +395,7 @@ index e54497f..db654ed 100644
  int64_t mcpx_apu_pace_step(MCPXAPUState *d, int64_t now_us)
  {
      int64_t ahead_us = 0;
-@@ -1116,6 +1135,12 @@ int64_t mcpx_apu_pace_step(MCPXAPUState *d, int64_t now_us)
+@@ -1116,6 +1140,12 @@ int64_t mcpx_apu_pace_step(MCPXAPUState *d, int64_t now_us)
          d->pace_stalled = false;
      }
  
@@ -388,7 +408,7 @@ index e54497f..db654ed 100644
      if (d->next_frame_time_us == 0 ||
          now_us - d->next_frame_time_us > EP_FRAME_US)
          d->next_frame_time_us = now_us;
-@@ -1271,6 +1296,14 @@ static void apu_irq_stats_line(void)
+@@ -1271,6 +1301,14 @@ static void apu_irq_stats_line(void)
          fprintf(stderr, "[APU-IRQ] traps %u se_frames %u fe-trapped-frames %u underruns %u\n",
                  apu_irq_stats.traps, apu_irq_stats.se_frames,
                  apu_irq_stats.fe_trapped_frames, xa2_underruns());
@@ -403,7 +423,7 @@ index e54497f..db654ed 100644
      s_irq_next_ns = now + 5000000000ull;
  }
  
-@@ -1310,9 +1343,52 @@ static void apu_frame_gap_check(MCPXAPUState *d, ApuFrameGap *g, int64_t now_us)
+@@ -1310,9 +1348,52 @@ static void apu_frame_gap_check(MCPXAPUState *d, ApuFrameGap *g, int64_t now_us)
      g->full0 = d->pace_full_asks;
  }
  
@@ -456,7 +476,7 @@ index e54497f..db654ed 100644
  #if defined(__APPLE__)
      /* At the default QoS, XNU coalesces this thread's timed waits: a 5 ms
       * pace wait came back after up to 73 ms while the game loaded its title
-@@ -1325,6 +1401,17 @@ static void *mcpx_apu_frame_thread(void *arg)
+@@ -1325,6 +1406,17 @@ static void *mcpx_apu_frame_thread(void *arg)
                          " pace waits may run late\n");
  #endif
      ApuFrameGap gap = { 0 };
@@ -474,7 +494,24 @@ index e54497f..db654ed 100644
      qemu_mutex_lock(&d->lock);
  
      while (!qatomic_read(&d->exiting)) {
-@@ -1443,9 +1530,20 @@ static void *mcpx_apu_frame_thread(void *arg)
+@@ -1413,11 +1505,13 @@ static void *mcpx_apu_frame_thread(void *arg)
+             uint32_t sectl = qatomic_read(&d->regs[NV_PAPU_SECTL]);
+             uint32_t ssl = qatomic_read(&d->regs[NV_PAPU_SSL]);
+             d->sample_count += NUM_SAMPLES_PER_FRAME;
++            /* [sv3] The tick counts its own phase, and only while it can
++             * fire: XGSCNT is left alone. */
+             if (ssl
+-                    && d->sample_count >= ssl
+                     && (sectl & NV_PAPU_SECTL_XCNTMODE)
+-                           != NV_PAPU_SECTL_XCNTMODE_OFF) {
+-                d->sample_count -= ssl;
++                           != NV_PAPU_SECTL_XCNTMODE_OFF
++                    && (d->ssl_phase += NUM_SAMPLES_PER_FRAME) >= ssl) {
++                d->ssl_phase -= ssl;
+                 qatomic_or(&d->regs[NV_PAPU_ISTS], NV_PAPU_ISTS_SSLINTSTS);
+                 d->set_irq = true;
+             }
+@@ -1443,9 +1537,20 @@ static void *mcpx_apu_frame_thread(void *arg)
           * it (voice_lock). A critical section is not fair, so the title's
           * thread starved there indefinitely: Burnout 3 froze on its vehicle
           * select, blocked in voice_lock at raised IRQL, which in turn held
@@ -497,7 +534,7 @@ index e54497f..db654ed 100644
          qemu_mutex_lock(&d->lock);
          if (fe_trapped &&
              (qatomic_read(&d->regs[NV_PAPU_FECTL]) &
-@@ -1463,6 +1561,9 @@ static void *mcpx_apu_frame_thread(void *arg)
+@@ -1463,6 +1568,9 @@ static void *mcpx_apu_frame_thread(void *arg)
      }
  
      qemu_mutex_unlock(&d->lock);
@@ -507,7 +544,7 @@ index e54497f..db654ed 100644
      return NULL;
  }
  
-@@ -1605,7 +1706,7 @@ void mcpx_apu_shutdown(MCPXAPUState *d)
+@@ -1605,7 +1713,7 @@ void mcpx_apu_shutdown(MCPXAPUState *d)
  
      fprintf(stderr, "[APU] Shutting down MCPX APU...\n");
  
@@ -516,7 +553,7 @@ index e54497f..db654ed 100644
      mcpx_apu_wait_for_idle(d);
      qatomic_set(&d->exiting, true);
      qemu_cond_signal(&d->cond);
-@@ -1716,7 +1817,7 @@ void mcpx_apu_play_test_tone(MCPXAPUState *d)
+@@ -1716,7 +1824,7 @@ void mcpx_apu_play_test_tone(MCPXAPUState *d)
      g_test_tone.active = true;
  
      /* Make sure waveOut is running - enable SECTL and resume APU thread */
@@ -525,7 +562,7 @@ index e54497f..db654ed 100644
      d->regs[NV_PAPU_SECTL] = NV_PAPU_SECTL_XCNTMODE & ~NV_PAPU_SECTL_XCNTMODE_OFF;
      d->regs[NV_PAPU_FECTL] = NV_PAPU_FECTL_FEMETHMODE_FREE_RUNNING;
      /* Initialize empty voice lists so VP frame doesn't crash */
-@@ -1835,7 +1936,7 @@ void apu_mixer_play(int slot, int looping)
+@@ -1835,7 +1943,7 @@ void apu_mixer_play(int slot, int looping)
      /* The frame thread takes the APU lock before the mixer lock. */
      extern MCPXAPUState *g_state;
      if (g_state) {
@@ -1307,6 +1344,18 @@ index 3a3996f..115f6fe 100644
  /* Little-endian physical memory writes */
  static inline void stl_le_phys(void *as, hwaddr addr, uint32_t val) {
      (void)as;
+diff --git a/src/apu/apu_state.h b/src/apu/apu_state.h
+index f17f75f..7094398 100644
+--- a/src/apu/apu_state.h
++++ b/src/apu/apu_state.h
+@@ -494,6 +494,7 @@ struct MCPXAPUState {
+     /* The sequencer's sample counter (what XGSCNT reads back). Resets when
+      * the title writes XGSCNT; advances 48 kHz while the sequencer runs. */
+     uint64_t sample_count;
++    uint64_t ssl_phase;     /* [sv3] samples since the last SSL tick */
+ 
+     int ep_frame_div;
+     int sleep_acc_us;
 diff --git a/src/apu/apu_vp.c b/src/apu/apu_vp.c
 index 2f74341..0153bcc 100644
 --- a/src/apu/apu_vp.c
@@ -3647,19 +3696,28 @@ index 1259d2e..bea7b68 100644
   * in templates/runtime/recomp_types.h for generated code. */
  void xbox_Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]);
 diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
-index 2c61727..196d423 100644
+index 2c61727..21dd0ad 100644
 --- a/src/kernel/kernel_bridge.c
 +++ b/src/kernel/kernel_bridge.c
-@@ -94,6 +94,8 @@ static int bridge_va_mapped(uint32_t va, uint32_t bytes)
+@@ -94,8 +94,15 @@ static int bridge_va_mapped(uint32_t va, uint32_t bytes)
          return 0;
      if (end <= mapped)
          return 1;
+-    return va >= XBOX_CONTIG_BASE
+-        && end <= (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE;
 +    if (guest_vmem_committed(va, bytes))   /* RECOMP_EXT_VMA, above RAM */
 +        return 1;
-     return va >= XBOX_CONTIG_BASE
-         && end <= (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE;
++    if (va >= XBOX_CONTIG_BASE
++        && end <= (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE)
++        return 1;
++    /* [sv5] The tiled aperture: the contiguous window again, where titles
++     * keep textures and read files straight into them (upstream #469). */
++    return va >= XBOX_TILED_BASE
++        && end <= (uint64_t)XBOX_TILED_BASE + xbox_GetTiledApertureSize();
  }
-@@ -268,6 +270,38 @@ static void kernel_data_init(void)
+ 
+ /* STATUS_ACCESS_VIOLATION is what NT answers for a user buffer it cannot
+@@ -268,6 +275,38 @@ static void kernel_data_init(void)
          }
      }
  
@@ -3698,7 +3756,37 @@ index 2c61727..196d423 100644
      /* Object-type exports. Each gets a DISTINCT non-zero value rather than 0.
       *
       * They were all zero, which is wrong twice over: a title that null-checks
-@@ -759,12 +793,14 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
+@@ -540,6 +579,21 @@ static void bridge_write_handle(uint32_t handle_va, HANDLE h);
+ #define THOBJ_EXIT_STATUS 0x120u
+ #define THOBJ_MAX         256
+ #define THOBJ_PER_PAGE    (0x1000u / THOBJ_SIZE)
++/* [sv2] thread ids: GetCurrentThreadId reads [[fs:0x28]+0x12C]. Every
++ * thread object gets its own id, never reused, multiples of 4 like the
++ * console's, and PsCreateSystemThreadEx writes it to its ThreadId argument
++ * before the thread can run. Nothing gave a thread an id before, so an owner
++ * check compared 0 with 0 and a thread could wait for itself (Orta #12, fixed
++ * in almost-drowned-rat/Option-C, MIT; the offset is from there). */
++#define THOBJ_THREAD_ID   0x12Cu
++static volatile LONG s_thobj_next_id = 0x100;
++static uint32_t thobj_new_id(void)
++{
++    return (uint32_t)InterlockedExchangeAdd(&s_thobj_next_id, 4) + 4u;
++}
++/* PsCreateSystemThreadEx's ThreadId pointer, handed to the spawn on the
++ * same host thread; 0 when there is none to write. */
++static RECOMP_TLS uint32_t g_spawn_id_ptr;
+ 
+ static uint32_t s_thobj_va[THOBJ_MAX];     /* 0 = slot never carved */
+ static LONG     s_thobj_refs[THOBJ_MAX];   /* 0 = free */
+@@ -603,6 +657,7 @@ static uint32_t thobj_alloc(void)
+         return 0;
+     }
+     memset(XBOX_TO_NATIVE(va), 0, THOBJ_SIZE);
++    BRIDGE_MEM32(va + THOBJ_THREAD_ID) = thobj_new_id();   /* [sv2] */
+     BRIDGE_MEM8(va + 0) = 6;                      /* Type: ThreadObject */
+     BRIDGE_MEM8(va + 2) = (uint8_t)(THOBJ_SIZE / 4);
+     BRIDGE_MEM32(va + 8)  = va + 8;               /* WaitListHead, empty */
+@@ -759,12 +814,14 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
      }
      free(s);
  
@@ -3713,7 +3801,130 @@ index 2c61727..196d423 100644
      guest_cpu_join();
      bridge_run_thread_inline(fn, ctx1, ctx2);
      guest_cpu_part();
-@@ -1779,6 +1815,113 @@ static void bridge_ExQueryNonVolatileSetting(void)
+@@ -815,6 +872,15 @@ static HANDLE bridge_spawn_guest_thread(recomp_func_t fn, uint32_t ctx1,
+     HANDLE th, shadow = NULL;
+ 
+     thobj_ref(obj);
++    /* [sv2] The id the thread will read, written before it can run: its own
++     * object's when it gets one (a thread with TLS; see bridge_thread_main),
++     * else the main thread's object, which a thread without TLS keeps in
++     * fs:[0x28]. */
++    if (g_spawn_id_ptr) {
++        uint32_t o = tls_size ? obj : BRIDGE_MEM32(XBOX_TIB_MAIN + 0x28);
++        BRIDGE_MEM32(g_spawn_id_ptr) = o ? BRIDGE_MEM32(o + THOBJ_THREAD_ID) : 0;
++        g_spawn_id_ptr = 0;
++    }
+     th = bridge_spawn_thread(fn, ctx1, ctx2, stack_top, obj, tls_size);
+     if (!th) {
+         thobj_unref(obj);   /* the thread's own: it never ran */
+@@ -850,6 +916,7 @@ static void bridge_PsCreateSystemThreadEx(void)
+ {
+     uint32_t xbox_handle_ptr = STACK_ARG(0);
+     uint32_t tls_size        = STACK_ARG(3);
++    uint32_t thread_id_ptr   = STACK_ARG(4);                 /* [sv2] */
+     uint32_t start_context1  = STACK_ARG(5);
+     uint32_t start_context2  = STACK_ARG(6);
+     uint32_t start_routine   = STACK_ARG(9);
+@@ -867,6 +934,17 @@ static void bridge_PsCreateSystemThreadEx(void)
+     if (xbox_handle_ptr) {
+         BRIDGE_MEM32(xbox_handle_ptr) = 0xBEEF0001;  /* fake handle */
+     }
++    /* [sv2] ThreadId: the main thread, which runs inside this call, has its
++     * own fs:[0x28] object's id; a worker's is written by the spawn. */
++    g_spawn_id_ptr = 0;
++    if (thread_id_ptr) {
++        if (is_first_call) {
++            uint32_t o = BRIDGE_MEM32(g_fs_base + 0x28);
++            BRIDGE_MEM32(thread_id_ptr) = o ? BRIDGE_MEM32(o + THOBJ_THREAD_ID) : 0;
++        } else {
++            g_spawn_id_ptr = thread_id_ptr;
++        }
++    }
+ 
+     /* Call the start routine synchronously through the recomp dispatch.
+      * Xbox thread start routines receive two parameters:
+@@ -1013,10 +1091,71 @@ static void bridge_NtClose(void)
+  * pages back: MechAssault crashed zeroing a fresh buffer whose pages it had
+  * marked PAGE_READONLY before freeing them. The allocator makes the pages
+  * writable before it zeroes them; this applies the requested protection. */
++/* [sv6] The protection each contiguous allocation asked for. The host page
++ * never carries the console's write-combine and no-cache bits, so
++ * MmQueryAddressProtect read off the host said "plain read/write" for a
++ * write-combined heap, and a title that checks sent its allocations to the
++ * wrong heap and corrupted it (found by DirectXbox-Recomp #134). */
++#define CPROT_MAX 2048
++static struct { uint32_t va, size, prot; } s_cprot[CPROT_MAX];
++static uint32_t s_cprot_n;
++static SRWLOCK s_cprot_lock = SRWLOCK_INIT;
++
++/* Record prot for the block at va: a new block when add, else only one
++ * already recorded at exactly that base. */
++static void cprot_set(uint32_t va, uint32_t size, uint32_t prot, int add)
++{
++    uint32_t i;
++
++    AcquireSRWLockExclusive(&s_cprot_lock);
++    for (i = 0; i < s_cprot_n; i++)
++        if (s_cprot[i].va == va)
++            break;
++    if (i == s_cprot_n && add && s_cprot_n < CPROT_MAX)
++        s_cprot_n++;
++    if (i < s_cprot_n) {
++        s_cprot[i].va = va;
++        s_cprot[i].size = size;
++        s_cprot[i].prot = prot;
++    }
++    ReleaseSRWLockExclusive(&s_cprot_lock);
++}
++
++static void cprot_drop(uint32_t va)
++{
++    uint32_t i;
++
++    AcquireSRWLockExclusive(&s_cprot_lock);
++    for (i = 0; i < s_cprot_n; i++)
++        if (s_cprot[i].va == va) {
++            s_cprot[i] = s_cprot[--s_cprot_n];
++            break;
++        }
++    ReleaseSRWLockExclusive(&s_cprot_lock);
++}
++
++static int cprot_find(uint32_t addr, uint32_t *prot)
++{
++    uint32_t i;
++    int found = 0;
++
++    AcquireSRWLockShared(&s_cprot_lock);
++    for (i = 0; i < s_cprot_n; i++)
++        if (addr >= s_cprot[i].va && addr - s_cprot[i].va < s_cprot[i].size) {
++            *prot = s_cprot[i].prot;
++            found = 1;
++            break;
++        }
++    ReleaseSRWLockShared(&s_cprot_lock);
++    return found;
++}
++
+ static void contig_protect(uint32_t xbox_va, uint32_t size, uint32_t prot)
+ {
+-    if (xbox_va && size)
++    if (xbox_va && size) {
+         xbox_MmSetAddressProtect(XBOX_TO_NATIVE(xbox_va), size, prot);
++        cprot_set(xbox_va, size, prot, 1);                   /* [sv6] */
++    }
+ }
+ 
+ /* ── MmAllocateContiguousMemory (ordinal 165) ─────────────
+@@ -1173,6 +1312,7 @@ static void bridge_MmFreeContiguousMemory(void)
+     uint32_t addr = STACK_ARG(0);
+     /* Contiguous blocks come from their own arena, not the heap: passing
+      * them to xbox_HeapFree found nothing, so none ever came back. */
++    cprot_drop(addr);                                        /* [sv6] */
+     if (!xbox_ContiguousFree(addr))
+         xbox_HeapFree(addr);
+     g_eax = 0;
+@@ -1779,6 +1919,113 @@ static void bridge_ExQueryNonVolatileSetting(void)
      g_eax = (uint32_t)st;
  }
  
@@ -3827,7 +4038,7 @@ index 2c61727..196d423 100644
  /* HalReturnToFirmware(Routine) - the title asking to reboot or quit.
   *
   * It never returns on hardware. Returning here would let the game run on past
-@@ -1875,6 +2018,49 @@ static void bridge_HalReturnToFirmware(void)
+@@ -1875,6 +2122,49 @@ static void bridge_HalReturnToFirmware(void)
                      waited);
      }
  
@@ -3877,7 +4088,7 @@ index 2c61727..196d423 100644
      xbox_HalReturnToFirmware(routine);
  }
  
-@@ -2031,7 +2217,128 @@ static HANDLE ke_guest_event_prepare(uint32_t guest_va, int *type)
+@@ -2031,7 +2321,128 @@ static HANDLE ke_guest_event_prepare(uint32_t guest_va, int *type)
      return h;
  }
  
@@ -4007,7 +4218,7 @@ index 2c61727..196d423 100644
  static void bridge_KeSetEvent(void)
  {
      uint32_t guest_va = STACK_ARG(0);
-@@ -2053,6 +2360,16 @@ static void bridge_KeSetEvent(void)
+@@ -2053,6 +2464,16 @@ static void bridge_KeSetEvent(void)
          }
      }
      h = ke_shadow_lookup(guest_va);
@@ -4024,7 +4235,7 @@ index 2c61727..196d423 100644
      if (!h)
          h = bridge_resolve_handle(guest_va);
      if (!h)
-@@ -2064,6 +2381,24 @@ static void bridge_KeSetEvent(void)
+@@ -2064,6 +2485,24 @@ static void bridge_KeSetEvent(void)
  }
  
  /* ── KeWaitForSingleObject (ordinal 159) ─────────────────── */
@@ -4049,7 +4260,7 @@ index 2c61727..196d423 100644
  static void bridge_KeWaitForSingleObject(void)
  {
      uint32_t object = STACK_ARG(0);
-@@ -2084,11 +2419,19 @@ static void bridge_KeWaitForSingleObject(void)
+@@ -2084,11 +2523,19 @@ static void bridge_KeWaitForSingleObject(void)
                  (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
              if (g_eax == 0 && type == 1)               /* synchronization: consumed */
                  BRIDGE_MEM32(object + 4) = 0;
@@ -4069,7 +4280,7 @@ index 2c61727..196d423 100644
      if (!h)
          h = bridge_resolve_handle(object);
      if (!h)
-@@ -2097,6 +2440,7 @@ static void bridge_KeWaitForSingleObject(void)
+@@ -2097,6 +2544,7 @@ static void bridge_KeWaitForSingleObject(void)
      g_eax = (uint32_t)xbox_KeWaitForSingleObject(
          h, wait_reason, wait_mode,
          (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
@@ -4077,7 +4288,28 @@ index 2c61727..196d423 100644
  }
  
  /* ── NtWaitForSingleObject (ordinal 233) ─────────────────── */
-@@ -2456,6 +2800,8 @@ static void bridge_AvSetDisplayMode(void)
+@@ -2266,6 +2714,12 @@ static void bridge_MmQueryAddressProtect(void)
+ {
+     uint32_t address = STACK_ARG(0);
+ 
++    uint32_t prot;
++
++    if (address && cprot_find(address, &prot)) {             /* [sv6] */
++        g_eax = prot;
++        return;
++    }
+     g_eax = address ? (uint32_t)xbox_MmQueryAddressProtect(XBOX_TO_NATIVE(address))
+                     : 0;
+ }
+@@ -2417,6 +2871,7 @@ static void bridge_MmSetAddressProtect(void)
+     uint32_t prot = STACK_ARG(2);
+ 
+     xbox_MmSetAddressProtect(XBOX_TO_NATIVE(addr), size, prot);
++    cprot_set(addr, size, prot, 0);                          /* [sv6] */
+     g_eax = 0;
+ }
+ 
+@@ -2456,6 +2911,8 @@ static void bridge_AvSetDisplayMode(void)
           * correctly a few megabytes away. */
          if (fb_va && fb_va < XBOX_CONTIG_SIZE)
              fb_va = XBOX_CONTIG_BASE + fb_va;
@@ -4086,7 +4318,7 @@ index 2c61727..196d423 100644
  
          xbox_FramebufferWindowSet(fb_va, pitch);
          xbox_FramebufferWindowStart();
-@@ -2557,6 +2903,11 @@ static void bridge_HalReadSMCTrayState(void)
+@@ -2557,6 +3014,11 @@ static void bridge_HalReadSMCTrayState(void)
   *
   * Returns 1 if the routine was found and called.
   */
@@ -4098,7 +4330,7 @@ index 2c61727..196d423 100644
  static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
  {
      uint32_t routine, context;
-@@ -2568,6 +2919,8 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
+@@ -2568,6 +3030,8 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
      context = BRIDGE_MEM32(dpc_va + 16);
      if (!routine)
          return 0;
@@ -4107,7 +4339,7 @@ index 2c61727..196d423 100644
  
      fn = recomp_lookup(routine);
      if (!fn) fn = recomp_lookup_manual(routine);
-@@ -2609,6 +2962,9 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
+@@ -2609,6 +3073,9 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
   * The lock is the one-CPU gate the device models deliver ISRs under (one
   * for all interrupts, not the interrupt object's own).
   */
@@ -4117,7 +4349,7 @@ index 2c61727..196d423 100644
  static void bridge_KeSynchronizeExecution(void)
  {
      uint32_t routine = STACK_ARG(1);
-@@ -2643,7 +2999,10 @@ static void bridge_KeSynchronizeExecution(void)
+@@ -2643,7 +3110,10 @@ static void bridge_KeSynchronizeExecution(void)
      xbox_DispatchGateEnter();
      {
          int took = xbox_GuestCpuEnterCallback();
@@ -4129,7 +4361,7 @@ index 2c61727..196d423 100644
          xbox_GuestCpuLeaveCallback(took);
      }
      xbox_DispatchGateLeave();
-@@ -2823,19 +3182,34 @@ static int kernel_call_isr(uint32_t vector)
+@@ -2823,19 +3293,34 @@ static int kernel_call_isr(uint32_t vector)
   * bit 24 to say the PCRTC block is the source. Without those the handler looks,
   * finds nothing, and correctly declines.
   *
@@ -4168,7 +4400,7 @@ index 2c61727..196d423 100644
  
  /* Milliseconds on the performance counter, for the vblank schedule, the
   * kernel timers and the vblank ack wait. GetTickCount64 is not good enough
-@@ -3078,174 +3452,67 @@ static int kernel_vblank_mode(void)
+@@ -3078,174 +3563,67 @@ static int kernel_vblank_mode(void)
  /* The one vblank count. The tick increments it directly, the 60 Hz
   * schedule through kernel_vblank_count; only one of the two ever runs. */
  static volatile LONG g_vblank_total;
@@ -4393,7 +4625,7 @@ index 2c61727..196d423 100644
  
  /* A software-method trap (xbox_Nv2aPgraphRaise) latched in PGRAPH: the
   * GPU thread asks, and the timer thread, which has a guest stack and a TIB,
-@@ -3296,87 +3563,56 @@ static void kernel_gpu_trap_tick(void)
+@@ -3296,87 +3674,56 @@ static void kernel_gpu_trap_tick(void)
      }
  }
  
@@ -4519,7 +4751,7 @@ index 2c61727..196d423 100644
          if (n++ < 3)
              fprintf(stderr, "  [NV2A] vblank -> ISR %s\n",
                      claimed < 0 ? "not callable" :
-@@ -3432,6 +3668,473 @@ static int kernel_drain_dpcs(int *ran)
+@@ -3432,6 +3779,473 @@ static int kernel_drain_dpcs(int *ran)
      }
  }
  
@@ -4993,7 +5225,7 @@ index 2c61727..196d423 100644
  /* The timer thread's drain, for tests/irq_progress: the timer thread itself
   * cannot start without a title's TLS image for its TIB. */
  int xbox_DpcDrainTimer(int *ran)
-@@ -3460,9 +4163,122 @@ int xbox_DpcDrainHere(void)
+@@ -3460,9 +4274,122 @@ int xbox_DpcDrainHere(void)
   * VOID KeInitializeDpc(PKDPC Dpc, PKDEFERRED_ROUTINE DeferredRoutine,
   *                       PVOID DeferredContext)
   *
@@ -5118,7 +5350,7 @@ index 2c61727..196d423 100644
  static void bridge_KeInitializeDpc(void)
  {
      uint32_t dpc_va = STACK_ARG(0);
-@@ -3473,18 +4289,19 @@ static void bridge_KeInitializeDpc(void)
+@@ -3473,18 +4400,19 @@ static void bridge_KeInitializeDpc(void)
       * makes this memset write through NULL inside the bridge. The export
       * returns void, so refusing is doing nothing -- which is what the real
       * kernel does with an object it cannot write. */
@@ -5141,7 +5373,7 @@ index 2c61727..196d423 100644
      g_eax = 0;
  }
  
-@@ -3698,9 +4515,19 @@ static int kernel_timer_paced(void)
+@@ -3698,9 +4626,19 @@ static int kernel_timer_paced(void)
  {
      static int paced = -1;
  
@@ -5164,7 +5396,7 @@ index 2c61727..196d423 100644
      return paced;
  }
  
-@@ -3779,6 +4606,13 @@ static int kernel_fire_timers(long long now, long long *next_due_ms)
+@@ -3779,6 +4717,13 @@ static int kernel_fire_timers(long long now, long long *next_due_ms)
   * vblank or the 10 ms tick, and the title's vblank callback, which runs in
   * such a DPC, came up to 10 ms late -- the flip landed late with it. Now the
   * next pass comes within 1 ms while DPCs wait on the gate. */
@@ -5178,7 +5410,7 @@ index 2c61727..196d423 100644
  static void kernel_timer_loop_ns(void)
  {
      const uint64_t ms = 1000000u;
-@@ -3848,6 +4682,7 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
+@@ -3848,6 +4793,7 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
          }
          g_fs_base = tib;
      }
@@ -5186,7 +5418,7 @@ index 2c61727..196d423 100644
  
      if (!kernel_timer_paced()) {
          /* Neither the 60 Hz vblank nor the gate: the 10 ms tick, the
-@@ -3857,11 +4692,15 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
+@@ -3857,11 +4803,15 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
              long long timer_due;
              int ran;
  
@@ -5207,7 +5439,7 @@ index 2c61727..196d423 100644
          }
      }
  
-@@ -4183,6 +5022,9 @@ static HANDLE bridge_resolve_handle(uint32_t token)
+@@ -4183,6 +5133,9 @@ static HANDLE bridge_resolve_handle(uint32_t token)
      return (HANDLE)(uintptr_t)token;
  }
  
@@ -5217,7 +5449,24 @@ index 2c61727..196d423 100644
  static HANDLE bridge_take_handle(uint32_t token)
  {
      if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG) {
-@@ -5110,25 +5952,84 @@ static void bridge_NtQueryDirectoryFile(void)
+@@ -4874,6 +5827,16 @@ static void bridge_NtReadFile(void)
+                     got > 2 ? p[2] : 0, got > 3 ? p[3] : 0);
+         fflush(stderr);
+     }
++    /* [sv4] A read that fails before it is queued (one at or past the end,
++     * say) completes nothing: the status block keeps what the caller put
++     * there, the event stays as it was, and no APC runs. XAPI's overlapped
++     * ReadFile stores STATUS_PENDING in the OVERLAPPED first and
++     * GetOverlappedResult fails on an error found there (Forza's streamer
++     * stopped at its dirty-disc screen). Errors only: a warning completes.
++     * From upstream PR #465 (MIT). */
++    if ((g_eax >> 30) == 3u)
++        return;
++
+     bridge_write_iostatus(iostatus, ios.Status, (uint32_t)ios.Information);
+     bridge_complete_file_io(STACK_ARG(1), STACK_ARG(2), STACK_ARG(3),
+                             iostatus);
+@@ -5110,25 +6073,84 @@ static void bridge_NtQueryDirectoryFile(void)
      bridge_write_iostatus(ios_va, ios.Status, (uint32_t)ios.Information);
  }
  
@@ -5306,7 +5555,7 @@ index 2c61727..196d423 100644
      if (retlen_va) BRIDGE_MEM32(retlen_va) = (uint32_t)len;
  
      /* Say so when the buffer could not be filled.
-@@ -5471,6 +6372,77 @@ static void bridge_RtlRaiseException(void)
+@@ -5471,6 +6493,77 @@ static void bridge_RtlRaiseException(void)
      if (raise_count <= 10) {
          fprintf(stderr, "  [KERNEL] RtlRaiseException: record=0x%08X code=0x%08X (#%d)\n",
                  record_ptr, code, raise_count);
@@ -5384,7 +5633,7 @@ index 2c61727..196d423 100644
          fflush(stderr);
      }
  
-@@ -5488,6 +6460,19 @@ static void bridge_RtlRaiseException(void)
+@@ -5488,6 +6581,19 @@ static void bridge_RtlRaiseException(void)
          _clearfp();
      }
  
@@ -5404,7 +5653,7 @@ index 2c61727..196d423 100644
      g_eax = 0;
  }
  
-@@ -5677,10 +6662,12 @@ static void bridge_KeQueryBasePriorityThread(void)
+@@ -5677,10 +6783,12 @@ static void bridge_KeQueryBasePriorityThread(void)
      g_eax = h ? (uint32_t)xbox_KeQueryBasePriorityThread(h) : 0;
  }
  
@@ -5419,7 +5668,7 @@ index 2c61727..196d423 100644
  }
  
  /* ── KeStallExecutionProcessor (ordinal 151, 1 arg) */
-@@ -8539,6 +9526,8 @@ static void bridge_KePulseEvent(void)
+@@ -8539,6 +9647,8 @@ static void bridge_KePulseEvent(void)
          }
      }
      h = ke_shadow_lookup(guest_va);
@@ -5428,7 +5677,7 @@ index 2c61727..196d423 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -8607,6 +9596,14 @@ static void bridge_KeResetEvent(void)
+@@ -8607,6 +9717,14 @@ static void bridge_KeResetEvent(void)
          }
      }
      h = ke_shadow_lookup(guest_va);
@@ -5443,7 +5692,7 @@ index 2c61727..196d423 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -8622,9 +9619,11 @@ static void bridge_KeResumeThread(void)
+@@ -8622,9 +9740,11 @@ static void bridge_KeResumeThread(void)
      if (!hThread)
          hThread = XBOX_TO_NATIVE(STACK_ARG(0));
  
@@ -5458,7 +5707,7 @@ index 2c61727..196d423 100644
          g_eax = 0;
  }
  
-@@ -8635,9 +9634,11 @@ static void bridge_KeSuspendThread(void)
+@@ -8635,9 +9755,11 @@ static void bridge_KeSuspendThread(void)
      if (!hThread)
          hThread = XBOX_TO_NATIVE(STACK_ARG(0));
  
@@ -5473,7 +5722,7 @@ index 2c61727..196d423 100644
          g_eax = 0;
  }
  
-@@ -8839,6 +9840,16 @@ static void bridge_KeSetEventBoostPriority(void)
+@@ -8839,6 +9961,16 @@ static void bridge_KeSetEventBoostPriority(void)
      (void)increment;
  
      h = ke_shadow_lookup(guest_va);
@@ -5490,7 +5739,7 @@ index 2c61727..196d423 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -8856,11 +9867,11 @@ static void bridge_KeSetPriorityProcess(void)
+@@ -8856,11 +9988,11 @@ static void bridge_KeSetPriorityProcess(void)
  }
  
  /* --- KeSetPriorityThread (ordinal 148, 2 args = 8 bytes) --- */
@@ -5505,7 +5754,15 @@ index 2c61727..196d423 100644
  }
  
  /* --- KeTestAlertThread (ordinal 155, 1 arg = 4 bytes) --- */
-@@ -10969,6 +11980,8 @@ static void kernel_thunk_dispatch_body(void)
+@@ -9334,6 +10466,7 @@ static void bridge_PsCreateSystemThread(void)
+     /* Fake handle until the worker path can write a real one. */
+     if (xbox_handle_ptr)
+         BRIDGE_MEM32(xbox_handle_ptr) = 0xBEEF0002;
++    g_spawn_id_ptr = 0;                                      /* [sv2] */
+ 
+     if (start_routine) {
+         recomp_func_t fn = recomp_lookup(start_routine);
+@@ -10969,6 +12102,8 @@ static void kernel_thunk_dispatch_body(void)
          DWORD now = GetTickCount();
          if (last_summary_tick == 0) last_summary_tick = now;
          if (now - last_summary_tick >= 2000 && g_kernel_call_count > 200) {
@@ -5514,7 +5771,7 @@ index 2c61727..196d423 100644
              fprintf(stderr, "  [KERNEL] summary: %lld total calls, latest ordinal %u (slot %d) esp=0x%08X\n",
                      g_kernel_call_count, ordinal, slot, g_esp);
              /* And which ones, ranked. "Latest" names whatever the sample
-@@ -11175,6 +12188,151 @@ void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count)
+@@ -11175,6 +12310,151 @@ void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count)
      g_ordinal_remap_count = count;
  }
  
@@ -5666,7 +5923,7 @@ index 2c61727..196d423 100644
  void xbox_kernel_bridge_init(void)
  {
      int i;
-@@ -11188,6 +12346,8 @@ void xbox_kernel_bridge_init(void)
+@@ -11188,6 +12468,8 @@ void xbox_kernel_bridge_init(void)
       * other thread. */
      xbox_DpcMarkGuestThread();
      guest_cpu_join();
@@ -5675,7 +5932,7 @@ index 2c61727..196d423 100644
      fprintf(stderr, "  Kernel thunk bridge: resolving %d entries at 0x%08X\n",
              g_thunk_table_count, g_thunk_table_base);
  
-@@ -11321,3 +12481,17 @@ void xbox_kernel_bridge_init(void)
+@@ -11321,3 +12603,17 @@ void xbox_kernel_bridge_init(void)
              KERNEL_VA_BASE, KERNEL_VA_BASE + (resolved - 1) * 4);
  
  }
@@ -6063,7 +6320,7 @@ index 0000000..4d5cadd
 +    fn();
 +}
 diff --git a/src/kernel/kernel_file.c b/src/kernel/kernel_file.c
-index 398ae5e..3228531 100644
+index 398ae5e..b13de12 100644
 --- a/src/kernel/kernel_file.c
 +++ b/src/kernel/kernel_file.c
 @@ -178,10 +178,26 @@ static DWORD xbox_access_to_win32(ACCESS_MASK Access)
@@ -6172,6 +6429,19 @@ index 398ae5e..3228531 100644
  
      if (result) {
          IoStatusBlock->Status = STATUS_SUCCESS;
+@@ -967,7 +1008,11 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
+         WCHAR* clean_path = dir_path;
+         if (wcsncmp(clean_path, L"\\\\?\\", 4) == 0)
+             clean_path += 4;
+-        if (FileName && FileName->Buffer) {
++        /* [sv1] empty name: every entry, as a missing name is. XAPI's
++         * FindFirstFile hands the kernel a zero-length name for "*.*", and
++         * "<dir>\" finds nothing, so a title that scans its folders saw them
++         * empty (found by DirectXbox-Recomp #124; Burnout 2's audit too). */
++        if (FileName && FileName->Buffer && FileName->Length > 0) {
+             WCHAR pattern_wide[MAX_PATH];
+             MultiByteToWideChar(CP_ACP, 0, FileName->Buffer, FileName->Length,
+                                 pattern_wide, MAX_PATH);
 diff --git a/src/kernel/kernel_guest_cpu.c b/src/kernel/kernel_guest_cpu.c
 index 299dd69..893aebe 100644
 --- a/src/kernel/kernel_guest_cpu.c
@@ -25349,7 +25619,7 @@ index 0000000..635ef6d
 +#endif /* XR_VK_DYNAMIC */
 +#endif /* RECOMP_VK_DYN_H */
 diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
-index 36739a1..6669116 100644
+index 36739a1..0182942 100644
 --- a/src/kernel/xbox_memory_layout.c
 +++ b/src/kernel/xbox_memory_layout.c
 @@ -74,6 +74,17 @@ static HANDLE g_mapping_handle = NULL;
@@ -25370,7 +25640,29 @@ index 36739a1..6669116 100644
  
  /* The base view and its 28 mirrors occupy one contiguous span. Reserving that
   * span up front is what makes the mirrors placeable at all: each one sits at
-@@ -440,6 +451,7 @@ static volatile LONG g_nv2a_ack_stop = 0;
+@@ -106,6 +117,7 @@ static void span_release_for(void *addr, size_t size)
+ #endif
+ }
+ static void *g_tiled_view = NULL;
++static size_t g_tiled_size;          /* [sv5] tiled size: bytes of it mapped */
+ 
+ /* Contiguous / physical memory window (see MemoryLayoutInit).
+  * XBOX_CONTIG_BASE / XBOX_CONTIG_SIZE come from kernel.h - the bridges need
+@@ -404,6 +416,13 @@ size_t xbox_GetMappedSize(void)
+     return g_memory_size;
+ }
+ 
++/* Bytes of the tiled aperture mapped from XBOX_TILED_BASE, 0 when it is not
++ * (upstream #469). */
++size_t xbox_GetTiledApertureSize(void)
++{
++    return g_tiled_view ? g_tiled_size : 0;
++}
++
+ static size_t xbox_TiledApertureSize(void)
+ {
+     uint64_t end = XBOX_NV2A_BASE < 0x100000000ULL
+@@ -440,6 +459,7 @@ static volatile LONG g_nv2a_ack_stop = 0;
   */
  static const struct { uint32_t offset; uint32_t busy_mask; } NV2A_ACK[] = {
      { 0x100410, 0x00010000u },  /* PFB flush kick, Halo 0x001EF930 */
@@ -25378,7 +25670,7 @@ index 36739a1..6669116 100644
  
      /* Interrupt status registers. These are write-1-to-clear on hardware, so
       * an ISR "clearing" one writes the pending bit back -- against plain RAM
-@@ -611,6 +623,36 @@ static void ac97_clear_reset_bits(void)
+@@ -611,6 +631,36 @@ static void ac97_clear_reset_bits(void)
      }
  }
  
@@ -25415,7 +25707,7 @@ index 36739a1..6669116 100644
  static LONG CALLBACK ac97_write_veh(PEXCEPTION_POINTERS ep)
  {
  #if defined(_WIN32)
-@@ -1157,59 +1199,12 @@ static void counter_mirrors_tick(void)
+@@ -1157,59 +1207,12 @@ static void counter_mirrors_tick(void)
  #define XBOX_MAX_FRAME_COUNTERS 4
  #define XBOX_FRAME_PERIOD_MS    16      /* ~60 Hz */
  
@@ -25475,7 +25767,7 @@ index 36739a1..6669116 100644
  
  int xbox_Nv2aFrameCounter(uint32_t device_ptr_va, uint32_t counter_off)
  {
-@@ -1243,8 +1238,18 @@ void xbox_Nv2aFrameCounterFlip(void)
+@@ -1243,8 +1246,18 @@ void xbox_Nv2aFrameCounterFlip(void)
      g_frame_counter_flip_ms = GetTickCount();
      if (!g_frame_counter_flip_ms)
          g_frame_counter_flip_ms = 1;          /* 0 means "never" */
@@ -25496,7 +25788,7 @@ index 36739a1..6669116 100644
  }
  
  static void frame_counters_tick(void)
-@@ -1266,8 +1271,18 @@ static void frame_counters_tick(void)
+@@ -1266,8 +1279,18 @@ static void frame_counters_tick(void)
      }
      g_frame_counter_last_ms = now;
  
@@ -25517,7 +25809,7 @@ index 36739a1..6669116 100644
  }
  
  /* Guest VA of the title's GPU fence word, found through the first registered
-@@ -1295,6 +1310,29 @@ uint32_t xbox_Nv2aFenceWordVa(void)
+@@ -1295,6 +1318,29 @@ uint32_t xbox_Nv2aFenceWordVa(void)
      return 0;
  }
  
@@ -25547,7 +25839,7 @@ index 36739a1..6669116 100644
  static void fence_mirrors_tick(void)
  {
      for (int i = 0; i < g_fence_mirror_count; i++) {
-@@ -1319,15 +1357,80 @@ static void fence_mirrors_tick(void)
+@@ -1319,15 +1365,80 @@ static void fence_mirrors_tick(void)
                                         + g_memory_offset);
              if (*fence != put)
                  *fence = put;
@@ -25632,7 +25924,7 @@ index 36739a1..6669116 100644
  
  /* The display framebuffer, as reported by AvSetDisplayMode. Checksummed once a
   * second so a run can answer the only question that matters before building a
-@@ -1408,67 +1511,114 @@ static volatile LONG g_pgraph_trap_on = -1;   /* -1 until the first raise */
+@@ -1408,67 +1519,114 @@ static volatile LONG g_pgraph_trap_on = -1;   /* -1 until the first raise */
   * and a level load, thousands of kickoffs long, looked frozen. Clearing them
   * from inside the walk answers the kickoff within a few hundred commands,
   * without a thread of its own spinning on a host core. */
@@ -25796,7 +26088,7 @@ index 36739a1..6669116 100644
  }
  
  /* One word of the NV2A register file (offset from the register base), or NULL
-@@ -1681,7 +1831,7 @@ int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms)
+@@ -1681,7 +1839,7 @@ int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms)
                  break;
              /* Asked again every 2 ms, as below. */
              if (!raised || now - raised >= 2000000u) {
@@ -25805,7 +26097,7 @@ index 36739a1..6669116 100644
                  xbox_Nv2aRaiseGpuIrq();
                  raised = now;
              }
-@@ -1696,7 +1846,7 @@ int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms)
+@@ -1696,7 +1854,7 @@ int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms)
              return 1;
          /* This is the walker's thread, which answers D3D's kickoffs
           * between commands; a title kicking off meanwhile waits on it. */
@@ -25814,7 +26106,7 @@ index 36739a1..6669116 100644
          xbox_Nv2aRaiseGpuIrq();
          if (WaitForSingleObject(g_pgraph_acked, 2) == WAIT_OBJECT_0)
              return 1;
-@@ -1724,24 +1874,42 @@ int xbox_Nv2aPgraphRaise(uint32_t trapped_addr, uint32_t data)
+@@ -1724,24 +1882,42 @@ int xbox_Nv2aPgraphRaise(uint32_t trapped_addr, uint32_t data)
  int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms) { (void)timeout_ms; return 1; }
  #endif
  
@@ -25871,7 +26163,7 @@ index 36739a1..6669116 100644
          for (size_t i = 0; i < sizeof(NV2A_IDLE) / sizeof(NV2A_IDLE[0]); i++) {
              volatile uint32_t *r =
                  (volatile uint32_t *)((char *)regs + NV2A_IDLE[i].offset);
-@@ -1762,12 +1930,29 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1762,12 +1938,29 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
           *
           * The advance now happens after the scan, further down, which is
           * also the only ordering that gives the title real back-pressure. */
@@ -25902,7 +26194,7 @@ index 36739a1..6669116 100644
  
          /* Which framebuffer the display would be scanning out.
           *
-@@ -1790,8 +1975,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1790,8 +1983,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
              static uint32_t get_written = 0xFFFFFFFFu;  /* GET as we last left it */
              DWORD now_ms = GetTickCount();
              uint32_t put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
@@ -25914,7 +26206,7 @@ index 36739a1..6669116 100644
                  /* Survey the segment the title just submitted, once. */
                  {
                      extern void nv2a_pb_scan(uint32_t);
-@@ -1836,19 +2022,80 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1836,19 +2030,80 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                           * wrap, not a rewind: the scan follows the JUMP the
                           * title left at the wrap. Without one, the ring is
                           * taken to start at the lowest PUT seen. */
@@ -26004,7 +26296,7 @@ index 36739a1..6669116 100644
                          }
                      }
                      /* Periodic, because what the title submits at init is not
-@@ -1878,6 +2125,8 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1878,6 +2133,8 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                      get_written = put;
                  }
                  last_put = put; last_put_ms = now_ms;
@@ -26013,7 +26305,7 @@ index 36739a1..6669116 100644
                  /* GET as well as PUT. A title that stops submitting has either
                   * finished or is spinning on the GPU catching up, and only GET
                   * tells those apart -- D3D waits for GET to reach PUT before it
-@@ -1887,7 +2136,11 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1887,7 +2144,11 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                   * in its device struct rather than assuming 0xFD800000, and
                   * mirroring the wrong block leaves it spinning on a GET that
                   * never moves. */
@@ -26026,7 +26318,7 @@ index 36739a1..6669116 100644
                      uint32_t g = *(volatile uint32_t *)
                                   ((char *)regs + NV2A_USER_DMA_GET);
                      fprintf(stderr, "  [NV2A] DMA_PUT = 0x%08X  DMA_GET = "
-@@ -1919,11 +2172,17 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1919,11 +2180,17 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
           * which silently breaks every timeout that polls it: Halo's DHCP setup
           * waits on a tick deadline that never arrives and spins forever bringing
           * up XNet. A live clock is also just the truth -- KeTickCount ticks on
@@ -26047,7 +26339,7 @@ index 36739a1..6669116 100644
          Sleep(0);  /* yield; the waiter is spinning on another core */
      }
      return 0;
-@@ -2003,6 +2262,17 @@ extern volatile uint32_t g_icall_trace_idx;
+@@ -2003,6 +2270,17 @@ extern volatile uint32_t g_icall_trace_idx;
  void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
                                uint32_t edi0, uint32_t esp0)
  {
@@ -26065,7 +26357,7 @@ index 36739a1..6669116 100644
      enum { SLOTS = 32 };
      static uint32_t seen[SLOTS];
      static uint64_t hits[SLOTS];
-@@ -2073,13 +2343,19 @@ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
+@@ -2073,13 +2351,19 @@ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
   * guest-only longjmp is not enough; in short, the recompiled frames are C
   * frames and something has to unwind them.
   *
@@ -26088,7 +26380,7 @@ index 36739a1..6669116 100644
      jmp_buf  native;
  } recomp_jmp_slot;
  
-@@ -2088,24 +2364,32 @@ static RECOMP_TLS int             s_jmp_used;
+@@ -2088,24 +2372,32 @@ static RECOMP_TLS int             s_jmp_used;
  
  jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
  {
@@ -26127,7 +26419,7 @@ index 36739a1..6669116 100644
              continue;
  
          /* The callee-saved registers and the stack, exactly as the CRT's
-@@ -2718,6 +3002,17 @@ static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
+@@ -2718,6 +3010,17 @@ static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
                  WD_NV2A(NV2A_PFIFO_DMA_PUT), WD_NV2A(NV2A_PFIFO_DMA_GET),
                  WD_NV2A(NV2A_PFIFO_REF), WD_NV2A(NV2A_PFIFO_DMA_SUBROUTINE));
  #undef WD_NV2A
@@ -26145,7 +26437,7 @@ index 36739a1..6669116 100644
      }
  
      for (i = 0; i < 400 && esp; i++) {
-@@ -2745,11 +3040,15 @@ static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
+@@ -2745,11 +3048,15 @@ static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
      return 0;
  }
  
@@ -26161,7 +26453,7 @@ index 36739a1..6669116 100644
      if (!secs || !*secs)
          return;
      s_watchdog_secs = (unsigned)atoi(secs);
-@@ -2768,6 +3067,166 @@ void xbox_WatchdogStart(void)
+@@ -2768,6 +3075,166 @@ void xbox_WatchdogStart(void)
          CloseHandle(h);
  }
  
@@ -26328,7 +26620,7 @@ index 36739a1..6669116 100644
  /* SSE. 128 bits of architectural state, per-thread like the rest. */
  RECOMP_TLS RecompMmx g_mm0, g_mm1, g_mm2, g_mm3;
  RECOMP_TLS RecompMmx g_mm4, g_mm5, g_mm6, g_mm7;
-@@ -3503,7 +3962,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -3503,7 +3970,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          g_nv2a_memory = layout_commit_at((LPVOID)nv2a_native, XBOX_NV2A_SIZE);
          /* The pushbuffer survey rides on the same poll, so either
           * variable arms it. */
@@ -26337,7 +26629,7 @@ index 36739a1..6669116 100644
          s_nv2a_trace = getenv("RECOMP_NV2A_TRACE") != NULL
                      || getenv("RECOMP_PB_SCAN") != NULL
                      || getenv("RECOMP_PB_EXEC") != NULL;
-@@ -3775,6 +4234,45 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -3775,6 +4242,45 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                  (int)((mirrors_ok + 1) * g_memory_size / (1024 * 1024)));
      }
  
@@ -26383,7 +26675,15 @@ index 36739a1..6669116 100644
      /* Guest address space above the mirrors, for titles that ask for a specific
       * high address. RECOMP_EXT_VMA; a no-op without it. Straight after the
       * mirrors, while a fixed host address is still likely to be free. */
-@@ -3960,6 +4458,11 @@ void xbox_MemoryLayoutShutdown(void)
+@@ -3844,6 +4350,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+             ? layout_map_view(g_contig_mapping, tiled_size,
+                               (LPVOID)tiled_native)
+             : NULL;
++        g_tiled_size = tiled_size;
+         if (g_tiled_view) {
+             /* Prove the alias rather than assert it. Everything the title
+              * renders goes through this window and is read back through the
+@@ -3960,6 +4467,11 @@ void xbox_MemoryLayoutShutdown(void)
       * tiled alias, and every one of those comes back as "failed" while init
       * still returns TRUE because they are best-effort. The result is a layout
       * that looks initialised and has no device apertures at all. */
@@ -26395,7 +26695,7 @@ index 36739a1..6669116 100644
      if (g_tiled_view) {
          UnmapViewOfFile(g_tiled_view);
          g_tiled_view = NULL;
-@@ -4115,7 +4618,7 @@ int xbox_HeapReclaimEnabled(void)
+@@ -4115,7 +4627,7 @@ int xbox_HeapReclaimEnabled(void)
  {
      static int on = -1;
      if (on < 0)
@@ -26404,7 +26704,7 @@ index 36739a1..6669116 100644
      return on;
  }
  
-@@ -4442,6 +4945,194 @@ static void contig_take(uint32_t first, uint32_t n)
+@@ -4442,6 +4954,194 @@ static void contig_take(uint32_t first, uint32_t n)
          g_contig_first_free++;
  }
  
@@ -26599,7 +26899,7 @@ index 36739a1..6669116 100644
  /* Whether page q may start or extend a new block.
   *
   * The first pass also keeps out of the loaded image's physical range. Here
-@@ -4497,6 +5188,8 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4497,6 +5197,8 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      if (limit > CONTIG_USABLE) limit = CONTIG_USABLE;
  
      contig_lock();
@@ -26608,7 +26908,7 @@ index 36739a1..6669116 100644
      if (lo_page < g_contig_first_free) lo_page = g_contig_first_free;
      for (pass = contig_avoid_image() ? 0 : 1; pass < 2 && !result; pass++) {
          int avoid = pass == 0;
-@@ -4523,6 +5216,15 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4523,6 +5225,15 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      if (result) {
          g_contig_allocs++;
          contig_report("alloc", result, n);
@@ -26624,7 +26924,7 @@ index 36739a1..6669116 100644
      } else {
          uint32_t best = 0, run = 0;
          for (q = 0; q < CONTIG_USABLE; q++) {
-@@ -4539,12 +5241,18 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4539,12 +5250,18 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      }
      contig_unlock();
  
@@ -26645,7 +26945,7 @@ index 36739a1..6669116 100644
          memset((void *)((uintptr_t)result + g_memory_offset), 0,
                 (size_t)n * CONTIG_PAGE);
      }
-@@ -4613,13 +5321,19 @@ int xbox_ContiguousFree(uint32_t va)
+@@ -4613,13 +5330,19 @@ int xbox_ContiguousFree(uint32_t va)
          }
          return 0;
      }
@@ -26670,7 +26970,7 @@ index 36739a1..6669116 100644
      contig_unlock();
      return 1;
  }
-@@ -4672,190 +5386,52 @@ uint32_t xbox_ContiguousInUseBytes(void)
+@@ -4672,190 +5395,52 @@ uint32_t xbox_ContiguousInUseBytes(void)
      return g_contig_pages_in_use * CONTIG_PAGE;
  }
  
@@ -26895,7 +27195,7 @@ index 36739a1..6669116 100644
  }
  
  
-@@ -5063,7 +5639,7 @@ void xbox_HeapFree(uint32_t xbox_va)
+@@ -5063,7 +5648,7 @@ void xbox_HeapFree(uint32_t xbox_va)
           * An emptied slot keeps its address: heap_block_at binary-searches
           * the table by address. */
          {
@@ -26904,7 +27204,7 @@ index 36739a1..6669116 100644
              if (xbox_HeapReclaimEnabled()) {
                  while (n < g_heap_block_count && g_heap_blocks[n].size == 0) n++;
                  while (p >= 0 && g_heap_blocks[p].size == 0) p--;
-@@ -5077,12 +5653,7 @@ void xbox_HeapFree(uint32_t xbox_va)
+@@ -5077,12 +5662,7 @@ void xbox_HeapFree(uint32_t xbox_va)
                  g_heap_blocks[p].addr + g_heap_blocks[p].size == g_heap_blocks[i].addr) {
                  g_heap_blocks[p].size += g_heap_blocks[i].size;
                  g_heap_blocks[i].size = 0;
@@ -26918,7 +27218,7 @@ index 36739a1..6669116 100644
          ReleaseSRWLockExclusive(&g_heap_lock);
          return;
 diff --git a/src/kernel/xbox_memory_layout.h b/src/kernel/xbox_memory_layout.h
-index 60f52db..df98791 100644
+index 60f52db..7b772fd 100644
 --- a/src/kernel/xbox_memory_layout.h
 +++ b/src/kernel/xbox_memory_layout.h
 @@ -220,26 +220,20 @@ uint32_t xbox_ContiguousAllocatedBytes(void);
@@ -26962,6 +27262,16 @@ index 60f52db..df98791 100644
  uint32_t xbox_ContiguousInUseBytes(void);
  
  int xbox_Nv2aMirrorFence(uint32_t device_ptr_va,
+@@ -271,6 +265,9 @@ ptrdiff_t xbox_GetMemoryOffset(void);
+ /* Bytes of guest address space mapped, for bounds-checking a guest pointer
+  * that came out of guest memory rather than from this side. */
+ size_t xbox_GetMappedSize(void);
++/* Bytes of the tiled aperture mapped from XBOX_TILED_BASE, 0 when it is not:
++ * a title may name a buffer there, a file read into a texture for one. */
++size_t xbox_GetTiledApertureSize(void);
+ void xbox_ProtectMirrorsForDebug(void);
+ 
+ /* Trapped hardware registers (APU, AC'97 bus master, USB OHCI). A title's
 diff --git a/src/usb/ohci.c b/src/usb/ohci.c
 index 94c6b17..17ae2fc 100644
 --- a/src/usb/ohci.c
