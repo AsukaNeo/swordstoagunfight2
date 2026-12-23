@@ -91,12 +91,17 @@ class Package:
         offs = [0] * len(self.exports)
         kept = set()
         if keep_layout:
+            # an object edited to the same size stays in place too
             for i, e in enumerate(self.exports):
-                if 'orig' in e and e['data'] is e['orig'][1]:
+                if 'orig' in e and len(e['data']) == len(e['orig'][1]):
                     kept.add(i)
                     offs[i] = e['orig'][0] if e['data'] else 0
             out = bytearray(self.raw[:max(e['orig'][0] + len(e['orig'][1])
                                           for e in self.exports if 'orig' in e)])
+            for i in kept:
+                e = self.exports[i]
+                if e['data'] is not e['orig'][1]:
+                    out[offs[i]:offs[i] + len(e['data'])] = e['data']
         else:
             out = bytearray(0x40)
         names_at = len(out)

@@ -1,0 +1,165 @@
+"""UC2 static meshes: the per-map resource files and the mesh body.
+
+A UC2 map's StaticMesh export holds bounds, sections and a collision tree;
+what the GPU draws lives beside the map in XboxTextures:
+
+  <map>_uma.xpr  vertex streams per mesh, <mesh>_VS / _CS / _AS / _UV0,
+                 each resource header (u32 count, u32 offset into the data
+                 block). VS is 10 bytes a vertex: three int16 positions,
+                 (p - centre) / half-extent * 32767 against the section's
+                 box, then a normal packed 11:11:10. CS and AS are 4 bytes
+                 (D3DCOLOR, white in stock maps), UV0 two floats. Each
+                 StaticMeshInstance has its own <instance>_CS, which must
+                 match the mesh's vertex count.
+  <map>_pb.xpr   one pushbuffer per section, <mesh>_<n>_pb, resource header
+                 (u32 common, u32 size, u32 size, u32 offset); bit 31 of
+                 common puts the data right after the header, else it is at
+                 the offset in the data block. The buffer is BEGIN(prim),
+                 index pairs (NV2A 0x1800, 2047 dwords a block), one 32-bit
+                 index (0x1808) for an odd count, END.
+
+Neither file needs repacking: new data goes at the end of the data block
+and the header is repointed.
+"""
+import math
+import struct
+
+
+class Xpr:
+    """An XPR1 bundle: header block with named resource headers, then data."""
+
+    def __init__(self, path):
+        d = bytearray(open(path, 'rb').read())
+        magic, self.total, self.hs = struct.unpack_from('<4sII', d, 0)
+        assert magic == b'XPR1', path
+        self.d = d
+        n = struct.unpack_from('<I', d, 12)[0]
+        self.res = {}
+        for i in range(n):
+            a, b = struct.unpack_from('<II', d, 16 + 8 * i)
+            name = d[12 + a:d.index(0, 12 + a)].decode('latin1')
+            self.res[name] = 12 + b          # file offset of its header
+
+    def get(self, name, n=2):
+        return list(struct.unpack_from('<%dI' % n, self.d, self.res[name]))
+
+    def set(self, name, vals):
+        struct.pack_into('<%dI' % len(vals), self.d, self.res[name], *vals)
+
+    def data(self, off, size):
+        return bytes(self.d[self.hs + off:self.hs + off + size])
+
+    def append(self, blob, align=16):
+        """Add blob at the end of the data block; its offset in the block."""
+        while len(self.d) % align:
+            self.d.append(0)
+        off = len(self.d) - self.hs
+        self.d += blob
+        return off
+
+    def write(self, path):
+        while len(self.d) % 16:
+            self.d.append(0)
+        struct.pack_into('<I', self.d, 4, len(self.d))
+        open(path, 'wb').write(self.d)
+        return len(self.d)
+
+
+# ── geometry ──
+
+def read_obj(path):
+    """Vertices (pos, uv, normal) and triangles of a UC1 dump OBJ. The dump
+    wrote V as 1 - v; this undoes it."""
+    vs, vts, vns, tris, verts, index = [], [], [], [], [], {}
+    for line in open(path):
+        k = line.split()
+        if not k:
+            continue
+        if k[0] == 'v':
+            vs.append(tuple(map(float, k[1:4])))
+        elif k[0] == 'vt':
+            u, v = map(float, k[1:3])
+            vts.append((u, 1.0 - v))
+        elif k[0] == 'vn':
+            vns.append(tuple(map(float, k[1:4])))
+        elif k[0] == 'f':
+            face = []
+            for c in k[1:]:
+                p = (c.split('/') + ['', ''])[:3]
+                key = tuple(int(x) - 1 if x else -1 for x in p)
+                if key not in index:
+                    index[key] = len(verts)
+                    verts.append((vs[key[0]],
+                                  vts[key[1]] if key[1] >= 0 else (0.0, 0.0),
+                                  vns[key[2]] if key[2] >= 0 else (0.0, 0.0, 1.0)))
+                face.append(index[key])
+            for i in range(1, len(face) - 1):
+                tris.append((face[0], face[i], face[i + 1]))
+    return verts, tris
+
+
+def bounds(verts):
+    lo = [min(v[0][i] for v in verts) for i in range(3)]
+    hi = [max(v[0][i] for v in verts) for i in range(3)]
+    c = [(lo[i] + hi[i]) / 2 for i in range(3)]
+    e = [max((hi[i] - lo[i]) / 2, 1e-3) for i in range(3)]
+    r = max(math.dist(v[0], c) for v in verts)
+    return lo, hi, c, e, r
+
+
+def pack_normal(n):
+    l = math.sqrt(sum(x * x for x in n)) or 1.0
+    x, y, z = (a / l for a in n)
+    q = lambda a, s, b: int(round(max(-1.0, min(1.0, a)) * s)) & ((1 << b) - 1)
+    return q(x, 1023, 11) | (q(y, 1023, 11) << 11) | (q(z, 511, 10) << 22)
+
+
+def streams(verts, c, e):
+    vs = bytearray()
+    for p, uv, n in verts:
+        q = [max(-32767, min(32767, int(round((p[i] - c[i]) / e[i] * 32767)))) for i in range(3)]
+        vs += struct.pack('<3hI', *q, pack_normal(n))
+    white = b'\xff' * 4 * len(verts)
+    uv = b''.join(struct.pack('<2f', *v[1]) for v in verts)
+    return bytes(vs), white, white, uv
+
+
+def pushbuffer(tris):
+    """BEGIN(triangles), the indices, END: what a section's _pb holds."""
+    idx = [i for t in tris for i in t]
+    out = bytearray(struct.pack('<II', 0x000417FC, 5))
+    pairs = len(idx) // 2
+    k = 0
+    while k < pairs:
+        n = min(2047, pairs - k)
+        out += struct.pack('<I', 0x40000000 | (n << 18) | 0x1800)
+        for j in range(k, k + n):
+            out += struct.pack('<HH', idx[2 * j], idx[2 * j + 1])
+        k += n
+    if len(idx) % 2:
+        out += struct.pack('<II', 0x00041808, idx[-1])
+    out += struct.pack('<II', 0x000417FC, 0)
+    return bytes(out)
+
+
+# ── the StaticMesh body (after its tagged properties) ──
+# +0x00 FBox bounds (min, max; no valid byte)  +0x18 FSphere (centre, radius)
+# +0x28 u32 ?, u32 section count, then per section: u32 first index,
+# u16 max vertex, u16 triangles, u16 indices, FBox, half-extents, their
+# inverses, ... centre. Only single-section meshes are handled so far.
+
+def patch_body(b, o, verts, tris):
+    """Rewrite bounds and section 0 of a one-section StaticMesh body at o."""
+    lo, hi, c, e, r = bounds(verts)
+    b = bytearray(b)
+    assert struct.unpack_from('<I', b, o + 0x2C)[0] == 1, 'one section only'
+    struct.pack_into('<6f', b, o, *lo, *hi)
+    struct.pack_into('<4f', b, o + 0x18, *c, r)
+    s = o + 0x30
+    struct.pack_into('<IHHH', b, s, 0, len(verts) - 1, len(tris), 3 * len(tris))
+    struct.pack_into('<6f3f3f', b, s + 10, *lo, *hi, *e, *(1 / x for x in e))
+    # the centre follows two u32s and two zero words
+    cpos = s + 10 + 48 + 8 + 8
+    old = struct.unpack_from('<3f', b, cpos)
+    struct.pack_into('<3f', b, cpos, *c)
+    return bytes(b), (lo, hi, c, e, r), old
