@@ -187,6 +187,12 @@ def patch_body(b, o, verts, tris):
             k = b.find(ob, k + 24)
     struct.pack_into('<6f', b, o, *lo, *hi)
     struct.pack_into('<4f', b, o + 0x18, *c, r)
+    if os.environ.get('STG_ORIGIN_CENTRE', '1') == '1':
+        # positions encoded about the origin, not the box centre: collision
+        # reads them without the centre (it put a UC1 level's floors far
+        # below the drawn ones)
+        c = [0.0, 0.0, 0.0]
+        e = [max(abs(lo[i]), abs(hi[i]), 1e-3) for i in range(3)]
     s = o + 0x30
     struct.pack_into('<IHHH', b, s, 0, len(verts) - 1, len(tris), 3 * len(tris))
     struct.pack_into('<6f3f3f', b, s + 10, *lo, *hi, *e, *(1 / x for x in e))

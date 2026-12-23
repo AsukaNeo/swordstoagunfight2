@@ -31,15 +31,25 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   lists (1 s fence stalls, HUD gone): stock meshes are strips.
 - Corners shared between triangles draw wrongly in the game, cause not yet
   found, so each triangle keeps its own vertices (`UC1_DEDUPE=1` to try).
-- Collision (`UC1_COLLIDE=1`, off by default): each chunk gets its own box
-  tree and triangles (uc2mesh.collision; layout in its comments), the host's
-  other meshes get none, and its volumes, terrain, water and movers go far
-  below. The host's BSP is the blocker: most UC1 starts lie outside its old
-  play space, which counts as solid, so nobody spawns. Opening BSP node 0
-  (82-byte nodes: children as doubled i16s at 31, zones at 51/52 and 69/70,
-  leaves as i16s at 72/74) lets everyone spawn but stops static meshes
-  drawing, even with huge bounds on that node. Next: write a real BSP from
-  the UC1 one, or fit the level inside the host's space.
+- Collision (on; `UC1_COLLIDE=0` turns it off): each chunk gets its own
+  box tree and triangles (uc2mesh.collision; layout in its comments), the
+  host's other meshes get none, its terrain stops blocking (moving a
+  TerrainInfo leaves its sectors behind), and its volumes, water and movers
+  go far below.
+- The host's BSP stays, for zones and drawing, but stops being solid: every
+  node gets NF_NotCsg (flags bit 0) and RootOutside is set, so a line check
+  never turns solid. Its solid space gets the main zone, or the engine kills
+  a pawn there as fallen out of the world; that space's leaf must stay -1
+  (giving it a real leaf stops much of the level drawing, and so did
+  opening node 0). Node layout: 82 bytes, children as doubled i16s at 31,
+  zones at 51/52 and 69/70, leaves as i16s at 72/74.
+- UC1 player starts go 40 units up: UC2's pawns are taller.
+- Drawing is whole only where the UC1 level overlaps the host's old play
+  space. Elsewhere the camera's leaf is -1 and floors and the lower half of
+  the view go missing. The real fix is a BSP of the UC1 level's own, whose
+  leaves cover it.
+- Still open: bots use the host's paths (they wander off and die), pickups
+  are the host's, the sky zone is the host's.
 
 ## How a `.lin` works
 

@@ -26,10 +26,9 @@ import uc2tex
 from uc2pkg import Package
 
 SKY = ('SKY_', 'NK_Remnant_Sky')
-# UC1_COLLIDE=1: the UC1 level collides and the host's own collision goes.
-# Off by default: opening the host's BSP (needed for starts outside its old
-# play space) stops the level drawing; see the README.
-COLLIDE = os.environ.get('UC1_COLLIDE', '0') == '1'
+# The UC1 level collides and the host's own collision goes (UC1_COLLIDE=0:
+# the host's collision stays and the UC1 level has none).
+COLLIDE = os.environ.get('UC1_COLLIDE', '1') == '1'
 EMPTY_PB = struct.pack('<IIII', 0x000417FC, 5, 0x000417FC, 0)
 
 
@@ -347,6 +346,9 @@ def open_host(p, used, sky):
                     key=lambda e: len(e['data']))
     nodes = zone = 0
     leaf = None
+    if model is not None and os.environ.get('UC1_BSP_MODE', 'nocsg') == 'nocsg':
+        leaf = nocsg(p, model)
+        model = None
     while model is not None:
         d = bytearray(model['data'])
         f, t, r = uc2props.read(p, bytes(d), 0)
@@ -420,7 +422,15 @@ def open_host(p, used, sky):
     moved = 0
     for e in p.exports:
         c = p.class_of(e)
-        if c in ('BlockingVolume', 'Volume', 'TerrainInfo', 'FluidSurfaceInfo', 'Mover'):
+        if c == 'TerrainInfo':
+            # moving it leaves its sectors (drawing and collision) in place
+            f, t, r = uc2props.read(p, e['data'])
+            for flag in ('bBlockActors', 'bBlockPlayers', 'bBlockZeroExtentTraces',
+                         'bBlockNonZeroExtentTraces'):
+                set_tag(p, t, flag, 3, False)
+            e['data'] = uc2props.write(f, t, r)
+            continue
+        if c in ('BlockingVolume', 'Volume', 'FluidSurfaceInfo', 'Mover'):
             f, t, r = uc2props.read(p, e['data'])
             for key in ('Location', 'BasePos'):
                 g = uc2props.get(p, t, key)
@@ -431,6 +441,100 @@ def open_host(p, used, sky):
             moved += 1
     print('host collision off: %d meshes, BSP root of %d nodes open (zone %d leaf %s), '
           '%d actors moved' % (n, nodes, zone, leaf if model else '-', moved))
+
+
+def nocsg(p, model):
+    """Keep the host's BSP for zones and drawing but take its solidity away.
+    A line check only turns solid at a CSG node (one without NF_NotCsg,
+    bit 0 of the flags), starting from RootOutside: every node gets the bit
+    and RootOutside is set. Solid space (zone 0) gets the main zone, or the
+    engine kills a pawn there as fallen out of the world; its leaf stays -1
+    (giving it a real leaf, UC1_SOLID_FILL=1, stops much of the level
+    drawing). UC1_ZONE_MERGE=1 also folds the side zones into the main one."""
+    d = bytearray(model['data'])
+    f, t, r = uc2props.read(p, bytes(d), 0)
+    o = len(d) - len(r) + 40
+    o += 4 + 12 * struct.unpack_from('<I', d, o)[0]      # vectors
+    o += 4 + 12 * struct.unpack_from('<I', d, o)[0]      # points
+    nodes = struct.unpack_from('<I', d, o)[0]
+    base = o + 4
+    zone = d[base + 52]
+    # the leaf most actors of that zone are in
+    leaves = {}
+    for a in p.exports:
+        try:
+            fa, ta, ra = uc2props.read(p, a['data'])
+        except Exception:
+            continue
+        g = uc2props.get(p, ta, 'Region')
+        if g is not None and bytes(g.value)[26] == zone:
+            lf = struct.unpack_from('<i', bytes(g.value), 16)[0]
+            leaves[lf] = leaves.get(lf, 0) + 1
+    leaf = int(os.environ.get('UC1_SOLID_LEAF', max((k for k in leaves if k >= 0), key=leaves.get)))
+    # every zone but the sky's becomes the main one: a slot in a side zone is
+    # otherwise drawn only when that zone's portals are in view
+    q = base + 82 * nodes
+    q += 4 + 52 * struct.unpack_from('<I', d, q)[0]           # surfs
+    q += 4 + 8 * struct.unpack_from('<I', d, q)[0]            # verts
+    q += 4                                                    # shared sides
+    nz = struct.unpack_from('<I', d, q)[0]
+    zref = struct.unpack_from('<%di' % nz, d, q + 4)
+    keep = {0, zone} | {i for i, z in enumerate(zref)
+                        if z > 0 and p.class_of(p.exports[z - 1]) == 'SkyZoneInfo'}
+    on = lambda name: os.environ.get(name, '1') == '1'
+    merge = os.environ.get('UC1_ZONE_MERGE', '0') == '1'
+    for k in range(nodes if merge else 0):
+        n = base + 82 * k
+        for b in (51, 52, 69, 70):
+            if d[n + b] not in keep:
+                d[n + b] = zone
+    # and actors saved in a merged zone (static ones keep the saved Region)
+    zone_ref = struct.pack('<i', zref[zone])
+    moved = 0
+    for a in p.exports:
+        try:
+            fa, ta, ra = uc2props.read(p, a['data'])
+        except Exception:
+            continue
+        g = uc2props.get(p, ta, 'Region')
+        if g is not None and bytes(g.value)[26] not in keep and merge:
+            v = bytearray(g.value)
+            v[6:10] = zone_ref
+            v[26] = zone
+            g.value = bytes(v)
+            a['data'] = uc2props.write(fa, ta, ra)
+            moved += 1
+    print('BSP: side zones merged into zone %d (%d actors)' % (zone, moved))
+    for k in range(nodes):
+        n = base + 82 * k
+        if on('UC1_NOCSG_FLAGS'):
+            d[n + 24] |= 0x01
+        if os.environ.get('UC1_SOLID_FILL', 'zone') == '0':
+            continue
+        back, _, front, _ = struct.unpack_from('<4h', d, n + 31)
+        for side, child in ((0, back), (1, front)):
+            if child == -1:
+                if d[n + 51 + side] == 0:
+                    d[n + 51 + side] = d[n + 69 + side] = zone
+                if struct.unpack_from('<h', d, n + 72 + 2 * side)[0] == -1 and \
+                        os.environ.get('UC1_SOLID_FILL', 'zone') != 'zone':
+                    struct.pack_into('<h', d, n + 72 + 2 * side, leaf)
+    q = base + 82 * nodes
+    q += 4 + 52 * struct.unpack_from('<I', d, q)[0]           # surfs
+    q += 4 + 8 * struct.unpack_from('<I', d, q)[0]            # verts
+    q += 4                                                    # shared sides
+    q += 4 + 4 * struct.unpack_from('<I', d, q)[0]            # zones
+    q += 4                                                    # polys
+    q += 4 + 24 * struct.unpack_from('<I', d, q)[0]           # bounds
+    q += 4 + 4 * struct.unpack_from('<I', d, q)[0]            # leaf hulls
+    q += 4 + 8 * struct.unpack_from('<I', d, q)[0]            # leaves
+    q += 4 + 4 * struct.unpack_from('<I', d, q)[0]            # lights
+    assert struct.unpack_from('<I', d, q)[0] in (0, 1), 'RootOutside not where expected'
+    if on('UC1_ROOT_OUTSIDE'):
+        struct.pack_into('<I', d, q, 1)
+    model['data'] = bytes(d)
+    print('BSP: %d nodes not solid, solid space now zone %d leaf %d' % (nodes, zone, leaf))
+    return leaf
 
 
 def to_local(p, tags, loc, verts, offset):
