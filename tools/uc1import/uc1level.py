@@ -159,12 +159,28 @@ class Level:
                     out.append((t[0], t[2], t[1]) if mirror else t)
                 self.add(mat, out)
 
-    def chunks(self, max_tris=12000, max_verts=65000):
+    def chunks(self, max_tris=12000, max_verts=65000, cell=None):
         """[(texture, verts, tris)]: corners that are the same point,
         UV and normal are shared; each chunk under max_tris triangles and
-        max_verts vertices."""
+        max_verts vertices. With cell, a texture's triangles are also cut
+        by the cube of that size their middle is in."""
         out = []
+        groups = []
+        if cell and not hasattr(self, 'lo'):
+            self.lo = [min(v[0][a] for vs, _ in self.groups.values() for v in vs)
+                       for a in range(3)]
         for tex, (verts, tris) in sorted(self.groups.items()):
+            if not cell:
+                groups.append((tex, verts, tris))
+                continue
+            cut = {}
+            for t in tris:
+                k = tuple(int(((verts[t[0]][0][a] + verts[t[1]][0][a] + verts[t[2]][0][a])
+                               / 3 - self.lo[a]) // cell) for a in range(3))
+                cut.setdefault(k, []).append(t)
+            for k in sorted(cut):
+                groups.append((tex, verts, cut[k]))
+        for tex, verts, tris in groups:
             cv, ct, index = [], [], {}
             for t in tris:
                 if len(ct) >= max_tris or len(cv) + 3 > max_verts:

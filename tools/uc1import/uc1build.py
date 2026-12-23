@@ -73,7 +73,8 @@ def build(game, host, dump, m1, out, offset=None):
     tex_xpr = uc2mesh.Xpr(xpr_path)
 
     lv = uc1level.load(dump, m1)
-    chunks = lv.chunks(int(os.environ.get('UC1_MAX_TRIS', '12000')))
+    max_tris = int(os.environ.get('UC1_MAX_TRIS', '12000'))
+    chunks = lv.chunks(max_tris)
     if offset is None:
         offset = (0.0, 0.0, 0.0)
 
@@ -102,7 +103,21 @@ def build(game, host, dump, m1, out, offset=None):
             return p.class_of(p.exports[z - 1]) if z > 0 else 'None'
         # an actor in the sky zone draws with the sky's camera, one in zone
         # 0 (outside) not at all
-        slots = [s for s in slots if zone(s) == 'ZoneInfo']
+        # (a slot actor that moves takes the zone of where it goes, so any
+        # zone's slots do then)
+        if os.environ.get('UC1_SLOT_MOVE', '1') != '1':
+            slots = [s for s in slots if zone(s) == 'ZoneInfo']
+
+        def zone_no(s):
+            f, t, r = uc2props.read(p, actors[s[0]][0]['data'])
+            return bytes(uc2props.get(p, t, 'Region').value)[26]
+        # the main zone (most slots) first: the camera is always in it once
+        # the host BSP's solid space is, and a side zone draws only through
+        # its portals
+        counts = {}
+        for sl in slots:
+            counts[zone_no(sl)] = counts.get(zone_no(sl), 0) + 1
+        main_zone = max(counts, key=counts.get)
 
         def rank(s):
             f, t, r = uc2props.read(p, actors[s[0]][0]['data'])
@@ -110,9 +125,22 @@ def build(game, host, dump, m1, out, offset=None):
             pr = struct.unpack('<3i', rt.value) if rt else (0, 0, 0)
             d3 = uc2props.get(p, t, 'DrawScale3D')
             d3 = struct.unpack('<3f', d3.value) if d3 else (1, 1, 1)
-            return (not s[1].startswith('cla'), pr[0] != 0 or pr[2] != 0,
+            return (zone_no(s) != main_zone, not s[1].startswith('cla'), pr[0] != 0 or pr[2] != 0,
                     d3[0] * d3[1] * d3[2] < 0, len(actors[s[0]]) > 1)
         slots.sort(key=rank)
+        # The engine culls a static actor by where it stands, so a chunk
+        # stays near its actor: textures are cut into cubes, the smallest
+        # that leave a slot for every piece (UC1_CELL=0: no cutting).
+        want = os.environ.get('UC1_CELL', 'auto')
+        cell = None if want == 'auto' else (float(want) or None)
+        if want == 'auto':
+            for size in range(512, 8193, 128):
+                if len(lv.chunks(max_tris, cell=size)) <= len(slots):
+                    cell = size
+                    break
+        if cell:
+            chunks = lv.chunks(max_tris, cell=cell)
+        print('%d chunks in %d slots (cubes of %s)' % (len(chunks), len(slots), cell))
         chunks.sort(key=lambda c: -len(c[2]))
     assert len(slots) >= len(chunks), '%d chunks, %d slots' % (len(chunks), len(slots))
     # a mesh that will draw nothing, for the extra actors of a slot
@@ -131,17 +159,57 @@ def build(game, host, dump, m1, out, offset=None):
             refs(p, e['data'], keep)
     texslots = [i + 1 for i, e in enumerate(p.exports) if p.class_of(e) == 'Texture'
                 and i + 1 not in keep and p.name(e['name']) in tex_xpr.res]
-    assert len(texslots) >= len(chunks), '%d chunks, %d texture slots' % (
-        len(chunks), len(texslots))
+    ntex = len({c[0] for c in chunks})
+    assert len(texslots) >= ntex, '%d textures, %d texture slots' % (ntex, len(texslots))
+    # one texture slot per UC1 texture, shared by its pieces
+    tex_slot = {}
+    for c in chunks:
+        if c[0] not in tex_slot:
+            tex_slot[c[0]] = texslots[len(tex_slot)]
 
     used = set()
     cache = os.path.join(out, '_uc1dds')
-    for (tex, verts, tris), (mi, mesh), ti in zip(chunks, slots, texslots):
+    tex_done = set()
+    for (tex, verts, tris), (mi, mesh) in zip(chunks, slots):
+        ti = tex_slot[tex]
         used.add(mi)
         group = actors[mi]
         f0, t0, r0 = uc2props.read(p, group[0]['data'])
         loc = struct.unpack('<3f', uc2props.get(p, t0, 'Location').value)
         region = bytes(uc2props.get(p, t0, 'Region').value)
+        moved = False
+        if os.environ.get('UC1_SLOT_MOVE', '1') == '1' and not MOVE_ACTORS:
+            # the actor goes to its chunk's middle (the engine culls a static
+            # actor by where it stands, not by its mesh's bounds)
+            wl = [min(v[0][k] for v in verts) + offset[k] for k in range(3)]
+            wh = [max(v[0][k] for v in verts) + offset[k] for k in range(3)]
+            mid = tuple((wl[k] + wh[k]) / 2 for k in range(3))
+            if bsp_leaves(p, [mid])[0][1] >= 0:
+                loc = mid
+                moved = True
+                set_tag(p, t0, 'Location', 10, struct.pack('<3f', *loc), 'Vector')
+                group[0]['data'] = uc2props.write(f0, t0, r0)
+                f0, t0, r0 = uc2props.read(p, group[0]['data'])
+            else:
+                print('slot %s: chunk middle is solid, actor not moved' % mesh)
+        if os.environ.get('UC1_SLOT_LEAF', '1') == '1':
+            # A static actor draws while the leaf in its saved Region is in
+            # view, so it takes the leaf most of its chunk is in (its spot
+            # in the host level is far from the chunk it now draws).
+            cen = [tuple((verts[a][0][k] + verts[b][0][k] + verts[c][0][k]) / 3 + offset[k]
+                         for k in range(3)) for a, b, c in tris[::max(1, len(tris) // 2000)]]
+            zl = bsp_leaves(p, [loc] if moved else cen)
+            best = max(set(zl), key=zl.count)
+            if best[1] >= 0 and (moved or best[0] == region[26]):
+                region = bytearray(region)
+                struct.pack_into('<i', region, 16, best[1])
+                struct.pack_into('<i', region, 6, bsp_zone_refs(p)[best[0]])
+                region[26] = best[0]
+                region = bytes(region)
+                uc2props.get(p, t0, 'Region').value = region
+                group[0]['data'] = uc2props.write(f0, t0, r0)
+            else:
+                print('slot %s: chunk mostly in zone %d leaf %d, not moved' % (mesh, best[0], best[1]))
         print('slot %s: zone %d leaf %d' % (mesh, region[26], struct.unpack_from('<i', region, 16)[0]))
         # level coordinates, moved by offset, less the actor's location
         if MOVE_ACTORS:
@@ -205,21 +273,12 @@ def build(game, host, dump, m1, out, offset=None):
                 set_tag(p, ta, 'bUnlit', 3, True)
             a['data'] = uc2props.write(fa, ta, ra)
 
-        # the texture
+        # the texture (once for all its pieces)
         w, h, mips, xfmt, ufmt, data = uc2tex.read_dds(lv.dds(tex, cache, OPAQUE))
-        ub, vb = w.bit_length() - 1, h.bit_length() - 1
         tname = p.name(p.exports[ti - 1]['name'])
-        com, off, lock, fmt, sz = tex_xpr.get(tname, 5)
-        fmt = (fmt & 0xFF) | xfmt << 8 | mips << 16 | ub << 20 | vb << 24
-        tex_xpr.set(tname, [com, tex_xpr.append(data, 128), lock, fmt, sz])
-        te = p.exports[ti - 1]
-        f, t, r = uc2props.read(p, te['data'], 0)
-        uc2tex.set_prop(p, t, 'Format', bytes([ufmt]))
-        uc2tex.set_prop(p, t, 'UBits', bytes([ub]))
-        uc2tex.set_prop(p, t, 'VBits', bytes([vb]))
-        for nm, v in (('USize', w), ('VSize', h), ('UClamp', w), ('VClamp', h)):
-            uc2tex.set_prop(p, t, nm, struct.pack('<i', v))
-        te['data'] = uc2props.write(f, t, r)
+        if tex not in tex_done:
+            tex_done.add(tex)
+            write_texture(p, tex_xpr, ti, w, h, mips, xfmt, ufmt, data)
         f, t, r = uc2props.read(p, e['data'], 0)
         mt = uc2props.get(p, t, 'Materials')
         v = bytearray(mt.value)
@@ -240,6 +299,18 @@ def build(game, host, dump, m1, out, offset=None):
             hidden += 1
     if COLLIDE:
         open_host(p, used, sky)
+        # A fall through a hole (lava pits have no floor here) kills, like
+        # UC1's lava, instead of landing on the host's ground far below.
+        lowest = min(v[0][2] for c in chunks for v in c[1]) + offset[2]
+        killz = lowest - float(os.environ.get('UC1_KILLZ_DROP', '256'))
+        zones = 0
+        for a in p.exports:
+            if p.class_of(a) in ('ZoneInfo', 'LevelInfo'):
+                fa, ta, ra = uc2props.read(p, a['data'])
+                set_tag(p, ta, 'KillZ', 4, struct.pack('<f', killz))
+                a['data'] = uc2props.write(fa, ta, ra)
+                zones += 1
+        print('KillZ %.0f in %d zones' % (killz, zones))
     # its player starts go to the UC1 map's
     starts = [a for a in json.load(open(os.path.join(dump, 'level', m1, 'actors.json')))
               if a['cls'] == 'PlayerStart']
@@ -321,6 +392,63 @@ def build(game, host, dump, m1, out, offset=None):
 os.environ.setdefault('STG_SWAP_ALLBOXES', '1')
 MOVE_ACTORS = os.environ.get('UC1_MOVE_ACTORS') == '1'
 OPAQUE = os.environ.get('UC1_OPAQUE', '1') == '1'
+
+
+def write_texture(p, tex_xpr, ti, w, h, mips, xfmt, ufmt, data):
+    """Texture export ti and its picture in the XPR become the DDS's."""
+    ub, vb = w.bit_length() - 1, h.bit_length() - 1
+    tname = p.name(p.exports[ti - 1]['name'])
+    com, off, lock, fmt, sz = tex_xpr.get(tname, 5)
+    fmt = (fmt & 0xFF) | xfmt << 8 | mips << 16 | ub << 20 | vb << 24
+    tex_xpr.set(tname, [com, tex_xpr.append(data, 128), lock, fmt, sz])
+    te = p.exports[ti - 1]
+    f, t, r = uc2props.read(p, te['data'], 0)
+    uc2tex.set_prop(p, t, 'Format', bytes([ufmt]))
+    uc2tex.set_prop(p, t, 'UBits', bytes([ub]))
+    uc2tex.set_prop(p, t, 'VBits', bytes([vb]))
+    for nm, v in (('USize', w), ('VSize', h), ('UClamp', w), ('VClamp', h)):
+        uc2tex.set_prop(p, t, nm, struct.pack('<i', v))
+    te['data'] = uc2props.write(f, t, r)
+
+
+def bsp_zone_refs(p):
+    """The ZoneInfo ref of each zone number in the level's BSP."""
+    model = max((e for e in p.exports if p.class_of(e) == 'Model'), key=lambda e: len(e['data']))
+    d = model['data']
+    f, t, r = uc2props.read(p, d, 0)
+    o = len(d) - len(r) + 40
+    o += 4 + 12 * struct.unpack_from('<I', d, o)[0]      # vectors
+    o += 4 + 12 * struct.unpack_from('<I', d, o)[0]      # points
+    q = o + 4 + 82 * struct.unpack_from('<I', d, o)[0]
+    q += 4 + 52 * struct.unpack_from('<I', d, q)[0]      # surfs
+    q += 4 + 8 * struct.unpack_from('<I', d, q)[0]       # verts
+    q += 4                                               # shared sides
+    nz = struct.unpack_from('<I', d, q)[0]
+    return struct.unpack_from('<%di' % nz, d, q + 4)
+
+
+def bsp_leaves(p, pts):
+    """[(zone, leaf)] of points in the level's BSP (leaf -1: solid)."""
+    model = max((e for e in p.exports if p.class_of(e) == 'Model'), key=lambda e: len(e['data']))
+    d = model['data']
+    f, t, r = uc2props.read(p, d, 0)
+    o = len(d) - len(r) + 40
+    o += 4 + 12 * struct.unpack_from('<I', d, o)[0]      # vectors
+    o += 4 + 12 * struct.unpack_from('<I', d, o)[0]      # points
+    base = o + 4
+    out = []
+    for pt in pts:
+        k = 0
+        while True:
+            n = base + 82 * k
+            nx, ny, nz, w = struct.unpack_from('<4f', d, n)
+            side = int(nx * pt[0] + ny * pt[1] + nz * pt[2] - w >= 0)
+            child = struct.unpack_from('<h', d, n + 31 + 4 * side)[0]
+            if child == -1:
+                out.append((d[n + 51 + side], struct.unpack_from('<h', d, n + 72 + 2 * side)[0]))
+                break
+            k = child
+    return out
 
 
 def open_host(p, used, sky):
