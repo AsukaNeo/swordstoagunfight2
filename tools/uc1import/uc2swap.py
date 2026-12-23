@@ -53,6 +53,15 @@ def swap_one(p, uma, pb, mesh, verts, tris):
     e = p.exports[p.find(mesh, 'StaticMesh') - 1]
     f, t, r = uc2props.read(p, e['data'], 0)
     o = len(e['data']) - len(r)
+    if os.environ.get('STG_SWAP_FIT'):
+        # test aid: scale the mesh uniformly into the old mesh's box
+        olo = struct.unpack_from('<3f', e['data'], o)
+        ohi = struct.unpack_from('<3f', e['data'], o + 12)
+        nlo, nhi, nc, ne, _ = uc2mesh.bounds(verts)
+        k = min((ohi[i] - olo[i]) / 2 / ne[i] for i in range(3))
+        oc = [(olo[i] + ohi[i]) / 2 for i in range(3)]
+        verts = [(tuple(oc[i] + (v[0][i] - nc[i]) * k for i in range(3)), v[1], v[2])
+                 for v in verts]
     e['data'], (lo, hi, c, ext, rad), old = uc2mesh.patch_body(e['data'], o, verts, tris)
     print('%s: %d vertices, %d triangles, box %s..%s' % (
         mesh, len(verts), len(tris), [round(x) for x in lo], [round(x) for x in hi]))

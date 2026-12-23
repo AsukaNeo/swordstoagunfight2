@@ -22,6 +22,7 @@ Neither file needs repacking: new data goes at the end of the data block
 and the header is repointed.
 """
 import math
+import os
 import struct
 
 
@@ -153,6 +154,14 @@ def patch_body(b, o, verts, tris):
     lo, hi, c, e, r = bounds(verts)
     b = bytearray(b)
     assert struct.unpack_from('<I', b, o + 0x2C)[0] == 1, 'one section only'
+    if os.environ.get('STG_SWAP_ALLBOXES'):
+        # test aid: every other copy of the old box (collision tree nodes)
+        ob = bytes(b[o:o + 24])
+        nb = struct.pack('<6f', *lo, *hi)
+        k = b.find(ob, o + 24)
+        while k >= 0:
+            b[k:k + 24] = nb
+            k = b.find(ob, k + 24)
     struct.pack_into('<6f', b, o, *lo, *hi)
     struct.pack_into('<4f', b, o + 0x18, *c, r)
     s = o + 0x30

@@ -2950,7 +2950,7 @@ index 0000000..075a317
 +
 +#endif
 diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
-index 5175387..f88aee6 100644
+index 5175387..e806f0a 100644
 --- a/src/input/xinput_device.c
 +++ b/src/input/xinput_device.c
 @@ -13,8 +13,14 @@
@@ -3272,7 +3272,7 @@ index 5175387..f88aee6 100644
      SDL_UnlockJoysticks();
      return ERROR_SUCCESS;
  }
-@@ -409,3 +608,93 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
+@@ -409,3 +608,104 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
  }
  
  #endif /* _WIN32 */
@@ -3325,7 +3325,18 @@ index 5175387..f88aee6 100644
 +
 +DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 +{
-+    DWORD rc = input_get_state_raw(dwPort, pState);
++    /* RECOMP_HOST_PADS=0: no host pad or keyboard, for scripted runs
++     * (RECOMP_PAD_LIVE / _SCRIPT / _MOVIE), which a controller the user is
++     * holding for another game would otherwise steer. */
++    static int host = -1;
++    DWORD rc;
++    if (host < 0) {
++        const char *v = getenv("RECOMP_HOST_PADS");
++        host = !(v && v[0] == '0');
++    }
++    if (!host)
++        return ERROR_DEVICE_NOT_CONNECTED;
++    rc = input_get_state_raw(dwPort, pState);
 +    if (rc == ERROR_SUCCESS)
 +        pulse_apply(dwPort, pState);
 +    if (rc == ERROR_SUCCESS && s_suspended) {
