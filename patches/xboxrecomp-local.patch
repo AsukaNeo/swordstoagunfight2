@@ -15,7 +15,7 @@ index 6138405..2d81120 100644
  # Provides link-time libraries for statically recompiled Xbox games.
  # Pattern: extract emulator subsystems (xemu) into reusable static libraries.
 diff --git a/NOTICE b/NOTICE
-index a47ab74..5a766af 100644
+index a47ab74..62aca1b 100644
 --- a/NOTICE
 +++ b/NOTICE
 @@ -21,6 +21,12 @@ LGPL-2.1-or-later — extracted from xemu
@@ -31,7 +31,7 @@ index a47ab74..5a766af 100644
      src/apu/apu_regs.h    (c) 2012 espes; 2018-2019 Jannik Vogel;
                            2019-2021 Matt Borgerson
      src/apu/apu_state.h   (c) 2012 espes; 2018-2019 Jannik Vogel;
-@@ -76,6 +82,152 @@ Derived algorithms — credited, independently implemented
+@@ -76,6 +82,162 @@ Derived algorithms — credited, independently implemented
    label.
  
  
@@ -179,6 +179,16 @@ index a47ab74..5a766af 100644
 +  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 +  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 +  THE SOFTWARE.
++
++
++Design credit (no code taken)
++-----------------------------
++
++  The Vulkan back end's dynamic state, pipeline list, background pipeline
++  builds with a per-frame wait, and texture memory blocks
++  (src/kernel/vk/nv2a_vk_d3d11.cpp, [pl1]-[pl3] and [tb1]) are after
++  Option-C's nv2a_vk (https://github.com/almost-drowned-rat/Option-C,
++  renderer by antoxa2584x, MIT), design only. The code is our own.
 +
 +
  Reference material (no code taken)
@@ -22105,10 +22115,10 @@ index 0000000..96cff86
 +}
 diff --git a/src/kernel/vk/nv2a_vk_d3d11.cpp b/src/kernel/vk/nv2a_vk_d3d11.cpp
 new file mode 100644
-index 0000000..599c5a6
+index 0000000..3c04ca0
 --- /dev/null
 +++ b/src/kernel/vk/nv2a_vk_d3d11.cpp
-@@ -0,0 +1,2273 @@
+@@ -0,0 +1,2819 @@
 +/*
 + * nv2a_vk_d3d11.cpp - the Direct3D 11 subset of nv2a_vk_d3d11.h on Vulkan.
 + *
@@ -22163,6 +22173,11 @@ index 0000000..599c5a6
 +#include <deque>
 +#include <functional>
 +#include <mutex>
++#include <map>
++#include <thread>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
 +
 +extern "C" int  nv2a_vk_share_create(const uint8_t luid[8], int luid_valid, uint32_t width, uint32_t height,
 +                                     void **handle, void **texture);
@@ -22187,6 +22202,8 @@ index 0000000..599c5a6
 +    bool x8 = false;                     /* DXGI X8 format: sampled with alpha 1 */
 +    uint32_t block_bytes = 4;            /* bytes per texel, or per 4x4 block */
 +    void *share_texture = nullptr;       /* nv2a_vk_share.cpp */
++    int32_t tex_block = -1;              /* [tb1] memory is a range of this block, not its own */
++    VkDeviceSize tex_offset = 0, tex_size = 0;
 +    uint64_t written_epoch = 0;          /* drawn to since barrier epoch N (see begin_pass) */
 +    uint64_t read_epoch = 0;             /* sampled since barrier epoch N */
 +    HANDLE share_handle = nullptr;
@@ -22208,6 +22225,8 @@ index 0000000..599c5a6
 +    /* shaders */
 +    VkShaderModule module = VK_NULL_HANDLE;
 +    VkShaderStageFlagBits stage = VK_SHADER_STAGE_VERTEX_BIT;
++    uint64_t hash = 0;                   /* [pl1] shaders: their SPIR-V; input layouts: their attributes */
++    bool module_shared = false;          /* [pl1] the module is s_modules', kept for the whole run */
 +    std::vector<std::pair<std::string, uint32_t>> inputs;
 +    VkPipeline compute = VK_NULL_HANDLE;
 +    /* input layouts */
@@ -22396,7 +22415,8 @@ index 0000000..599c5a6
 + * pipelines appear, at most every ten seconds, from the frame's submit.
 + * RECOMP_SHADER_CACHE=0 turns it off with the shader cache. */
 +static char s_cache_path[MAX_PATH];
-+static bool s_cache_dirty;
++static std::atomic<bool> s_cache_dirty{false};
++static void pipeline_list_save();
 +static ULONGLONG s_cache_saved_at;
 +
 +static void pipeline_cache_path()
@@ -22460,11 +22480,13 @@ index 0000000..599c5a6
 +    written = std::fclose(f) == 0 && written;
 +    if (!written || !MoveFileExA(temporary, s_cache_path, MOVEFILE_REPLACE_EXISTING))
 +        DeleteFileA(temporary);
++    pipeline_list_save();
 +}
 +
++static void pipelines_frame();
 +static void submit(bool keyed = false, uint64_t release_key = 1)
 +{
-+    if (keyed) pipeline_cache_save(false);
++    if (keyed) { pipeline_cache_save(false); pipelines_frame(); }
 +    end_pass();
 +    check(vkEndCommandBuffer(G.cmd), "vkEndCommandBuffer");
 +    uint64_t serial = recording();
@@ -22643,6 +22665,109 @@ index 0000000..599c5a6
 +    return true;
 +}
 +
++/* ---- [tb1] texture memory from shared blocks ----------------------------------
++ * One vkAllocateMemory per texture costs ~0.1 ms on Windows drivers, and a
++ * level start makes a hundred or more. An image of up to 1/8 of a block takes
++ * a range of a device-local block instead (first fit, ranges merge when
++ * freed, an emptied block is freed unless it is its type's last). An image
++ * whose driver prefers memory of its own (render targets, often) keeps it,
++ * and so does every shared image. RECOMP_VK_TEX_BLOCKS=0 turns this off;
++ * RECOMP_VK_TEX_BLOCK_MB sets the block (16). After Option-C's nv2a_vk
++ * range allocator (MIT), our own code. Render thread only. */
++struct TexBlock {
++    VkDeviceMemory memory = VK_NULL_HANDLE;   /* VK_NULL_HANDLE: a freed slot */
++    uint32_t type = 0;
++    VkDeviceSize size = 0, used = 0;
++    std::map<VkDeviceSize, VkDeviceSize> free;  /* offset -> bytes */
++};
++static std::vector<TexBlock> s_tex_blocks;
++static int s_tex_blocks_on = -1;
++static VkDeviceSize s_tex_block_bytes;
++static uint64_t s_tex_ranges, s_tex_own;
++
++static bool tex_blocks_on()
++{
++    if (s_tex_blocks_on < 0) {
++        const char *e = std::getenv("RECOMP_VK_TEX_BLOCKS");
++        s_tex_blocks_on = !(e && *e == '0') && vkGetImageMemoryRequirements2 != nullptr;
++        const char *mb = std::getenv("RECOMP_VK_TEX_BLOCK_MB");
++        int m = mb ? std::atoi(mb) : 16;
++        s_tex_block_bytes = (VkDeviceSize)std::min(std::max(m, 4), 256) << 20;
++    }
++    return s_tex_blocks_on > 0;
++}
++
++static bool tex_carve(TexBlock &b, const VkMemoryRequirements &req, VkDeviceSize &offset)
++{
++    VkDeviceSize align = std::max<VkDeviceSize>(req.alignment, 1);
++    for (auto f = b.free.begin(); f != b.free.end(); ++f) {
++        VkDeviceSize start = (f->first + align - 1) / align * align, end = f->first + f->second;
++        if (start + req.size > end) continue;
++        VkDeviceSize first = f->first;
++        b.free.erase(f);
++        if (start > first) b.free.emplace(first, start - first);
++        if (start + req.size < end) b.free.emplace(start + req.size, end - (start + req.size));
++        b.used += req.size;
++        offset = start;
++        return true;
++    }
++    return false;
++}
++
++static bool tex_alloc(const VkMemoryRequirements &req, uint32_t type, int32_t &block, VkDeviceSize &offset)
++{
++    if (req.size > s_tex_block_bytes / 8) return false;
++    for (size_t i = 0; i < s_tex_blocks.size(); i++) {
++        TexBlock &b = s_tex_blocks[i];
++        if (b.memory && b.type == type && b.size - b.used >= req.size && tex_carve(b, req, offset)) {
++            block = (int32_t)i; return true;
++        }
++    }
++    size_t live = 0, slot = s_tex_blocks.size();
++    for (size_t i = 0; i < s_tex_blocks.size(); i++) {
++        if (s_tex_blocks[i].memory) live++;
++        else if (slot == s_tex_blocks.size()) slot = i;
++    }
++    if (live >= 64) return false;
++    VkMemoryAllocateInfo alloc = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++    alloc.allocationSize = s_tex_block_bytes; alloc.memoryTypeIndex = type;
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++    if (vkAllocateMemory(G.device, &alloc, nullptr, &memory) != VK_SUCCESS) {
++        static bool told;
++        if (!told) { told = true; VKD_LOG("texture block: no memory for another %llu MB block, textures get their own\n",
++                                         (unsigned long long)(s_tex_block_bytes >> 20)); }
++        return false;
++    }
++    if (slot == s_tex_blocks.size()) s_tex_blocks.emplace_back();
++    TexBlock &b = s_tex_blocks[slot];
++    b.memory = memory; b.type = type; b.size = s_tex_block_bytes; b.used = 0;
++    b.free.clear(); b.free.emplace(0, s_tex_block_bytes);
++    if (!tex_carve(b, req, offset)) return false;
++    block = (int32_t)slot;
++    return true;
++}
++
++static void tex_free(int32_t block, VkDeviceSize offset, VkDeviceSize size)
++{
++    if (block < 0 || (size_t)block >= s_tex_blocks.size() || !s_tex_blocks[block].memory) return;
++    TexBlock &b = s_tex_blocks[block];
++    auto it = b.free.emplace(offset, size).first;
++    auto next = std::next(it);
++    if (next != b.free.end() && it->first + it->second == next->first) { it->second += next->second; b.free.erase(next); }
++    if (it != b.free.begin()) {
++        auto prev = std::prev(it);
++        if (prev->first + prev->second == it->first) { prev->second += it->second; b.free.erase(it); }
++    }
++    b.used -= std::min(b.used, size);
++    if (b.used) return;
++    for (size_t i = 0; i < s_tex_blocks.size(); i++)
++        if ((int32_t)i != block && s_tex_blocks[i].memory && s_tex_blocks[i].type == b.type) {
++            vkFreeMemory(G.device, b.memory, nullptr);
++            b.memory = VK_NULL_HANDLE; b.free.clear(); b.size = 0;
++            return;
++        }
++}
++
 +/* ---- formats ------------------------------------------------------------------ */
 +static VkFormat vk_format(DXGI_FORMAT format)
 +{
@@ -22742,11 +22867,29 @@ index 0000000..599c5a6
 +        import.pNext = &dedicated;
 +        alloc.pNext = &import;
 +    }
++    if (!shared && alloc.memoryTypeIndex != UINT32_MAX && tex_blocks_on()) {
++        VkImageMemoryRequirementsInfo2 ask = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2};
++        ask.image = image->image;
++        VkMemoryDedicatedRequirements own = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
++        VkMemoryRequirements2 req2 = {VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
++        req2.pNext = &own;
++        vkGetImageMemoryRequirements2(G.device, &ask, &req2);
++        int32_t block = -1; VkDeviceSize offset = 0;
++        if (!own.prefersDedicatedAllocation && !own.requiresDedicatedAllocation
++            && tex_alloc(req, alloc.memoryTypeIndex, block, offset)) {
++            vkBindImageMemory(G.device, image->image, s_tex_blocks[block].memory, offset);
++            image->tex_block = block; image->tex_offset = offset; image->tex_size = req.size;
++            s_tex_ranges++;
++            transition_new(image);
++            return image;
++        }
++    }
 +    if (vkAllocateMemory(G.device, &alloc, nullptr, &image->memory) != VK_SUCCESS) {
 +        vkDestroyImage(G.device, image->image, nullptr);
 +        delete image;
 +        return nullptr;
 +    }
++    s_tex_own++;
 +    vkBindImageMemory(G.device, image->image, image->memory, 0);
 +    transition_new(image);
 +    return image;
@@ -22782,8 +22925,10 @@ index 0000000..599c5a6
 +{
 +    if (!G.device) { delete impl; return; }
 +    VkImage image = impl->image; VkDeviceMemory memory = impl->memory; VkBuffer buffer = impl->buffer;
-+    VkImageView view = impl->view; VkShaderModule module = impl->module; VkSampler sampler = impl->sampler;
++    VkImageView view = impl->view; VkSampler sampler = impl->sampler;
++    VkShaderModule module = impl->module_shared ? VK_NULL_HANDLE : impl->module;
 +    VkPipeline compute = impl->compute; void *share = impl->share_texture;
++    int32_t tex_block = impl->tex_block; VkDeviceSize tex_offset = impl->tex_offset, tex_size = impl->tex_size;
 +    bury([=]() {
 +        if (view) vkDestroyImageView(G.device, view, nullptr);
 +        if (image) vkDestroyImage(G.device, image, nullptr);
@@ -22793,6 +22938,7 @@ index 0000000..599c5a6
 +        if (sampler) vkDestroySampler(G.device, sampler, nullptr);
 +        if (compute) vkDestroyPipeline(G.device, compute, nullptr);
 +        if (share) nv2a_vk_share_release(share);
++        if (tex_block >= 0) tex_free(tex_block, tex_offset, tex_size);   /* after the image */
 +    });
 +    delete impl;
 +}
@@ -22816,6 +22962,8 @@ index 0000000..599c5a6
 +
 +static VkdImpl *make_view_for(VkdImpl *image, VkImageViewType type, VkImageAspectFlags aspect, uint32_t mips, uint32_t layers,
 +                              bool sampled = false);
++
++static void pipelines_start();
 +
 +static bool start_device()
 +{
@@ -22979,6 +23127,7 @@ index 0000000..599c5a6
 +    smp.magFilter = smp.minFilter = VK_FILTER_NEAREST; smp.maxLod = VK_LOD_CLAMP_NONE;
 +    vkCreateSampler(G.device, &smp, nullptr, &dummy_sampler);
 +    glslang::InitializeProcess();
++    pipelines_start();
 +    VKD_LOG("device ready: %s, depth-stencil %s, custom border colours %s\n", G.name,
 +            G.d24s8 == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" : "D32S8 (converted)", G.custom_border ? "yes" : "no");
 +    return true;
@@ -23041,6 +23190,11 @@ index 0000000..599c5a6
 +    VkPipeline bound = VK_NULL_HANDLE;
 +} S;
 +
++/* [pl1] Cull, winding, depth and stencil: dynamic state, sent when it changes. */
++struct DynState {
++    uint32_t cull, front, dtest, dwrite, dcmp, stest, cmask, wmask;
++    VkStencilOpState f, b;
++};
 +/* What the command buffer was last given, so a draw sends only what changed
 + * (a D3D11 driver does the same). Forgotten at each render pass, which is
 + * also where a new command buffer starts recording. The back end often
@@ -23052,27 +23206,89 @@ index 0000000..599c5a6
 +    VkDescriptorBufferInfo ubo; VkDescriptorImageInfo images[12], samplers[4];
 +    VkBuffer vertex; VkDeviceSize vertex_offset;
 +    VkBuffer index; VkDeviceSize index_offset;
++    DynState dyn;                 /* [pl1] */
 +} s_sent;
 +/* Set by every call that changes a part of the pipeline key. */
 +static bool s_pipeline_dirty = true;
 +static VkPipeline s_pipeline_last = VK_NULL_HANDLE;
 +
-+struct PipelineKey {
-+    uint64_t vs, gs, ps, input, blend, raster, depth;
-+    uint32_t stride, topology, color, depth_format;
-+    bool operator==(const PipelineKey &o) const { return !std::memcmp(this, &o, sizeof *this); }
++/* ---- [pl1]-[pl3] pipelines ------------------------------------------------------
++ * [pl1] A pipeline is keyed by what it is made of, not by the D3D11 objects
++ * that asked for it: the shaders (a hash of their SPIR-V), vertex layout,
++ * topology, fill mode, depth clamp, blend and attachment formats. Cull mode,
++ * front face, depth test, write and compare, and the stencil state are
++ * dynamic (core in Vulkan 1.3), so they never make another pipeline.
++ * [pl2] Every pipeline built is written to shadercache\vulkan.pipelist with
++ * the SPIR-V it uses. That list, and a vulkan.pipelist shipped beside the exe,
++ * are built in the background from the start, so a first start (and a new
++ * driver) meets few new pipelines in play. RECOMP_VK_PIPELIST=0: no lists.
++ * [pl3] Pipelines are built on worker threads (RECOMP_VK_PIPE_THREADS, up to
++ * 3; 0 = on the render thread, as before). A draw whose pipeline is not ready
++ * waits up to RECOMP_VK_PIPE_WAIT_US per frame (3000, -1 = as long as it
++ * takes) and is otherwise left out of that frame.
++ * The list and the wait are after Option-C's nv2a_vk (almost-drowned-rat/
++ * Option-C, renderer by antoxa2584x, MIT: RECOMP_VK_PIPELIST and its WAIT
++ * mode), design only; the code is our own. */
++struct PipeDesc {
++    uint64_t vs, gs, ps;
++    uint32_t stride, attr_count;
++    VkVertexInputAttributeDescription attrs[16];
++    uint32_t topology, polygon, clamp;
++    uint32_t blend_enable, src, dst, op, src_a, dst_a, op_a, mask;
++    uint32_t color_format, depth_format, stencil;
++    bool operator==(const PipeDesc &o) const { return !std::memcmp(this, &o, sizeof *this); }
 +};
-+struct PipelineHash {
-+    size_t operator()(const PipelineKey &k) const {
-+        const uint8_t *p = (const uint8_t *)&k; size_t h = 1469598103934665603ull;
-+        for (size_t i = 0; i < sizeof k; i++) { h ^= p[i]; h *= 1099511628211ull; }
-+        return h;
-+    }
++static uint64_t fnv64(const void *data, size_t bytes, uint64_t h = 1469598103934665603ull)
++{
++    const uint8_t *p = (const uint8_t *)data;
++    for (size_t i = 0; i < bytes; i++) { h ^= p[i]; h *= 1099511628211ull; }
++    return h;
++}
++struct PipeHash { size_t operator()(const PipeDesc &d) const { return (size_t)fnv64(&d, sizeof d); } };
++enum PipeState : uint8_t { P_QUEUED, P_BUILDING, P_READY, P_FAILED };
++struct PipeEntry {
++    VkPipeline pipeline = VK_NULL_HANDLE;
++    PipeState state = P_QUEUED;
++    bool from_list = false;     /* queued by a list at start */
++    bool in_own_list = false;   /* already in shadercache\vulkan.pipelist */
 +};
-+static std::unordered_map<PipelineKey, VkPipeline, PipelineHash> s_pipelines;
-+static uint64_t s_pipeline_count;
++static std::mutex s_pipe_lock;
++static std::condition_variable s_pipe_done, s_pipe_work;
++static std::unordered_map<PipeDesc, PipeEntry, PipeHash> s_pipes;
++static std::deque<PipeDesc> s_pipe_urgent, s_pipe_listed;   /* draws first, then the lists */
++static int s_pipe_threads;
++static int64_t s_pipe_wait_us = 3000, s_pipe_waited_us;
++static std::chrono::steady_clock::time_point s_pipe_window;
++static uint64_t s_pipeline_count, s_list_built, s_list_failed, s_draws_skipped, s_draws_waited;
++static size_t s_list_queued;
++static double s_list_ms, s_build_ms_max;
++static std::chrono::steady_clock::time_point s_list_start;
++static bool s_list_dirty, s_lists_on = true;
++static uint64_t s_pipeline_last_log;
 +
-+/* Occlusion queries span render passes: one slot per pass the query covers. */
++struct ModEntry { VkShaderModule module; uint32_t stage; std::vector<uint32_t> spirv; };
++static std::mutex s_mod_lock;
++static std::unordered_map<uint64_t, ModEntry> s_modules;
++
++static uint64_t spirv_hash(uint32_t stage, const uint32_t *words, size_t count)
++{
++    return fnv64(words, count * 4, fnv64(&stage, sizeof stage));
++}
++/* The module for this SPIR-V, made once and kept for the run (any thread). */
++static VkShaderModule module_for(uint64_t hash, uint32_t stage, const uint32_t *words, size_t count)
++{
++    std::lock_guard<std::mutex> lock(s_mod_lock);
++    auto found = s_modules.find(hash);
++    if (found != s_modules.end()) return found->second.module;
++    VkShaderModuleCreateInfo info = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
++    info.codeSize = count * 4; info.pCode = words;
++    VkShaderModule module = VK_NULL_HANDLE;
++    if (vkCreateShaderModule(G.device, &info, nullptr, &module) != VK_SUCCESS) return VK_NULL_HANDLE;
++    s_modules.emplace(hash, ModEntry{module, stage, std::vector<uint32_t>(words, words + count)});
++    return module;
++}
++
++/* Occlusion queries span render passes/* Occlusion queries span render passes: one slot per pass the query covers. */
 +static ID3D11Query *s_zpass;
 +
 +static void zpass_slot_begin()
@@ -23187,95 +23403,101 @@ index 0000000..599c5a6
 +    return s;
 +}
 +
-+static VkPipeline make_pipeline();
-+static VkPipeline get_pipeline()
++/* The draw's pipeline as a PipeDesc; false when it has no vertex shader. */
++static bool current_desc(PipeDesc &d)
 +{
-+    if (!s_pipeline_dirty && s_pipeline_last) return s_pipeline_last;
-+    VkPipeline pipeline = make_pipeline();
-+    s_pipeline_last = pipeline;
-+    s_pipeline_dirty = pipeline == VK_NULL_HANDLE;
-+    return pipeline;
-+}
-+static VkPipeline make_pipeline()
-+{
++    std::memset(&d, 0, sizeof d);
++    if (!S.vs || !S.vs->impl) return false;
 +    VkdImpl *rt = S.rtv ? view_image(S.rtv) : nullptr, *ds = S.dsv ? view_image(S.dsv) : nullptr;
-+    PipelineKey key = {};
-+    key.vs = S.vs ? S.vs->id : 0; key.gs = S.gs ? S.gs->id : 0; key.ps = S.ps ? S.ps->id : 0;
-+    key.input = S.input ? S.input->id : 0; key.blend = S.blend ? S.blend->id : 0;
-+    key.raster = S.raster ? S.raster->id : 0; key.depth = S.depth ? S.depth->id : 0;
-+    key.stride = S.input ? S.stride : 0; key.topology = S.topology;
-+    key.color = rt ? rt->format : 0; key.depth_format = ds ? ds->format : 0;
-+    auto found = s_pipelines.find(key);
-+    if (found != s_pipelines.end()) return found->second;
-+    if (!S.vs) return VK_NULL_HANDLE;
-+
-+    VkPipelineShaderStageCreateInfo stages[3] = {};
-+    uint32_t stage_count = 0;
-+    auto add = [&](VkdObject *shader) {
-+        if (!shader) return;
-+        auto &st = stages[stage_count++];
-+        st.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-+        st.stage = shader->impl->stage; st.module = shader->impl->module; st.pName = "main";
-+    };
-+    add(S.vs); add(S.gs); add(S.ps);
-+    VkVertexInputBindingDescription binding = {0, S.stride, VK_VERTEX_INPUT_RATE_VERTEX};
-+    VkPipelineVertexInputStateCreateInfo vertex = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
++    d.vs = S.vs->impl->hash; d.gs = S.gs ? S.gs->impl->hash : 0; d.ps = S.ps ? S.ps->impl->hash : 0;
 +    if (S.input && !S.input->impl->attributes.empty()) {
-+        vertex.vertexBindingDescriptionCount = 1; vertex.pVertexBindingDescriptions = &binding;
-+        vertex.vertexAttributeDescriptionCount = (uint32_t)S.input->impl->attributes.size();
-+        vertex.pVertexAttributeDescriptions = S.input->impl->attributes.data();
++        size_t n = std::min<size_t>(S.input->impl->attributes.size(), 16);
++        d.stride = S.stride; d.attr_count = (uint32_t)n;
++        std::memcpy(d.attrs, S.input->impl->attributes.data(), n * sizeof d.attrs[0]);
 +    }
-+    VkPipelineInputAssemblyStateCreateInfo assembly = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-+    assembly.topology = S.topology == D3D11_PRIMITIVE_TOPOLOGY_POINTLIST ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST :
-+                        S.topology == D3D11_PRIMITIVE_TOPOLOGY_LINELIST ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST :
-+                        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-+    VkPipelineViewportStateCreateInfo viewport = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-+    viewport.viewportCount = 1; viewport.scissorCount = 1;
++    d.topology = S.topology == D3D11_PRIMITIVE_TOPOLOGY_POINTLIST ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST :
++                 S.topology == D3D11_PRIMITIVE_TOPOLOGY_LINELIST ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST :
++                 VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 +    D3D11_RASTERIZER_DESC rd = {D3D11_FILL_SOLID, D3D11_CULL_BACK, FALSE, 0, 0, 0, TRUE, FALSE, FALSE, FALSE};
 +    if (S.raster) rd = S.raster->desc;
-+    VkPipelineRasterizationStateCreateInfo raster = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-+    raster.depthClampEnable = !rd.DepthClipEnable ? VK_TRUE : VK_FALSE;
-+    raster.polygonMode = rd.FillMode == D3D11_FILL_WIREFRAME ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
-+    raster.cullMode = rd.CullMode == D3D11_CULL_FRONT ? VK_CULL_MODE_FRONT_BIT :
-+                      rd.CullMode == D3D11_CULL_BACK ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
-+    /* With the viewport flipped, the screen is D3D's: clockwise on screen is
-+     * VK_FRONT_FACE_CLOCKWISE, as D3D's FrontCounterClockwise = FALSE. */
-+    raster.frontFace = rd.FrontCounterClockwise ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
-+    raster.lineWidth = 1.0f;
-+    VkPipelineMultisampleStateCreateInfo multisample = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-+    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-+    D3D11_DEPTH_STENCIL_DESC dd = {};
-+    if (S.depth) dd = S.depth->desc;
-+    else { dd.DepthEnable = TRUE; dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL; dd.DepthFunc = D3D11_COMPARISON_LESS; }
-+    VkPipelineDepthStencilStateCreateInfo depth = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-+    depth.depthTestEnable = dd.DepthEnable && ds ? VK_TRUE : VK_FALSE;
-+    depth.depthWriteEnable = dd.DepthEnable && dd.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL && ds ? VK_TRUE : VK_FALSE;
-+    depth.depthCompareOp = dd.DepthEnable ? (VkCompareOp)(dd.DepthFunc - 1) : VK_COMPARE_OP_ALWAYS;
-+    depth.stencilTestEnable = dd.StencilEnable && ds && has_stencil(ds->format) ? VK_TRUE : VK_FALSE;
-+    depth.front = stencil_state(dd.FrontFace, dd.StencilReadMask, dd.StencilWriteMask);
-+    depth.back = stencil_state(dd.BackFace, dd.StencilReadMask, dd.StencilWriteMask);
-+    depth.minDepthBounds = 0; depth.maxDepthBounds = 1;
++    d.polygon = rd.FillMode == D3D11_FILL_WIREFRAME ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
++    d.clamp = !rd.DepthClipEnable;
 +    D3D11_RENDER_TARGET_BLEND_DESC bd = {FALSE, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD,
 +                                         D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, 15};
 +    if (S.blend) bd = S.blend->desc.RenderTarget[0];
++    d.blend_enable = bd.BlendEnable ? 1 : 0;
++    if (d.blend_enable) {   /* with blending off the factors are not used: one pipeline for all of them */
++        d.src = blend_factor(bd.SrcBlend); d.dst = blend_factor(bd.DestBlend); d.op = blend_op(bd.BlendOp);
++        d.src_a = blend_factor(bd.SrcBlendAlpha); d.dst_a = blend_factor(bd.DestBlendAlpha); d.op_a = blend_op(bd.BlendOpAlpha);
++    }
++    d.mask = bd.RenderTargetWriteMask & 15;
++    d.color_format = rt ? rt->format : 0;
++    d.depth_format = ds ? ds->format : 0;
++    d.stencil = ds && has_stencil(ds->format);
++    return true;
++}
++
++/* Build one pipeline from its description (any thread: the device, the
++ * pipeline cache and the modules are safe to share). */
++static VkPipeline build_pipeline(const PipeDesc &d)
++{
++    VkPipelineShaderStageCreateInfo stages[3] = {};
++    uint32_t stage_count = 0;
++    {
++        std::lock_guard<std::mutex> lock(s_mod_lock);
++        const uint64_t hashes[3] = {d.vs, d.gs, d.ps};
++        for (uint64_t hash : hashes) {
++            if (!hash) continue;
++            auto found = s_modules.find(hash);
++            if (found == s_modules.end()) return VK_NULL_HANDLE;
++            auto &st = stages[stage_count++];
++            st.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
++            st.stage = (VkShaderStageFlagBits)found->second.stage; st.module = found->second.module; st.pName = "main";
++        }
++    }
++    if (!stage_count) return VK_NULL_HANDLE;
++    VkVertexInputBindingDescription binding = {0, d.stride, VK_VERTEX_INPUT_RATE_VERTEX};
++    VkPipelineVertexInputStateCreateInfo vertex = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
++    if (d.attr_count) {
++        vertex.vertexBindingDescriptionCount = 1; vertex.pVertexBindingDescriptions = &binding;
++        vertex.vertexAttributeDescriptionCount = d.attr_count; vertex.pVertexAttributeDescriptions = d.attrs;
++    }
++    VkPipelineInputAssemblyStateCreateInfo assembly = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
++    assembly.topology = (VkPrimitiveTopology)d.topology;
++    VkPipelineViewportStateCreateInfo viewport = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
++    viewport.viewportCount = 1; viewport.scissorCount = 1;
++    VkPipelineRasterizationStateCreateInfo raster = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
++    raster.depthClampEnable = d.clamp ? VK_TRUE : VK_FALSE;
++    raster.polygonMode = (VkPolygonMode)d.polygon;
++    raster.cullMode = VK_CULL_MODE_NONE; raster.frontFace = VK_FRONT_FACE_CLOCKWISE;   /* dynamic */
++    raster.lineWidth = 1.0f;
++    VkPipelineMultisampleStateCreateInfo multisample = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
++    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
++    VkPipelineDepthStencilStateCreateInfo depth = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
++    depth.minDepthBounds = 0; depth.maxDepthBounds = 1;                               /* the rest is dynamic */
 +    VkPipelineColorBlendAttachmentState attachment = {};
-+    attachment.blendEnable = bd.BlendEnable ? VK_TRUE : VK_FALSE;
-+    attachment.srcColorBlendFactor = blend_factor(bd.SrcBlend); attachment.dstColorBlendFactor = blend_factor(bd.DestBlend);
-+    attachment.colorBlendOp = blend_op(bd.BlendOp);
-+    attachment.srcAlphaBlendFactor = blend_factor(bd.SrcBlendAlpha); attachment.dstAlphaBlendFactor = blend_factor(bd.DestBlendAlpha);
-+    attachment.alphaBlendOp = blend_op(bd.BlendOpAlpha);
-+    attachment.colorWriteMask = bd.RenderTargetWriteMask & 15;
++    attachment.blendEnable = d.blend_enable ? VK_TRUE : VK_FALSE;
++    attachment.srcColorBlendFactor = (VkBlendFactor)d.src; attachment.dstColorBlendFactor = (VkBlendFactor)d.dst;
++    attachment.colorBlendOp = (VkBlendOp)d.op;
++    attachment.srcAlphaBlendFactor = (VkBlendFactor)d.src_a; attachment.dstAlphaBlendFactor = (VkBlendFactor)d.dst_a;
++    attachment.alphaBlendOp = (VkBlendOp)d.op_a;
++    attachment.colorWriteMask = d.mask;
 +    VkPipelineColorBlendStateCreateInfo blend = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-+    blend.attachmentCount = rt ? 1 : 0; blend.pAttachments = &attachment;
-+    VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
-+                                       VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_STENCIL_REFERENCE};
++    blend.attachmentCount = d.color_format ? 1 : 0; blend.pAttachments = &attachment;
++    static const VkDynamicState dynamic_states[] = {
++        VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
++        VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
++        VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
++        VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
++        VK_DYNAMIC_STATE_STENCIL_OP};
 +    VkPipelineDynamicStateCreateInfo dynamic = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-+    dynamic.dynamicStateCount = 4; dynamic.pDynamicStates = dynamic_states;
-+    VkFormat color_format = rt ? rt->format : VK_FORMAT_UNDEFINED;
++    dynamic.dynamicStateCount = (uint32_t)(sizeof dynamic_states / sizeof dynamic_states[0]);
++    dynamic.pDynamicStates = dynamic_states;
++    VkFormat color_format = (VkFormat)d.color_format;
 +    VkPipelineRenderingCreateInfo rendering = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-+    rendering.colorAttachmentCount = rt ? 1 : 0; rendering.pColorAttachmentFormats = &color_format;
-+    rendering.depthAttachmentFormat = ds ? ds->format : VK_FORMAT_UNDEFINED;
-+    rendering.stencilAttachmentFormat = ds && has_stencil(ds->format) ? ds->format : VK_FORMAT_UNDEFINED;
++    rendering.colorAttachmentCount = d.color_format ? 1 : 0; rendering.pColorAttachmentFormats = &color_format;
++    rendering.depthAttachmentFormat = (VkFormat)d.depth_format;
++    rendering.stencilAttachmentFormat = d.stencil ? (VkFormat)d.depth_format : VK_FORMAT_UNDEFINED;
 +    VkGraphicsPipelineCreateInfo info = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
 +    info.pNext = &rendering;
 +    info.stageCount = stage_count; info.pStages = stages;
@@ -23285,14 +23507,332 @@ index 0000000..599c5a6
 +    VkPipeline pipeline = VK_NULL_HANDLE;
 +    VkResult result = vkCreateGraphicsPipelines(G.device, G.cache, 1, &info, nullptr, &pipeline);
 +    if (result != VK_SUCCESS) {
-+        static unsigned shown;
++        static std::atomic<unsigned> shown;
 +        if (shown++ < 8) VKD_LOG("pipeline creation failed: %d\n", (int)result);
 +        pipeline = VK_NULL_HANDLE;
 +    }
-+    s_pipelines.emplace(key, pipeline);
-+    s_cache_dirty = true;
-+    if (!(++s_pipeline_count % 256)) VKD_LOG("%llu pipelines\n", (unsigned long long)s_pipeline_count);
 +    return pipeline;
++}
++
++/* A finished build into the table (s_pipe_lock held). */
++static void pipe_install(const PipeDesc &d, VkPipeline pipeline, double ms)
++{
++    PipeEntry &e = s_pipes[d];
++    e.pipeline = pipeline;
++    e.state = pipeline ? P_READY : P_FAILED;
++    if (ms > s_build_ms_max) s_build_ms_max = ms;
++    if (e.from_list) {
++        if (pipeline) s_list_built++; else s_list_failed++;
++        if (s_list_queued && s_list_built + s_list_failed == s_list_queued)
++            s_list_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s_list_start).count();
++    }
++    if (!pipeline) return;
++    s_pipeline_count++;
++    if (!e.in_own_list) s_list_dirty = true;
++    s_cache_dirty = true;
++}
++
++static void pipe_worker()
++{
++    for (;;) {
++        PipeDesc d;
++        {
++            std::unique_lock<std::mutex> lock(s_pipe_lock);
++            for (;;) {
++                s_pipe_work.wait(lock, [] { return !s_pipe_urgent.empty() || !s_pipe_listed.empty(); });
++                std::deque<PipeDesc> &q = !s_pipe_urgent.empty() ? s_pipe_urgent : s_pipe_listed;
++                d = q.front(); q.pop_front();
++                auto found = s_pipes.find(d);
++                if (found != s_pipes.end() && found->second.state == P_QUEUED) { found->second.state = P_BUILDING; break; }
++            }
++        }
++        auto t0 = std::chrono::steady_clock::now();
++        VkPipeline pipeline = build_pipeline(d);
++        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++        {
++            std::lock_guard<std::mutex> lock(s_pipe_lock);
++            pipe_install(d, pipeline, ms);
++        }
++        s_pipe_done.notify_all();
++    }
++}
++
++/* The pipeline for d, built now or by a worker; VK_NULL_HANDLE when it failed
++ * or is not ready within this frame's wait (the draw is then left out). */
++static VkPipeline find_or_build(const PipeDesc &d)
++{
++    std::unique_lock<std::mutex> lock(s_pipe_lock);
++    auto found = s_pipes.find(d);
++    if (found != s_pipes.end() && found->second.state == P_READY) return found->second.pipeline;
++    if (found != s_pipes.end() && found->second.state == P_FAILED) return VK_NULL_HANDLE;
++    if (!s_pipe_threads) {
++        lock.unlock();
++        auto t0 = std::chrono::steady_clock::now();
++        VkPipeline pipeline = build_pipeline(d);
++        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++        lock.lock();
++        pipe_install(d, pipeline, ms);
++        return pipeline;
++    }
++    if (found == s_pipes.end()) found = s_pipes.emplace(d, PipeEntry{}).first;
++    if (found->second.state == P_QUEUED) { s_pipe_urgent.push_back(d); s_pipe_work.notify_one(); }
++    auto done = [&] {
++        auto e = s_pipes.find(d);
++        return e->second.state == P_READY || e->second.state == P_FAILED;
++    };
++    s_draws_waited++;
++    if (s_pipe_wait_us < 0) {
++        s_pipe_done.wait(lock, done);
++    } else {
++        auto now = std::chrono::steady_clock::now();
++        if (now - s_pipe_window > std::chrono::milliseconds(16)) { s_pipe_window = now; s_pipe_waited_us = 0; }
++        int64_t left = s_pipe_wait_us - s_pipe_waited_us;
++        if (left > 0) {
++            s_pipe_done.wait_for(lock, std::chrono::microseconds(left), done);
++            s_pipe_waited_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - now).count();
++        }
++        if (!done()) { s_draws_skipped++; return VK_NULL_HANDLE; }
++    }
++    auto e = s_pipes.find(d);
++    return e->second.state == P_READY ? e->second.pipeline : VK_NULL_HANDLE;
++}
++
++/* A presented frame: a new wait budget, and the counts now and then. */
++/* RECOMP_VK_FRAME_LOG=1: a line every 10 s with the gaps between presented
++ * frames on the render thread (where a pipeline build shows as a hitch). */
++static int s_frame_log = -1;
++static std::vector<float> s_frame_gaps;
++static std::chrono::steady_clock::time_point s_frame_last, s_frame_window;
++static uint64_t s_frame_skipped_at;
++
++static void frame_log(std::chrono::steady_clock::time_point now)
++{
++    if (s_frame_log < 0) {
++        const char *e = std::getenv("RECOMP_VK_FRAME_LOG");
++        s_frame_log = e && *e == '1';
++        s_frame_last = s_frame_window = now;
++    }
++    if (!s_frame_log) return;
++    s_frame_gaps.push_back(std::chrono::duration<float, std::milli>(now - s_frame_last).count());
++    s_frame_last = now;
++    if (now - s_frame_window < std::chrono::seconds(10)) return;
++    std::vector<float> g = s_frame_gaps;
++    std::sort(g.begin(), g.end());
++    size_t over50 = (size_t)(g.end() - std::upper_bound(g.begin(), g.end(), 50.0f));
++    float secs = std::chrono::duration<float>(now - s_frame_window).count();
++    size_t blocks = 0;
++    for (const auto &b : s_tex_blocks) blocks += b.memory != VK_NULL_HANDLE;
++    VKD_LOG("frames: %.1f s, %zu frames, median %.1f p99 %.1f max %.1f ms, %zu over 50 ms; pipelines %llu, left out %llu; "
++            "textures %llu in %zu blocks, %llu own\n",
++            secs, g.size(), g[g.size() / 2], g[std::min(g.size() - 1, g.size() * 99 / 100)], g.back(), over50,
++            (unsigned long long)s_pipeline_count, (unsigned long long)(s_draws_skipped - s_frame_skipped_at),
++            (unsigned long long)s_tex_ranges, blocks, (unsigned long long)s_tex_own);
++    s_frame_skipped_at = s_draws_skipped;
++    s_frame_gaps.clear();
++    s_frame_window = now;
++}
++
++static void pipelines_frame()
++{
++    s_pipe_window = std::chrono::steady_clock::now();
++    s_pipe_waited_us = 0;
++    std::lock_guard<std::mutex> lock(s_pipe_lock);
++    frame_log(s_pipe_window);
++    if (s_pipeline_count >= s_pipeline_last_log + 64) {
++        s_pipeline_last_log = s_pipeline_count;
++        VKD_LOG("pipelines: %llu built (list %llu of %zu%s), %llu draws waited, %llu left out, longest build %.1f ms\n",
++                (unsigned long long)s_pipeline_count, (unsigned long long)s_list_built, s_list_queued,
++                s_list_ms > 0 ? ", done" : "", (unsigned long long)s_draws_waited, (unsigned long long)s_draws_skipped,
++                s_build_ms_max);
++    }
++}
++
++/* ---- [pl2] the pipeline lists ---------------------------------------------------
++ * File: "XRPL", version, sizeof(PipeDesc), then the modules (hash, stage,
++ * word count, words) and the descriptions. A module whose words do not hash
++ * to its name, or a description naming a module the file lacks, is skipped. */
++static const uint32_t kListMagic = 0x4C505258u, kListVersion = 1;
++
++static void list_paths(char *own, char *shipped, size_t size)
++{
++    own[0] = shipped[0] = 0;
++    char path[MAX_PATH];
++    DWORD length = GetModuleFileNameA(nullptr, path, MAX_PATH);
++    if (!length || length >= MAX_PATH) return;
++    while (length && path[length - 1] != '\\' && path[length - 1] != '/') length--;
++    path[length] = 0;
++    std::snprintf(shipped, size, "%svulkan.pipelist", path);
++    if (s_cache_path[0]) std::snprintf(own, size, "%sshadercache\\vulkan.pipelist", path);
++}
++
++static size_t list_load(const char *path, bool own)
++{
++    FILE *f = path[0] ? std::fopen(path, "rb") : nullptr;
++    if (!f) return 0;
++    std::vector<uint8_t> data;
++    std::fseek(f, 0, SEEK_END);
++    long bytes = std::ftell(f);
++    std::fseek(f, 0, SEEK_SET);
++    if (bytes > 16 && bytes < (128l << 20)) {
++        data.resize((size_t)bytes);
++        if (std::fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
++    }
++    std::fclose(f);
++    size_t at = 0;
++    auto take = [&](void *out, size_t n) {
++        if (at + n > data.size()) return false;
++        std::memcpy(out, data.data() + at, n); at += n; return true;
++    };
++    uint32_t header[4];
++    if (!take(header, sizeof header) || header[0] != kListMagic || header[1] != kListVersion
++        || header[2] != (uint32_t)sizeof(PipeDesc)) {
++        if (!data.empty()) VKD_LOG("pipeline list %s: another version, not used\n", path);
++        return 0;
++    }
++    for (uint32_t m = 0; m < header[3]; m++) {
++        uint64_t hash; uint32_t stage, words;
++        if (!take(&hash, 8) || !take(&stage, 4) || !take(&words, 4) || words > (16u << 20) / 4
++            || at + (size_t)words * 4 > data.size()) return 0;
++        const uint32_t *code = (const uint32_t *)(data.data() + at);
++        std::vector<uint32_t> copy(code, code + words);   /* aligned */
++        at += (size_t)words * 4;
++        if (spirv_hash(stage, copy.data(), copy.size()) == hash) module_for(hash, stage, copy.data(), copy.size());
++    }
++    uint32_t count;
++    if (!take(&count, 4)) return 0;
++    size_t queued = 0;
++    std::lock_guard<std::mutex> lock(s_pipe_lock);
++    for (uint32_t i = 0; i < count; i++) {
++        PipeDesc d;
++        if (!take(&d, sizeof d)) break;
++        {
++            std::lock_guard<std::mutex> mods(s_mod_lock);
++            if ((d.vs && !s_modules.count(d.vs)) || (d.gs && !s_modules.count(d.gs)) || (d.ps && !s_modules.count(d.ps)))
++                continue;
++        }
++        auto found = s_pipes.find(d);
++        if (found != s_pipes.end()) { if (own) found->second.in_own_list = true; continue; }
++        PipeEntry e; e.from_list = true; e.in_own_list = own;
++        s_pipes.emplace(d, e);
++        s_pipe_listed.push_back(d);
++        queued++;
++    }
++    s_list_queued += queued;
++    return queued;
++}
++
++/* shadercache\vulkan.pipelist: every pipeline built here, with its SPIR-V. */
++static void pipeline_list_save()
++{
++    if (!s_lists_on || !s_cache_path[0]) return;
++    std::vector<PipeDesc> descs;
++    {
++        std::lock_guard<std::mutex> lock(s_pipe_lock);
++        if (!s_list_dirty) return;
++        s_list_dirty = false;
++        for (auto &p : s_pipes)
++            if (p.second.state == P_READY) { descs.push_back(p.first); p.second.in_own_list = true; }
++    }
++    std::vector<uint8_t> out;
++    auto put = [&](const void *p, size_t n) { const uint8_t *b = (const uint8_t *)p; out.insert(out.end(), b, b + n); };
++    std::set<uint64_t> wanted;
++    for (const auto &d : descs) { if (d.vs) wanted.insert(d.vs); if (d.gs) wanted.insert(d.gs); if (d.ps) wanted.insert(d.ps); }
++    uint32_t header[4] = {kListMagic, kListVersion, (uint32_t)sizeof(PipeDesc), 0};
++    put(header, sizeof header);
++    {
++        std::lock_guard<std::mutex> lock(s_mod_lock);
++        for (uint64_t hash : wanted) {
++            auto found = s_modules.find(hash);
++            if (found == s_modules.end()) continue;
++            uint32_t words = (uint32_t)found->second.spirv.size();
++            put(&hash, 8); put(&found->second.stage, 4); put(&words, 4);
++            put(found->second.spirv.data(), (size_t)words * 4);
++            header[3]++;
++        }
++    }
++    std::memcpy(out.data() + 12, &header[3], 4);
++    uint32_t count = (uint32_t)descs.size();
++    put(&count, 4);
++    for (const auto &d : descs) put(&d, sizeof d);
++    char own[MAX_PATH], shipped[MAX_PATH], temporary[MAX_PATH + 8];
++    list_paths(own, shipped, MAX_PATH);
++    if (!own[0]) return;
++    std::snprintf(temporary, sizeof temporary, "%s.tmp", own);
++    FILE *f = std::fopen(temporary, "wb");
++    if (!f) return;
++    bool written = std::fwrite(out.data(), 1, out.size(), f) == out.size();
++    written = std::fclose(f) == 0 && written;
++    if (!written || !MoveFileExA(temporary, own, MOVEFILE_REPLACE_EXISTING)) DeleteFileA(temporary);
++}
++
++static void pipelines_start()
++{
++    const char *threads = std::getenv("RECOMP_VK_PIPE_THREADS");
++    unsigned cores = std::max(1u, std::thread::hardware_concurrency());
++    s_pipe_threads = threads ? std::max(0, std::min(8, std::atoi(threads))) : (int)std::min(3u, std::max(1u, cores / 4));
++    const char *wait = std::getenv("RECOMP_VK_PIPE_WAIT_US");
++    if (wait && *wait) s_pipe_wait_us = std::atoll(wait);
++    const char *lists = std::getenv("RECOMP_VK_PIPELIST");
++    s_lists_on = !(lists && *lists == '0');
++    s_pipe_window = std::chrono::steady_clock::now();
++    for (int i = 0; i < s_pipe_threads; i++) std::thread(pipe_worker).detach();
++    VKD_LOG("pipelines: %d build thread%s, a draw waits up to %s per frame\n", s_pipe_threads,
++            s_pipe_threads == 1 ? "" : "s",
++            !s_pipe_threads ? "the build" : s_pipe_wait_us < 0 ? "the build" : (std::to_string(s_pipe_wait_us) + " us").c_str());
++    if (!s_lists_on || !s_pipe_threads) return;
++    std::thread([] {
++        char own[MAX_PATH], shipped[MAX_PATH];
++        list_paths(own, shipped, MAX_PATH);
++        s_list_start = std::chrono::steady_clock::now();
++        size_t from_own = list_load(own, true), from_shipped = list_load(shipped, false);
++        if (from_own + from_shipped)
++            VKD_LOG("pipeline list: %zu to build in the background (%zu shipped, %zu from earlier runs)\n",
++                    from_own + from_shipped, from_shipped, from_own);
++        s_pipe_work.notify_all();
++    }).detach();
++}
++
++static VkPipeline get_pipeline()
++{
++    if (!s_pipeline_dirty && s_pipeline_last) return s_pipeline_last;
++    PipeDesc d;
++    VkPipeline pipeline = current_desc(d) ? find_or_build(d) : VK_NULL_HANDLE;
++    s_pipeline_last = pipeline;
++    s_pipeline_dirty = pipeline == VK_NULL_HANDLE;
++    return pipeline;
++}
++
++/* [pl1] The draw's dynamic state: cull, winding, depth and stencil. */
++static DynState current_dyn()
++{
++    DynState s;
++    std::memset(&s, 0, sizeof s);
++    VkdImpl *ds = S.dsv ? view_image(S.dsv) : nullptr;
++    D3D11_RASTERIZER_DESC rd = {D3D11_FILL_SOLID, D3D11_CULL_BACK, FALSE, 0, 0, 0, TRUE, FALSE, FALSE, FALSE};
++    if (S.raster) rd = S.raster->desc;
++    s.cull = rd.CullMode == D3D11_CULL_FRONT ? VK_CULL_MODE_FRONT_BIT :
++             rd.CullMode == D3D11_CULL_BACK ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
++    /* With the viewport flipped, the screen is D3D's: clockwise on screen is
++     * VK_FRONT_FACE_CLOCKWISE, as D3D's FrontCounterClockwise = FALSE. */
++    s.front = rd.FrontCounterClockwise ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
++    D3D11_DEPTH_STENCIL_DESC dd = {};
++    if (S.depth) dd = S.depth->desc;
++    else { dd.DepthEnable = TRUE; dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL; dd.DepthFunc = D3D11_COMPARISON_LESS; }
++    s.dtest = dd.DepthEnable && ds;
++    s.dwrite = dd.DepthEnable && dd.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL && ds;
++    s.dcmp = dd.DepthEnable ? (uint32_t)(dd.DepthFunc - 1) : VK_COMPARE_OP_ALWAYS;
++    s.stest = dd.StencilEnable && ds && has_stencil(ds->format);
++    if (s.stest) {
++        s.f = stencil_state(dd.FrontFace, dd.StencilReadMask, dd.StencilWriteMask);
++        s.b = stencil_state(dd.BackFace, dd.StencilReadMask, dd.StencilWriteMask);
++        s.cmask = dd.StencilReadMask; s.wmask = dd.StencilWriteMask;
++    } else {   /* not used, but still sent: valid values (a zeroed D3D desc has none) */
++        s.f.failOp = s.f.passOp = s.f.depthFailOp = VK_STENCIL_OP_KEEP; s.f.compareOp = VK_COMPARE_OP_ALWAYS;
++        s.b = s.f;
++    }
++    if (dd.DepthEnable && (dd.DepthFunc < D3D11_COMPARISON_NEVER || dd.DepthFunc > D3D11_COMPARISON_ALWAYS))
++        s.dcmp = VK_COMPARE_OP_ALWAYS;
++    return s;
 +}
 +
 +static void push_graphics_descriptors()
@@ -23367,6 +23907,20 @@ index 0000000..599c5a6
 +    }
 +    if (all || S.stencil_ref != s_sent.stencil_ref) {
 +        vkCmdSetStencilReference(G.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, S.stencil_ref); s_sent.stencil_ref = S.stencil_ref;
++    }
++    DynState dyn = current_dyn();
++    if (all || std::memcmp(&dyn, &s_sent.dyn, sizeof dyn)) {
++        vkCmdSetCullMode(G.cmd, (VkCullModeFlags)dyn.cull);
++        vkCmdSetFrontFace(G.cmd, (VkFrontFace)dyn.front);
++        vkCmdSetDepthTestEnable(G.cmd, dyn.dtest ? VK_TRUE : VK_FALSE);
++        vkCmdSetDepthWriteEnable(G.cmd, dyn.dwrite ? VK_TRUE : VK_FALSE);
++        vkCmdSetDepthCompareOp(G.cmd, (VkCompareOp)dyn.dcmp);
++        vkCmdSetStencilTestEnable(G.cmd, dyn.stest ? VK_TRUE : VK_FALSE);
++        vkCmdSetStencilOp(G.cmd, VK_STENCIL_FACE_FRONT_BIT, dyn.f.failOp, dyn.f.passOp, dyn.f.depthFailOp, dyn.f.compareOp);
++        vkCmdSetStencilOp(G.cmd, VK_STENCIL_FACE_BACK_BIT, dyn.b.failOp, dyn.b.passOp, dyn.b.depthFailOp, dyn.b.compareOp);
++        vkCmdSetStencilCompareMask(G.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, dyn.cmask);
++        vkCmdSetStencilWriteMask(G.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, dyn.wmask);
++        s_sent.dyn = dyn;
 +    }
 +    push_graphics_descriptors();
 +    for (uint32_t t = 0; t < 12; t++)
@@ -23602,9 +24156,10 @@ index 0000000..599c5a6
 +    auto *impl = new VkdImpl();
 +    impl->kind = K_SHADER;
 +    if (!read_shader(code, size, words, &impl->inputs, impl->stage)) { delete impl; return E_INVALIDARG; }
-+    VkShaderModuleCreateInfo info = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-+    info.codeSize = words.size() * 4; info.pCode = words.data();
-+    if (vkCreateShaderModule(G.device, &info, nullptr, &impl->module) != VK_SUCCESS) { delete impl; return E_FAIL; }
++    impl->hash = spirv_hash((uint32_t)impl->stage, words.data(), words.size());           /* [pl1] */
++    impl->module = module_for(impl->hash, (uint32_t)impl->stage, words.data(), words.size());
++    impl->module_shared = true;
++    if (!impl->module) { delete impl; return E_FAIL; }
 +    auto *shader = new T();
 +    shader->impl = impl;
 +    return hand_out(shader, out);
@@ -23646,6 +24201,7 @@ index 0000000..599c5a6
 +            impl->layout_ok = false;
 +        }
 +    }
++    impl->hash = fnv64(impl->attributes.data(), impl->attributes.size() * sizeof impl->attributes[0]);   /* [pl1] */
 +    auto *layout = new ID3D11InputLayout();
 +    layout->impl = impl;
 +    return hand_out(layout, out);
@@ -25328,10 +25884,10 @@ index 0000000..272bdfe
 +#endif
 diff --git a/src/kernel/vk/vk_dyn.h b/src/kernel/vk/vk_dyn.h
 new file mode 100644
-index 0000000..635ef6d
+index 0000000..f60266e
 --- /dev/null
 +++ b/src/kernel/vk/vk_dyn.h
-@@ -0,0 +1,354 @@
+@@ -0,0 +1,356 @@
 +/*
 + * Adapted for the xboxrecomp toolkit's Vulkan trial from AntBox
 + * (src/d3d/vk_dyn.h, commit af4381c), MIT License, Copyright (c) 2026 sp00nz.
@@ -25496,6 +26052,7 @@ index 0000000..635ef6d
 +    X(vkGetDeviceProcAddr) \
 +    X(vkGetDeviceQueue) \
 +    X(vkGetImageMemoryRequirements) \
++    X(vkGetImageMemoryRequirements2) \
 +    X(vkGetPhysicalDeviceFeatures) \
 +    X(vkGetPhysicalDeviceFeatures2) \
 +    X(vkGetPhysicalDeviceFormatProperties) \
@@ -25654,6 +26211,7 @@ index 0000000..635ef6d
 +#define vkGetDeviceProcAddr xr_vkGetDeviceProcAddr
 +#define vkGetDeviceQueue xr_vkGetDeviceQueue
 +#define vkGetImageMemoryRequirements xr_vkGetImageMemoryRequirements
++#define vkGetImageMemoryRequirements2 xr_vkGetImageMemoryRequirements2
 +#define vkGetPhysicalDeviceFeatures xr_vkGetPhysicalDeviceFeatures
 +#define vkGetPhysicalDeviceFeatures2 xr_vkGetPhysicalDeviceFeatures2
 +#define vkGetPhysicalDeviceFormatProperties xr_vkGetPhysicalDeviceFormatProperties
