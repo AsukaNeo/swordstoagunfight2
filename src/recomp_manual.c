@@ -833,6 +833,37 @@ BOOL xbox_translate_path(const char *xbox_path, WCHAR *host_path_buf, DWORD buf_
 
 static FILE *s_lin_trace;
 
+/* The file manager takes file sizes from a table in the XBE (0x00407460,
+ * 0x65F entries of dir, name, size; it lists the maps' original .unr sizes
+ * too) and reads stop at that size. Give <map>.unr the real file's size. */
+#define FILE_TABLE_VA    0x00407460u
+#define FILE_TABLE_COUNT 0x65Fu
+static void stg_set_table_size(const char *map, const WCHAR *host)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    char want[160];
+    uint32_t i;
+
+    if (!GetFileAttributesExW(host, GetFileExInfoStandard, &fa))
+        return;
+    snprintf(want, sizeof want, "%s.unr", map);
+    for (i = 0; i < FILE_TABLE_COUNT; i++) {
+        uint32_t e = FILE_TABLE_VA + 12 * i, n = MEM32(e + 4);
+        char got[160];
+        int k;
+        for (k = 0; k < 159 && n && MEM8(n + k); k++) got[k] = (char)MEM8(n + k);
+        got[k] = 0;
+        if (!_stricmp(got, want)) {
+            if (MEM32(e + 8) != fa.nFileSizeLow)
+                fprintf(stderr, "[maps] %s: size %u (the table had %u)\n", want,
+                        (unsigned)fa.nFileSizeLow, MEM32(e + 8));
+            MEM32(e + 8) = fa.nFileSizeLow;
+            return;
+        }
+    }
+    fprintf(stderr, "[maps] %s is not in the file table; reads may stop short\n", want);
+}
+
 void stg_begin_linear(void)
 {
     static int off = -1;
@@ -857,6 +888,7 @@ void stg_begin_linear(void)
         snprintf(xpath, sizeof xpath, "D:\\XboxMaps\\%s.unr", name);
         if (xbox_translate_path(xpath, host, MAX_PATH)
                 && GetFileAttributesW(host) != INVALID_FILE_ATTRIBUTES) {
+            stg_set_table_size(name, host);
             fprintf(stderr, "[maps] %s: loading %S as an ordinary package\n", name, host);
             /* The linker opens the package by this same name, and the lookup
              * would find the .LIN (or its copy in the Z: cache) first. */
