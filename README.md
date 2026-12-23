@@ -3,13 +3,12 @@
 </p>
 
 <p align="center">
-  <b>A recompilation of <i>Unreal Championship 2: The Liandri Conflict</i> for the original Xbox, running natively on Windows.</b><br>
+  <b><i>Unreal Championship 2: The Liandri Conflict</i> for the original Xbox, recompiled to run natively on Windows.</b><br>
   You bring your own copy of the game.
 </p>
 
 <p align="center">
   <a href="https://github.com/AsukaNeo/swordstoagunfight2/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/AsukaNeo/swordstoagunfight2?include_prereleases&label=download&color=3cc8e6"></a>
-  <img alt="Version: 0.9 beta" src="https://img.shields.io/badge/version-0.9%20beta-orange">
   <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-blue">
   <img alt="Original: Xbox" src="https://img.shields.io/badge/original-Xbox-107C10">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-lightgrey"></a>
@@ -21,20 +20,19 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/AsukaNeo/swordstoagunfight2/releases"><b>Download</b></a>
-  &nbsp;·&nbsp; <a href="#getting-started">Getting started</a>
-  &nbsp;·&nbsp; <a href="#controls">Controls</a>
-  &nbsp;·&nbsp; <a href="#settings">Settings</a>
+  <a href="#getting-started">Getting started</a>
+  &nbsp;·&nbsp; <a href="#controls-and-settings">Settings</a>
   &nbsp;·&nbsp; <a href="#if-something-goes-wrong">Troubleshooting</a>
+  &nbsp;·&nbsp; <a href="CHANGELOG.md">Changelog</a>
   &nbsp;·&nbsp; <a href="https://github.com/AsukaNeo/swordstoagunfight2/issues">Report a bug</a>
-  &nbsp;·&nbsp; <a href="#more-ports">More ports</a>
+  &nbsp;·&nbsp; <a href="#more-from-me">More from me</a>
   &nbsp;·&nbsp; <a href="https://ko-fi.com/asukaneo">Support on Ko-fi</a>
 </p>
 
 > [!WARNING]
 > **Beta (0.9).** Matches play from the menus to the scoreboard, with bots,
 > weapons, effects and sound, at about 45-60 fps. Some things are still rough:
-> see [Known problems](#known-problems). If something goes wrong, please
+> see [Known problems](#in-progress-and-known-issues). If something goes wrong, please
 > [open an issue](https://github.com/AsukaNeo/swordstoagunfight2/issues)
 > with `xbox_kernel.log` attached.
 
@@ -49,46 +47,30 @@ your own copy, which it checks at start-up (see
 
 ## What you get
 
-### Up to 16 fighters
+Matches play from the menus to the scoreboard, with bots, weapons, effects,
+music and speech.
 
-The console fills most arenas with 2 to 6 fighters. Here you choose: **Settings
-> Gameplay > Fighters**, from the game's own count up to **16**, you and the
-bots together, in every arena. Pick it on the title screen before you play, or
-in game (F10) and restart. The lobby lists eight; the rest drop in as the match
-starts.
+### Enhancements
 
-| | Xbox | Swords to a Gunfight 2 |
-|---|---|---|
-| Fighters per match | 2 to 6 by arena (8 at most) | **Up to 16** in every arena |
-| Resolution | 640x480 | Up to 5120x3840 |
-| Image options | None | Anisotropic filtering, sharpening, SMAA or FXAA, AMD FSR 1 upscaling, HUD upscaling |
-| Display | Your TV | Windowed or fullscreen |
-| Controls | Xbox pad | Xbox and PlayStation pads, or the keyboard |
-| Saves | The console's hard drive | A `saves` folder next to the exe |
+- **Up to 16 fighters** in every arena, you and the bots together, where the
+  console has 2 to 6. Set it in **Settings > Gameplay > Fighters** before you
+  play, or in game (F10) and restart
+- Up to 5120x3840 instead of 640x480
+- Anisotropic filtering, sharpening, SMAA or FXAA, AMD FSR 1 and HUD upscaling
+- Windowed or fullscreen
+- Xbox and PlayStation pads, or the keyboard
+- Saves in a `saves` folder next to the exe
 
-## Status
+### In progress and known issues
 
-- ✅ The menus, single-player matches against bots, the HUD and the scoreboard
-- ✅ GPU renderer (Direct3D 11) with characters, shadows, explosions and the screen effects
-- ✅ Music, speech and sound effects
-- ✅ A title screen and a settings menu (also over the game on F10) shared by every AsukaNeo port
-- 🚧 See [Known problems](#known-problems) below
-
-It has only been tested on an NVIDIA GeForce RTX 5080. Reports from other
-graphics cards are very welcome.
-
-### Known problems
-
-- **Shadows can flicker** now and then.
-- **Sound can sound a little garbled** at times.
-- Rarely, the game **slows to a crawl in the menus before a match** and doesn't
-  recover; restart it if that happens.
-- The frame rate dips below 60 in busy moments, and there's a **short stutter**
-  now and then.
-- Now and then a **stretched shape flashes up** for a single frame.
-- The Vulkan renderer plays matches but has had less testing; Direct3D 11 is the
-  default.
-- Online play (Xbox Live) and split-screen haven't been tried.
+- Shadows can flicker now and then
+- Sound can be a little garbled at times
+- Rarely, the game slows to a crawl in the menus before a match; restart it if that happens
+- The frame rate dips below 60 in busy moments, with a short stutter now and then
+- Now and then a stretched shape flashes up for a single frame
+- The Vulkan renderer has had less testing; Direct3D 11 is the default
+- Online play and split-screen haven't been tried
+- It has only been tested on an NVIDIA GeForce RTX 5080. Reports from other graphics cards are very welcome.
 
 ## Getting started
 
@@ -122,48 +104,11 @@ graphics cards are very welcome.
 To update, unzip the new version over the old one. Your saves and settings stay
 put.
 
-## Controls
+## Controls and settings
 
-Any Xbox-style controller works, and so do the DualShock 4 and DualSense, with
-the game's own layout.
+Any Xbox-style controller works, and so do the DualShock 4 and DualSense, with rumble. The keyboard works too.
 
-**Keyboard:** WASD or the keypad is the left stick, IJKL the right stick, the
-arrow keys the D-pad, Z/X/C/V the A/B/X/Y buttons, 1 and 3 the triggers, Q and
-E White and Black, Shift and Ctrl the stick clicks, Enter Start and Backspace
-Back.
-
-| Key | What it does |
-|---|---|
-| F10, or Back+Start | Settings menu |
-| Alt+Enter or F11 | Windowed or fullscreen |
-| F12 | Screenshot |
-
-## Settings
-
-Press **F10**, or **Back+Start** on the pad, at any time, or choose Settings on
-the title card:
-
-- **Fullscreen**, **VSync**, **Scale** (fit, integer or stretch) and the
-  **Filter** used to scale the picture to your window
-- **Renderer**: Direct3D 11 (the default) or Vulkan on the GPU, or the console's
-  way on the CPU
-- **Render resolution**: up to 8x the Xbox's (5120x3840)
-- **Anisotropic filtering** up to 16x, **Sharpening** (AMD FidelityFX CAS),
-  **Anti-aliasing** (SMAA or FXAA), **FSR 1** as the window filter, **HUD and
-  menu upscaling** and **Brightness**
-- **Rumble**, an extra **stick dead zone** and **square stick**
-- **PlayStation pads**: DualShock 4 and DualSense work directly, by USB or
-  Bluetooth
-- **Master volume**, **Take screenshot**, **Save settings**, **Exit to Windows**
-- **Fighters** per match, up to 16 (see [Up to 16 fighters](#up-to-16-fighters))
-
-Everything is saved to `swordstoagunfight2.ini` next to the exe.
-
-**Fighters** (Gameplay) works in every arena whose rules leave **Bots** on
-Auto, the default. Your game files aren't changed: an edited copy of the arena
-list goes into the cache folder. For a count the menu doesn't offer, put
-`fighters=` with any number from 2 to 16 under `[game]` in
-`swordstoagunfight2.ini`.
+Press **F10** (or **Back+Start** on a pad) at any time for the settings menu. Everything is there, including the controls for your pad or keyboard, and it's saved in `swordstoagunfight2.ini` next to the game. **F11** switches between windowed and fullscreen, and **F12** takes a screenshot.
 
 ## If something goes wrong
 
@@ -212,24 +157,11 @@ For testing, `./run.sh <name>` runs the build with its log in
 with `STG_RELEASE=ON` and checks that no piece of the game's program is inside
 the exe.
 
-## More ports
+## More from me
 
-The other Xbox games I've recompiled to run natively on Windows. Each one
-needs your own copy of the game.
-
-| Port | Plays |
-|---|---|
-| [Exonerated](https://github.com/AsukaNeo/Exonerated) | *Deathrow* |
-| [Aggro Royale](https://github.com/AsukaNeo/aggro-royale) | *Aggressive Inline* |
-| [AgesGT Offline](https://github.com/AsukaNeo/agesgt-offline) | *Sega GT Online* |
-| [Famous Biker 2](https://github.com/AsukaNeo/famous-biker-2) | *Dave Mirra Freestyle BMX 2* |
-| [BMX After Dark](https://github.com/AsukaNeo/bmx-after-dark) | *BMX XXX* |
-| [IronWing](https://github.com/AsukaNeo/ironwing) | *GunValkyrie* (beta) |
-| [Titanium Legion](https://github.com/AsukaNeo/titanium-legion) | *Steel Battalion* (alpha in progress: the first mission plays) |
-
-All of them, new ones included, are listed at
-[github.com/AsukaNeo](https://github.com/AsukaNeo). In the game,
-**Settings > About** has the same links.
+All of my other ports are listed on my [GitHub page](https://github.com/AsukaNeo).
+If you'd like to support them, you can buy me a coffee on
+[Ko-fi](https://ko-fi.com/asukaneo).
 
 ## Credits
 
@@ -246,11 +178,6 @@ All of them, new ones included, are listed at
 - AMD's FidelityFX CAS
 
 Licences and details for all of these are in [NOTICE](NOTICE).
-
-## Support
-
-If you'd like to support this and the other ports, you can buy me a coffee on
-[Ko-fi](https://ko-fi.com/asukaneo).
 
 ## AI assistance
 
@@ -274,3 +201,7 @@ every start. Please don't ask for game files or disc images, and don't share the
 
 The MIT licence ([LICENSE](LICENSE), [NOTICE](NOTICE)) covers this project's own
 code. The software comes as is, without warranty of any kind.
+
+<p align="center">
+  <img src="assets/asukaneo-mark.png" alt="AsukaNeo" width="96">
+</p>
