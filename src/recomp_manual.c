@@ -92,9 +92,11 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
     extern void stg_begin_linear(void);
     extern void stg_proxy_seek(void);
+    extern void stg_proxy_serialize(void);
 
     if (xbox_va == 0x00017840u) return stg_begin_linear;   /* maps as ordinary packages */
     if (xbox_va == 0x00017670u) return stg_proxy_seek;
+    if (xbox_va == 0x000176A0u) return stg_proxy_serialize;
     return (recomp_func_t)0;
 }
 
@@ -913,4 +915,31 @@ void stg_proxy_seek(void)
         fprintf(s_lin_trace, "seek %08X %08X %08X %s\n", g_ecx, MEM32(g_esp + 4), MEM32(0x0042F5B8u), name);
     }
     sub_00017670();
+}
+
+/* STG_SER_TRACE=<file>,<start>,<end>: every read the linker file proxy
+ * serves between those file offsets, as "pos len caller", to learn an
+ * object's layout from the engine's own loader (Tell is sub_00017640). */
+void stg_proxy_serialize(void)
+{
+    static int init;
+    static FILE *f;
+    static uint32_t lo, hi;
+    if (!init) {
+        const char *v = getenv("STG_SER_TRACE");
+        char path[260];
+        init = 1;
+        if (v && sscanf(v, "%259[^,],%u,%u", path, &lo, &hi) == 3)
+            f = fopen(path, "w");
+    }
+    if (f && !MEM32(0x0042F5CCu)) {
+        uint32_t ecx = g_ecx, eax = g_eax, ret = MEM32(g_esp), len = MEM32(g_esp + 8);
+        PUSH32(g_esp, 0);
+        sub_00017640();
+        if (g_eax >= lo && g_eax < hi)
+            fprintf(f, "%u %u %08X\n", g_eax, len, ret);
+        g_ecx = ecx;
+        g_eax = eax;
+    }
+    sub_000176A0();
 }
