@@ -13,6 +13,26 @@ out of git.
 | `upkg.py <out.bin> <offset>` | Names, imports and exports of one package table |
 | `props119.py` | Tagged properties, UE2 package version 119 / licensee 30 |
 | `linwalk.py <out.bin> [out.pkl]` | Places the map's objects in the stream by matching whole blocks |
+| `uc1level.py <dump out> <map>` | A UC1 map (from the UC1 recomp's dump) as triangles grouped by texture: BSP plus every StaticMeshActor, with vertex light baked from its Light actors |
+| `uc1build.py <game> <host .unr> <dump out> <map> <mod dir> [--offset x,y,z]` | Builds that level into a UC2 map as static meshes, one per texture, in the host's own mesh slots; hides the host's meshes and BSP |
+
+### Building a UC1 level into a UC2 map (first pass)
+
+`uc1build.py` keeps the host's actors where they are and gives each chosen
+mesh the inverse of its actor's placement, so the merged geometry lands at
+the UC1 coordinates (plus `--offset`). What it has shown so far:
+
+- Slots must be actors in an ordinary ZoneInfo: one in the sky zone draws
+  with the sky's camera, one in zone 0 not at all.
+- A StaticMeshInstance's colour stream is light **added** to the texture
+  (black in stock maps): white washes the texture out. The build bakes the
+  UC1 lights into it.
+- The game's command ring fills at about 45,000 triangles drawn as plain
+  lists (1 s fence stalls, HUD gone): stock meshes are strips.
+- Corners shared between triangles draw wrongly in the game, cause not yet
+  found, so each triangle keeps its own vertices (`UC1_DEDUPE=1` to try).
+- The host's collision (BSP, terrain, old meshes) stays, invisible; the UC1
+  geometry has none yet. Its terrain still draws.
 
 ## How a `.lin` works
 

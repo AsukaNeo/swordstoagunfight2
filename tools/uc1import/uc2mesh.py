@@ -58,6 +58,29 @@ class Xpr:
         self.d += blob
         return off
 
+    def repack(self, size_of, n=2, align=16, off_i=1, skip=lambda h: False):
+        """Rebuild the data block with only what the headers point at
+        (size_of(name, header) gives each one's bytes); appended data
+        leaves the old behind otherwise. Ranges shared by headers stay
+        shared."""
+        data, moved, size = bytearray(), {}, {}
+        names = [k for k in self.res if not skip(self.get(k, n))]
+        for name in names:                      # one copy an offset, the longest
+            h = self.get(name, n)
+            size[h[off_i]] = max(size.get(h[off_i], 0), size_of(name, h))
+        for name in sorted(names, key=lambda k: self.get(k, n)[off_i]):
+            h = self.get(name, n)
+            if h[off_i] not in moved:
+                while len(data) % align:
+                    data.append(0)
+                moved[h[off_i]] = len(data)
+                data += self.data(h[off_i], size[h[off_i]])
+            h[off_i] = moved[h[off_i]]
+            self.set(name, h)
+        before = len(self.d) - self.hs
+        self.d = self.d[:self.hs] + data
+        return before, len(data)
+
     def write(self, path):
         while len(self.d) % 16:
             self.d.append(0)

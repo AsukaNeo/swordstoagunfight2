@@ -1,0 +1,302 @@
+"""A UC1 map's level geometry as world-space triangles grouped by texture,
+from the UC1 recomp's dump (dump\\maps\\<map>\\out):
+
+  level\\<map>\\bsp.obj     the BSP polygons, one usemtl a material
+  level\\<map>\\actors.json  every actor; StaticMeshActors place the meshes
+  staticmeshes.json, staticmeshes\\*.obj   the meshes, g/usemtl sectionN
+  materials.json            each material's base_texture
+  textures.json, textures\\*.dds
+
+  python uc1level.py <dump out dir> <map>     prints the groups
+
+Transforms follow UE2: local -> minus PrePivot -> scale (DrawScale *
+DrawScale3D) -> FRotationMatrix(Rotation) -> plus Location.
+"""
+import io
+import json
+import math
+import os
+import sys
+
+import uc2mesh
+
+
+def rotation(r):
+    k = math.pi / 32768
+    p, y, ro = r.get('Pitch', 0) * k, r.get('Yaw', 0) * k, r.get('Roll', 0) * k
+    sp, cp, sy, cy, sr, cr = (math.sin(p), math.cos(p), math.sin(y), math.cos(y),
+                              math.sin(ro), math.cos(ro))
+    return ((cp * cy, cp * sy, sp),
+            (sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp),
+            (-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp))
+
+
+def vec(d, default=0.0):
+    return tuple(d.get(c, default) for c in 'XYZ') if d else (default,) * 3
+
+
+class Level:
+    def __init__(self, out, m):
+        self.out, self.m = out, m
+        self.mats = {x['name']: x for x in json.load(open(os.path.join(out, 'materials.json')))}
+        self.texs = {x['path']: x for x in json.load(open(os.path.join(out, 'textures.json')))}
+        self.meshes = {x['path']: x for x in json.load(open(os.path.join(out, 'staticmeshes.json')))}
+        self.groups = {}           # texture path -> (verts, tris)
+        # 0: no subdivision. Finer light costs triangles, and past about
+        # 45,000 the game's command ring fills (1 s stalls, no HUD).
+        self.edge = float(os.environ.get('UC1_EDGE', '0')) or float('inf')
+        self.missing = {}
+
+    def texture(self, mat):
+        """The texture a material draws with: itself, or its base_texture."""
+        seen = set()
+        while mat and mat not in seen:
+            seen.add(mat)
+            if mat in self.texs and (self.texs[mat].get('dds') or self.texs[mat].get('png')):
+                return mat
+            m = self.mats.get(mat)
+            if not m:
+                return None
+            pr = m['props']
+            # WetTexture (procedural liquid): its source picture
+            mat = m.get('base_texture') or pr.get('Material') or pr.get('SourceTexture')
+        return None
+
+    def add(self, mat, tris):
+        """tris: [((pos, uv, normal) * 3)] in world space."""
+        tex = self.texture(mat)
+        if not tex:
+            self.missing[mat] = self.missing.get(mat, 0) + len(tris)
+            return
+        verts, out = self.groups.setdefault(tex, ([], []))
+        for t in tris:
+            out.append(tuple(range(len(verts), len(verts) + 3)))
+            verts.extend(t)
+
+    def obj_groups(self, path):
+        """{group: [(pos, uv, normal) * 3]} of an OBJ, V as the game reads it."""
+        vs, vts, vns, groups, cur = [], [], [], {}, None
+        for line in open(path):
+            k = line.split()
+            if not k:
+                continue
+            if k[0] == 'v':
+                vs.append(tuple(map(float, k[1:4])))
+            elif k[0] == 'vt':
+                vts.append((float(k[1]), 1.0 - float(k[2])))
+            elif k[0] == 'vn':
+                vns.append(tuple(map(float, k[1:4])))
+            elif k[0] == 'usemtl':
+                cur = groups.setdefault(k[1], [])
+            elif k[0] == 'f':
+                face = []
+                for c in k[1:]:
+                    p = (c.split('/') + ['', ''])[:3]
+                    face.append((vs[int(p[0]) - 1],
+                                 vts[int(p[1]) - 1] if p[1] else (0.0, 0.0),
+                                 vns[int(p[2]) - 1] if p[2] else None))
+                for i in range(1, len(face) - 1):
+                    cur.append(fix_normals((face[0], face[i], face[i + 1])))
+        return groups
+
+    def bsp(self):
+        # The dump scales a surface's UVs by its texture's USize/VSize, or by
+        # 1 when the material is not a texture (a TexPanner on a procedural
+        # liquid): those are in texels, so scale them by the picture's size.
+        sized = {s['material'] for s in json.load(open(os.path.join(
+            self.out, 'level', self.m, 'bsp.json')))['surfs'] if s.get('usize')}
+        for mat, tris in self.obj_groups(os.path.join(
+                self.out, 'level', self.m, 'bsp.obj')).items():
+            tex = self.texture(mat)
+            if tex and mat not in sized:
+                us, vs = self.texs[tex]['usize'], self.texs[tex]['vsize']
+                tris = [tuple((v[0], (v[1][0] / us, v[1][1] / vs), v[2]) for v in t)
+                        for t in tris]
+            # BSP polygons are large: split them so vertex light has points
+            # to land on
+            out = []
+            for t in tris:
+                subdivide(t, self.edge, out)
+            self.add(mat, out)
+
+    def actors(self):
+        acts = json.load(open(os.path.join(self.out, 'level', self.m, 'actors.json')))
+        self.lights = [a for a in acts if a.get('LightType') not in (None, 'LT_None')
+                       and a.get('Location')]
+        for a in acts:
+            if a['cls'] != 'StaticMeshActor' or a.get('bHidden') or not a.get('StaticMesh'):
+                continue
+            sm = self.meshes.get(a['StaticMesh'])
+            if not sm or not sm.get('obj'):
+                self.missing[a['StaticMesh']] = self.missing.get(a['StaticMesh'], 0) + 1
+                continue
+            g = self.obj_groups(os.path.join(self.out, sm['obj']))
+            rot = rotation(a.get('Rotation') or {})
+            s = a.get('DrawScale', 1.0) or 1.0
+            sc = tuple(s * x for x in vec(a.get('DrawScale3D'), 1.0))
+            pp, loc = vec(a.get('PrePivot')), vec(a.get('Location'))
+            mirror = sc[0] * sc[1] * sc[2] < 0
+            skins = a.get('Skins') or []
+
+            def xf(v):
+                p = [(v[0][i] - pp[i]) * sc[i] for i in range(3)]
+                w = tuple(loc[j] + sum(p[i] * rot[i][j] for i in range(3)) for j in range(3))
+                n = [v[2][i] / (sc[i] or 1) for i in range(3)]
+                wn = tuple(sum(n[i] * rot[i][j] for i in range(3)) for j in range(3))
+                return (w, v[1], wn)
+
+            for gi, tris in g.items():
+                i = int(gi.replace('section', ''))
+                mat = (skins[i] if i < len(skins) and skins[i] else None) or \
+                      (sm['materials'][i] if i < len(sm['materials']) else None)
+                if not self.texture(mat):
+                    # an environment map (chrome) has no picture of its own:
+                    # draw it with the actor's other skin
+                    mat = next((m for m in skins if self.texture(m)), mat)
+                out = []
+                for t in tris:
+                    t = tuple(xf(v) for v in t)
+                    out.append((t[0], t[2], t[1]) if mirror else t)
+                self.add(mat, out)
+
+    def chunks(self, max_tris=12000, max_verts=65000):
+        """[(texture, verts, tris)]: corners that are the same point,
+        UV and normal are shared; each chunk under max_tris triangles and
+        max_verts vertices."""
+        out = []
+        for tex, (verts, tris) in sorted(self.groups.items()):
+            cv, ct, index = [], [], {}
+            for t in tris:
+                if len(ct) >= max_tris or len(cv) + 3 > max_verts:
+                    out.append((tex, cv, ct))
+                    cv, ct, index = [], [], {}
+                tri = []
+                for i in t:
+                    p, uv, n = verts[i]
+                    key = (tuple(round(x, 2) for x in p), tuple(round(x, 5) for x in uv),
+                           tuple(round(x, 3) for x in n)) if DEDUPE else (len(cv),)
+                    if key not in index:
+                        index[key] = len(cv)
+                        cv.append(verts[i])
+                    tri.append(index[key])
+                ct.append(tuple(tri))
+            if ct:
+                out.append((tex, cv, ct))
+        return out
+
+    def dds(self, tex, cache, opaque=False):
+        """A DDS of the texture: the dump's, or (paletted textures, which
+        the dump writes only as PNG) its PNG made DXT1 with mips in cache;
+        opaque makes DXT1 of an alpha texture too."""
+        t = self.texs[tex]
+        if t.get('dds') and (t.get('format') == 'DXT1' or not opaque):
+            return os.path.join(self.out, t['dds'])
+        from PIL import Image
+        os.makedirs(cache, exist_ok=True)
+        path = os.path.join(cache, tex + '.dds')
+        im = Image.open(os.path.join(self.out, t['png'])).convert('RGB')
+        head, data, n = None, b'', 0
+        while True:
+            b = io.BytesIO()
+            im.save(b, 'DDS', pixel_format='DXT1')
+            d = b.getvalue()
+            head = head or bytearray(d[:128])
+            data += d[128:]
+            n += 1
+            if min(im.size) <= 4:
+                break
+            im = im.resize((im.size[0] // 2, im.size[1] // 2), Image.LANCZOS)
+        head[28:32] = n.to_bytes(4, 'little')
+        open(path, 'wb').write(bytes(head) + data)
+        return path
+
+
+# Shared corners draw wrongly in the game (cause not found yet), so each
+# triangle keeps its own three vertices unless UC1_DEDUPE=1.
+DEDUPE = os.environ.get('UC1_DEDUPE', '0') == '1'
+
+
+def light_colour(hue, sat, bright):
+    """UE2's FGetHSV: a light's colour from its hue, saturation (255 is
+    white) and brightness."""
+    b = bright * 1.4 / 255.0
+    b = min(1.0, max(0.0, b * 0.70 / (0.01 + math.sqrt(b)))) if b > 0 else 0.0
+    h = hue
+    if h < 86:
+        c = ((85 - h) / 85.0, h / 85.0, 0.0)
+    elif h < 171:
+        c = (0.0, (170 - h) / 85.0, (h - 85) / 85.0)
+    else:
+        c = ((h - 170) / 85.0, 0.0, (255 - h) / 84.0)
+    return tuple((x + sat / 255.0 * (1 - x)) * b for x in c)
+
+
+def bake_light(lv, verts, scale=1.0):
+    """Vertex light from the map's Light actors: falloff over UE2's world
+    radius, 25 * (LightRadius + 1), times the facing; no shadows. Bytes
+    B, G, R, A a vertex."""
+    import numpy as np
+    P = np.array([v[0] for v in verts], np.float32)
+    N = np.array([v[2] for v in verts], np.float32)
+    N /= np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-6)
+    acc = np.full((len(verts), 3), float(os.environ.get('UC1_AMBIENT', '0.12')), np.float32)
+    for a in lv.lights:
+        L = np.array(vec(a['Location']), np.float32)
+        r = 25.0 * (a.get('LightRadius', 0) + 1)
+        d = L - P
+        dist = np.linalg.norm(d, axis=1)
+        f = np.clip(1 - dist / r, 0, 1) * np.clip((d * N).sum(1) / np.maximum(dist, 1e-3), 0, 1)
+        acc += f[:, None] * np.array(light_colour(a.get('LightHue', 0),
+                                                   a.get('LightSaturation', 255),
+                                                   a.get('LightBrightness', 64)), np.float32)
+    c = np.clip(acc * scale * 255, 0, 255).astype(np.uint8)
+    out = np.full((len(verts), 4), 255, np.uint8)
+    out[:, 0], out[:, 1], out[:, 2] = c[:, 2], c[:, 1], c[:, 0]
+    return out.tobytes()
+
+
+def subdivide(t, edge, out):
+    """Halve a triangle's longest edge until none is longer than edge."""
+    stack = [t]
+    while stack:
+        t = stack.pop()
+        ls = [math.dist(t[i][0], t[(i + 1) % 3][0]) for i in range(3)]
+        i = max(range(3), key=ls.__getitem__)
+        if ls[i] <= edge:
+            out.append(t)
+            continue
+        a, b, c = t[i], t[(i + 1) % 3], t[(i + 2) % 3]
+        m = (tuple((a[0][k] + b[0][k]) / 2 for k in range(3)),
+             tuple((a[1][k] + b[1][k]) / 2 for k in range(2)), a[2])
+        stack.append((a, m, c))
+        stack.append((m, b, c))
+
+
+def fix_normals(t):
+    """A face normal for corners the OBJ gave none."""
+    if all(v[2] is not None for v in t):
+        return t
+    a, b, c = (v[0] for v in t)
+    u = [b[i] - a[i] for i in range(3)]
+    w = [c[i] - a[i] for i in range(3)]
+    n = (u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0])
+    return tuple((v[0], v[1], v[2] if v[2] is not None else n) for v in t)
+
+
+def load(out, m):
+    lv = Level(out, m)
+    lv.bsp()
+    lv.actors()
+    return lv
+
+
+if __name__ == '__main__':
+    lv = load(sys.argv[1], sys.argv[2])
+    total = 0
+    for tex, verts, tris in lv.chunks():
+        lo, hi, c, e, r = uc2mesh.bounds(verts)
+        total += len(tris)
+        print('%-50s %6d tris  box %s..%s' % (tex, len(tris), [round(x) for x in lo],
+                                               [round(x) for x in hi]))
+    print('%d chunks, %d triangles; no texture for: %s' % (
+        len(lv.chunks()), total, lv.missing))
