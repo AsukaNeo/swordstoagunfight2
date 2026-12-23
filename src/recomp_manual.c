@@ -20,6 +20,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <stdint.h>
 
 /* ── ICALL trace ring buffer ───────────────────────────────── */
@@ -89,15 +90,11 @@ extern ptrdiff_t g_xbox_mem_offset;
  */
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
-    /*
-     * TODO: Add your overrides here. Examples:
-     *
-     * if (xbox_va == 0x00012345) return traced_sub_00012345;
-     * if (xbox_va == 0x00067890) return stub_00067890;
-     * if (xbox_va == 0x000ABCDE) return fixed_sub_000ABCDE;
-     */
+    extern void stg_begin_linear(void);
+    extern void stg_proxy_seek(void);
 
-    (void)xbox_va;
+    if (xbox_va == 0x00017840u) return stg_begin_linear;   /* maps as ordinary packages */
+    if (xbox_va == 0x00017670u) return stg_proxy_seek;
     return (recomp_func_t)0;
 }
 
@@ -811,4 +808,77 @@ void stg_manual_init(void)
 {
     extern void (*g_xbox_spin_wait_hook)(uint32_t va);
     g_xbox_spin_wait_hook = stg_spin_wait_hook;
+}
+
+
+/* ── Maps as ordinary packages (UC1 map import) ─────────────────────────
+ *
+ * UGameEngine::LoadMap (sub_000C52E0) appends ".LIN" to the map's name and
+ * starts linear loading (vtable 0x003C3DD8 slot 0, sub_00017840): one reader
+ * (global 0x0042F5CC) streams the .LIN, which is a recording of every read
+ * the loader made, and each linker's file object (a proxy: Tell sub_00017640,
+ * Seek sub_00017670, Serialize sub_000176A0) reads that stream and ignores
+ * Seeks. With no linear reader the same proxy opens the package by name and
+ * seeks like any file. So a map that has an ordinary package beside it --
+ * XboxMaps\<map>.unr, from a mods folder -- loads without linear loading.
+ * STG_MAP_UNR=0 turns this off.
+ *
+ * STG_LIN_TRACE=<file> writes each proxy Seek's target and how far into the
+ * recording the reader was (global 0x0042F5B8, reset by sub_00017840), which
+ * places every object of a stock map's package in its .LIN
+ * (tools/uc1import/uc2unlin.py). */
+extern void sub_00017840(void);
+extern void sub_00017670(void);
+BOOL xbox_translate_path(const char *xbox_path, WCHAR *host_path_buf, DWORD buf_size);
+
+static FILE *s_lin_trace;
+
+void stg_begin_linear(void)
+{
+    static int off = -1;
+    char name[160], xpath[200], *dot;
+    WCHAR host[MAX_PATH];
+    uint32_t p = MEM32(g_esp + 4);
+    int i;
+
+    if (off < 0) {
+        const char *e = getenv("STG_MAP_UNR"), *t = getenv("STG_LIN_TRACE");
+        off = e && *e == '0';
+        if (t && *t) s_lin_trace = fopen(t, "w");
+    }
+    for (i = 0; i < 159 && p && MEM8(p + i); i++) name[i] = (char)MEM8(p + i);
+    name[i] = 0;
+    if (s_lin_trace) {
+        fprintf(s_lin_trace, "begin %s\n", name);
+        fflush(s_lin_trace);
+    }
+    if (!off && (dot = strrchr(name, '.')) != NULL && !_stricmp(dot, ".LIN")) {
+        *dot = 0;
+        snprintf(xpath, sizeof xpath, "D:\\XboxMaps\\%s.unr", name);
+        if (xbox_translate_path(xpath, host, MAX_PATH)
+                && GetFileAttributesW(host) != INVALID_FILE_ATTRIBUTES) {
+            fprintf(stderr, "[maps] %s: loading %S as an ordinary package\n", name, host);
+            /* The linker opens the package by this same name, and the lookup
+             * would find the .LIN (or its copy in the Z: cache) first. */
+            MEM8(p + (dot - name) + 1) = 'u';
+            MEM8(p + (dot - name) + 2) = 'n';
+            MEM8(p + (dot - name) + 3) = 'r';
+            g_esp += 8;                    /* ret 4: no linear reader */
+            return;
+        }
+    }
+    sub_00017840();
+}
+
+void stg_proxy_seek(void)
+{
+    if (s_lin_trace && MEM32(0x0042F5CCu)) {
+        uint32_t p = MEM32(g_ecx + 0x48);
+        char name[96];
+        int i;
+        for (i = 0; i < 95 && MEM32(g_ecx + 0x4C) && p && MEM8(p + i); i++) name[i] = (char)MEM8(p + i);
+        name[i] = 0;
+        fprintf(s_lin_trace, "seek %08X %08X %08X %s\n", g_ecx, MEM32(g_esp + 4), MEM32(0x0042F5B8u), name);
+    }
+    sub_00017670();
 }

@@ -5,6 +5,8 @@ build-clang/
 build-locals/
 game/
 game_files/
+# mods (maps rebuilt or imported from your own games)
+mods/
 texdump/
 *.xbe
 *.iso
