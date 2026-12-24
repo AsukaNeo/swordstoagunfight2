@@ -123,8 +123,7 @@ class Level:
                 if line.startswith('v '):
                     vs_.append(tuple(map(float, line.split()[1:4])))
             # a w x w grid, row by row; every step-th point (UC1_TERRAIN_STEP,
-            # default 2: the full grid's triangles fill the game's command
-            # ring with the rest of a level)
+            # default 1: the whole grid)
             w = int(round(len(vs_) ** 0.5))
             step = int(os.environ.get('UC1_TERRAIN_STEP', '1'))
             at = lambda x, y: vs_[min(y, w - 1) * w + min(x, w - 1)]
@@ -132,7 +131,12 @@ class Level:
                 for x in range(0, w - 1, step):
                     a, b = at(x, y), at(x + step, y)
                     c, d = at(x, y + step), at(x + step, y + step)
-                    for face in ((a, b, c), (b, d, c)):
+                    # this winding faces up in UC2 (the other drew nothing
+                    # from above, though pawns stood on it)
+                    faces = ((a, c, b), (b, c, d))
+                    if os.environ.get('UC1_TERRAIN_FLIP') == '0':
+                        faces = ((a, b, c), (b, d, c))
+                    for face in faces:
                         t = tuple((q, (q[0] / us, q[1] / vs), None) for q in face)
                         tris.append(fix_normals(t))
             self.add(layer['Texture'], tris)

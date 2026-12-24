@@ -58,7 +58,8 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   chunks fit the slots (`UC1_CELL`). Chunk actors block the camera
   (bBlockCamera, bWorldGeometry).
 - UC1 terrain comes from the dump's `terrain0.obj` (`UC1_TERRAIN_STEP`
-  thins the grid; default 1, full).
+  thins the grid; default 1, full), wound (a, c, b) per grid quad: the
+  other way it drew nothing from above, though pawns stood on it.
 - UC1 BSP surfaces that are invisible zone portals (PF_Invisible,
   PF_Portal) are left out: kept, they drew as black panels and walled
   players in.
@@ -75,8 +76,9 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   of UC1 lava surfaces (`UC1_LAVA`). UC2 ignores KillZ: set above every
   floor, it killed no one.
 - Still open: the sky zone is the host's, the lava's glow and surface
-  motion (UC1's FluidSurfaceInfo) are not imported, and dealing the chunks to the slots in reverse
-  (`UC1_SLOT_REVERSE=1`, a test aid) put wrong textures on some.
+  motion (UC1's FluidSurfaceInfo) are not imported, and dealing the
+  chunks to the slots in reverse (`UC1_SLOT_REVERSE=1`, a test aid) put
+  wrong textures on some.
 
 ## How a `.lin` works
 
