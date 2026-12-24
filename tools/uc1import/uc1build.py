@@ -313,18 +313,10 @@ def build(game, host, dump, m1, out, offset=None):
             hidden += 1
     if COLLIDE:
         open_host(p, used, sky)
-        # A fall through a hole (lava pits have no floor here) kills, like
-        # UC1's lava, instead of landing on the host's ground far below.
-        lowest = min(v[0][2] for c in chunks for v in c[1]) + offset[2]
-        killz = lowest - float(os.environ.get('UC1_KILLZ_DROP', '256'))
-        zones = 0
-        for a in p.exports:
-            if p.class_of(a) in ('ZoneInfo', 'LevelInfo'):
-                fa, ta, ra = uc2props.read(p, a['data'])
-                set_tag(p, ta, 'KillZ', 4, struct.pack('<f', killz))
-                a['data'] = uc2props.write(fa, ta, ra)
-                zones += 1
-        print('KillZ %.0f in %d zones' % (killz, zones))
+        # UC2 ignores KillZ (a test with it above every floor killed no one),
+        # so lava hurts by volumes instead
+        if os.environ.get('UC1_LAVA', '1') == '1':
+            lava_volumes(p, chunks, offset)
     # its player starts go to the UC1 map's
     starts = [a for a in json.load(open(os.path.join(dump, 'level', m1, 'actors.json')))
               if a['cls'] == 'PlayerStart']
@@ -333,7 +325,11 @@ def build(game, host, dump, m1, out, offset=None):
         if p.class_of(a) == 'PlayerStart' and k < len(starts):
             f, t, r = uc2props.read(p, a['data'])
             l = dict(starts[k]['Location'])
-            if os.environ.get('UC1_SPAWN_AT'):
+            if os.environ.get('UC1_SPAWN_POS'):
+                # test aid: every start at one world spot (x,y,z, no lift)
+                x, y, z = (float(v) for v in os.environ['UC1_SPAWN_POS'].split(','))
+                l = {'X': x - offset[0], 'Y': y - offset[1], 'Z': z - offset[2] - 40}
+            elif os.environ.get('UC1_SPAWN_AT'):
                 # every start in a row from one UC1 start: a known view
                 j = int(os.environ['UC1_SPAWN_AT'])
                 l = dict(starts[j]['Location'])
@@ -527,6 +523,93 @@ def move_pickups(p, dump, m1, offset):
         a['data'] = uc2props.write(f, t, r)
     print('%d pickups moved to UC1 spots, %d out of play, %d UC1 spots empty'
           % (len(placed), len(left), len(free)))
+
+
+def model_points(p, model):
+    """A Model's points (a brush's, in its own space)."""
+    d = p.exports[model - 1]['data']
+    f, t, r = uc2props.read(p, d, 0)
+    o = len(d) - len(r) + 40
+    o += 4 + 12 * struct.unpack_from('<I', d, o)[0]      # vectors
+    n = struct.unpack_from('<I', d, o)[0]
+    return [struct.unpack_from('<3f', d, o + 4 + 12 * k) for k in range(n)]
+
+
+def import_class(p, package, cls):
+    """The (negative) import ref of package.cls, added if missing."""
+    names = p.names
+    pk = next((-i - 1 for i, m in enumerate(p.imports) if names[m['name']] == package
+               and names[m['class_name']] == 'Package'), None)
+    if pk is None:
+        p.imports.append(dict(class_package=p.name_index('Core'), class_name=p.name_index('Package'),
+                              package=0, name=p.name_index(package)))
+        pk = -len(p.imports)
+    c = next((-i - 1 for i, m in enumerate(p.imports) if names[m['name']] == cls
+              and m['package'] == pk), None)
+    if c is None:
+        p.imports.append(dict(class_package=p.name_index('Core'), class_name=p.name_index('Class'),
+                              package=pk, name=p.name_index(cls)))
+        c = -len(p.imports)
+    return c
+
+
+LAVA = ('Lava', 'Liquid')
+
+
+def lava_volumes(p, chunks, offset):
+    """UC1 lava hurts: the host's spare BlockingVolumes become GamePlay
+    LavaVolumes (pain and burning from the class defaults), their box
+    brushes scaled (MainScale) over each patch of the UC1 level's lava
+    surfaces, from a little under them to a pawn's height above."""
+    boxes = []
+    for tex, verts, tris in chunks:
+        if not any(k in tex.split('.')[-1] for k in LAVA):
+            continue
+        for tri in tris:
+            ps = [[verts[i][0][k] + offset[k] for k in range(3)] for i in tri]
+            boxes.append([min(q[k] for q in ps) for k in range(3)] + [max(q[k] for q in ps) for k in range(3)])
+    # merge overlapping (64 units apart or less) boxes into patches
+    merged = True
+    while merged:
+        merged, out = False, []
+        for b in boxes:
+            for o in out:
+                if all(b[k] <= o[k + 3] + 64 and o[k] <= b[k + 3] + 64 for k in range(3)):
+                    for k in range(3):
+                        o[k] = min(o[k], b[k]); o[k + 3] = max(o[k + 3], b[k + 3])
+                    merged = True
+                    break
+            else:
+                out.append(list(b))
+        boxes = out
+    vols = [e for e in p.exports if p.class_of(e) == 'BlockingVolume']
+    cls = import_class(p, 'GamePlay', 'LavaVolume')
+    below = float(os.environ.get('UC1_LAVA_BELOW', '300'))
+    above = float(os.environ.get('UC1_LAVA_ABOVE', '90'))
+    n = 0
+    for b, e in zip(sorted(boxes, key=lambda b: -(b[3] - b[0]) * (b[4] - b[1])), vols):
+        f, t, r = uc2props.read(p, e['data'])
+        brush = struct.unpack('<i', uc2props.get(p, t, 'Brush').value)[0]
+        pts = model_points(p, brush)
+        lo = [min(q[k] for q in pts) for k in range(3)]
+        hi = [max(q[k] for q in pts) for k in range(3)]
+        want_lo = [b[0] - 32, b[1] - 32, b[5] - below]
+        want_hi = [b[3] + 32, b[4] + 32, b[5] + above]
+        print('lava patch %s..%s' % (','.join('%.0f' % x for x in want_lo), ','.join('%.0f' % x for x in want_hi)))
+        scale = [(want_hi[k] - want_lo[k]) / max(hi[k] - lo[k], 1.0) for k in range(3)]
+        drop_tags(p, t, ('Touching', 'MaterialType', 'bBlockActors', 'bBlockPlayers',
+                         'bBlockZeroExtentTraces', 'bBlockNonZeroExtentTraces', 'bBlockKarma'))
+        ms = uc2props.get(p, t, 'MainScale')
+        mf, mt, mr = uc2props.read(p, ms.value, 0)
+        uc2props.get(p, mt, 'Scale').value = struct.pack('<3f', *scale)
+        ms.value = uc2props.write(mf, mt, mr)
+        set_tag(p, t, 'PrePivot', 10, struct.pack('<3f', *[(lo[k] + hi[k]) / 2 for k in range(3)]), 'Vector')
+        set_tag(p, t, 'Location', 10, struct.pack('<3f', *[(want_lo[k] + want_hi[k]) / 2 for k in range(3)]),
+                'Vector')
+        e['data'] = uc2props.write(f, t, r)
+        e['cls'] = cls
+        n += 1
+    print('lava: %d patches, %d LavaVolumes' % (len(boxes), n))
 
 
 def open_host(p, used, sky):

@@ -69,8 +69,13 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   are rewritten to join every pair a pawn can walk (clear line, floor all
   the way, not too steep) or drop between, the 4 nearest a point
   (`UC1_NAV_LINKS`). Molten: 88 points, 413 links, one network; bots hunt.
-- Still open: the sky zone is the host's, KillZ has no effect, the
-  lava is not imported, and dealing the chunks to the slots in reverse
+- Lava hurts: the host's spare BlockingVolumes become GamePlay
+  LavaVolumes (an import the build adds; pain and burning come from the
+  class defaults), their box brushes scaled by MainScale over each patch
+  of UC1 lava surfaces (`UC1_LAVA`). UC2 ignores KillZ: set above every
+  floor, it killed no one.
+- Still open: the sky zone is the host's, the lava's glow and surface
+  motion (UC1's FluidSurfaceInfo) are not imported, and dealing the chunks to the slots in reverse
   (`UC1_SLOT_REVERSE=1`, a test aid) put wrong textures on some.
 
 ## How a `.lin` works
