@@ -127,15 +127,24 @@ class Level:
             w = int(round(len(vs_) ** 0.5))
             step = int(os.environ.get('UC1_TERRAIN_STEP', '1'))
             at = lambda x, y: vs_[min(y, w - 1) * w + min(x, w - 1)]
+            # which way (a, b, c) of the grid's quads turns from above
+            nz = sum((at(x + 1, y)[0] - at(x, y)[0]) * (at(x, y + 1)[1] - at(x, y)[1])
+                     - (at(x + 1, y)[1] - at(x, y)[1]) * (at(x, y + 1)[0] - at(x, y)[0])
+                     for y in range(0, w - 1, 8) for x in range(0, w - 1, 8))
+            up = nz > 0
+            if os.environ.get('UC1_TERRAIN_FLIP') in ('0', '1'):
+                up = os.environ['UC1_TERRAIN_FLIP'] == '1'
             for y in range(0, w - 1, step):
                 for x in range(0, w - 1, step):
                     a, b = at(x, y), at(x + step, y)
                     c, d = at(x, y + step), at(x + step, y + step)
-                    # this winding faces up in UC2 (the other drew nothing
-                    # from above, though pawns stood on it)
-                    faces = ((a, c, b), (b, c, d))
-                    if os.environ.get('UC1_TERRAIN_FLIP') == '0':
-                        faces = ((a, b, c), (b, d, c))
+                    # UC2 (D3D) fronts are clockwise seen from outside, so a
+                    # grid whose (a, b, c) turns counter-clockwise from above
+                    # is wound (a, c, b): the other way it drew nothing from
+                    # above though pawns stood on it. The grid decides, in
+                    # case a dump runs its rows the other way (all 25 UC1
+                    # terrains as dumped 2026-12-23 need (a, c, b)).
+                    faces = ((a, c, b), (b, c, d)) if up else ((a, b, c), (b, d, c))
                     for face in faces:
                         t = tuple((q, (q[0] / us, q[1] / vs), None) for q in face)
                         tris.append(fix_normals(t))
