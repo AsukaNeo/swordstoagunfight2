@@ -652,6 +652,14 @@ def model_points(p, model):
     return [struct.unpack_from('<3f', d, o + 4 + 12 * k) for k in range(n)]
 
 
+def model_box(p, model):
+    """A Model's bounding box (min, max), in its own space."""
+    d = p.exports[model - 1]['data']
+    f, t, r = uc2props.read(p, d, 0)
+    b = struct.unpack_from('<6f', d, len(d) - len(r))
+    return list(b[:3]), list(b[3:])
+
+
 def import_class(p, package, cls):
     """The (negative) import ref of package.cls, added if missing."""
     names = p.names
@@ -674,10 +682,11 @@ LAVA = ('Lava', 'Liquid')
 
 
 def lava_volumes(p, chunks, offset):
-    """UC1 lava hurts: the host's spare BlockingVolumes become pain-causing
-    SlimeVolumes (UC1_LAVA_CLASS picks another GamePlay volume), their box
-    brushes scaled (MainScale) over each patch of the UC1 level's lava
-    surfaces, from a little under them to a pawn's height above."""
+    """UC1 lava: the host's spare BlockingVolumes become pain-causing
+    PhysicsVolumes like the stock pain volumes (UC1_LAVA_CLASS and
+    UC1_LAVA_DAMAGE pick others), their box brushes scaled (DrawScale3D)
+    over each patch of the UC1 level's lava surfaces, from a little under
+    them to a pawn's height above."""
     boxes = []
     for tex, verts, tris in chunks:
         if not any(k in tex.split('.')[-1] for k in LAVA):
@@ -700,15 +709,15 @@ def lava_volumes(p, chunks, offset):
                 out.append(list(b))
         boxes = out
     vols = [e for e in p.exports if p.class_of(e) == 'BlockingVolume']
-    # Not GamePlay.LavaVolume: UC2 kept it from UT2003 unused. It is a water
-    # volume (the camera sank into the lava) and hurts with FellLava, whose
-    # bSkeletize swaps a burning fighter's mesh for a skeleton UC2 has none
-    # of: the fighter drew as spikes and took no damage. A plain
-    # PhysicsVolume that causes pain with GamePlay.Burned instead.
-    # SlimeVolume: pain on by default with GamePlay.Corroded, which does not
-    # skeletize. (A DamageType tag of our own did not take: type 8 loads but
-    # FellLava stayed, type 5 hung the map load.)
-    cls = import_class(p, 'GamePlay', os.environ.get('UC1_LAVA_CLASS', 'SlimeVolume'))
+    # Stock UC2 pain volumes (DM-DeepCore, DM-Azure, DM-Legacy...) are plain
+    # PhysicsVolumes: bPainCausing, DamagePerSec and DamageType an object ref
+    # to the class (Engine.fell or Engine.Suicided). Not GamePlay.LavaVolume,
+    # a UT2003 leftover: a water volume whose FellLava skeletizes, and UC2
+    # has no skeletons (a burning fighter drew as spikes).
+    lc = os.environ.get('UC1_LAVA_CLASS', 'Engine.PhysicsVolume').split('.')
+    dt = os.environ.get('UC1_LAVA_DAMAGE', 'Engine.fell').split('.')
+    cls = import_class(p, lc[0], lc[1])
+    dtype = import_class(p, dt[0], dt[1]) if dt[0] else None
     dps = float(os.environ.get('UC1_LAVA_DPS', '60'))
     below = float(os.environ.get('UC1_LAVA_BELOW', '300'))
     above = float(os.environ.get('UC1_LAVA_ABOVE', '90'))
@@ -716,35 +725,36 @@ def lava_volumes(p, chunks, offset):
     for b, e in zip(sorted(boxes, key=lambda b: -(b[3] - b[0]) * (b[4] - b[1])), vols):
         f, t, r = uc2props.read(p, e['data'])
         brush = struct.unpack('<i', uc2props.get(p, t, 'Brush').value)[0]
-        pts = model_points(p, brush)
-        lo = [min(q[k] for q in pts) for k in range(3)]
-        hi = [max(q[k] for q in pts) for k in range(3)]
+        # the brush's own bounding box: its point list keeps stray points the
+        # polys don't use (some 262144 units out), which had shrunk volumes
+        # to nothing or moved them off the lava
+        lo, hi = model_box(p, brush)
         want_lo = [b[0] - 32, b[1] - 32, b[5] - below]
         want_hi = [b[3] + 32, b[4] + 32, b[5] + above]
         print('lava patch %s..%s' % (','.join('%.0f' % x for x in want_lo), ','.join('%.0f' % x for x in want_hi)))
         scale = [(want_hi[k] - want_lo[k]) / max(hi[k] - lo[k], 1.0) for k in range(3)]
         drop_tags(p, t, ('Touching', 'MaterialType', 'bBlockActors', 'bBlockPlayers',
                          'bBlockZeroExtentTraces', 'bBlockNonZeroExtentTraces', 'bBlockKarma'))
-        ms = uc2props.get(p, t, 'MainScale')
-        mf, mt, mr = uc2props.read(p, ms.value, 0)
-        uc2props.get(p, mt, 'Scale').value = struct.pack('<3f', *scale)
-        ms.value = uc2props.write(mf, mt, mr)
         # MainScale is the editor's brush builder setting: in the game a brush
-        # keeps its built size, scaled only by DrawScale3D (so the volumes
-        # had been the old boxes' size, not the lava's, and hurt no one)
+        # keeps its built size, scaled only by DrawScale3D
         set_tag(p, t, 'DrawScale3D', 10, struct.pack('<3f', *scale), 'Vector')
         set_tag(p, t, 'PrePivot', 10, struct.pack('<3f', *[(lo[k] + hi[k]) / 2 for k in range(3)]), 'Vector')
         set_tag(p, t, 'Location', 10, struct.pack('<3f', *[(want_lo[k] + want_hi[k]) / 2 for k in range(3)]),
                 'Vector')
         set_tag(p, t, 'bPainCausing', 3, True)
         set_tag(p, t, 'DamagePerSec', 4, struct.pack('<f', dps))
-        set_tag(p, t, 'bWaterVolume', 3, False)
-        # slime's green view fog, made lava orange
-        set_tag(p, t, 'ViewFog', 10, struct.pack('<3f', 0.6, 0.18, 0.02), 'Vector')
+        if dtype is not None:
+            set_tag(p, t, 'DamageType', 5, struct.pack('<i', dtype))
+        # an orange view fog with the camera in the lava
+        fog = [float(x) for x in os.environ.get('UC1_LAVA_FOG', '0.6,0.18,0.02').split(',')]
+        set_tag(p, t, 'ViewFog', 10, struct.pack('<3f', *fog), 'Vector')
+        # the script state frame names the class twice (Node, StateNode):
+        # left as BlockingVolume, the old class's script runs
+        f = struct.pack('<2i', cls, cls) + bytes(f[8:])
         e['data'] = uc2props.write(f, t, r)
         e['cls'] = cls
         n += 1
-    print('lava: %d patches, %d %ss' % (len(boxes), n, os.environ.get('UC1_LAVA_CLASS', 'SlimeVolume')))
+    print('lava: %d patches, %d %ss, %s' % (len(boxes), n, lc[1], '.'.join(dt)))
 
 
 def open_host(p, used, sky):

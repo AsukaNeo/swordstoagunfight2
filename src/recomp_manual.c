@@ -94,9 +94,13 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
     extern void stg_proxy_seek(void);
     extern void stg_proxy_serialize(void);
 
+    extern recomp_func_t stg_script_log_lookup(uint32_t va);
+    recomp_func_t hook;
+
     if (xbox_va == 0x00017840u) return stg_begin_linear;   /* maps as ordinary packages */
     if (xbox_va == 0x00017670u) return stg_proxy_seek;
     if (xbox_va == 0x000176A0u) return stg_proxy_serialize;
+    if ((hook = stg_script_log_lookup(xbox_va)) != 0) return hook;   /* STG_SCRIPT_LOG */
     return (recomp_func_t)0;
 }
 

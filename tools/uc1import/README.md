@@ -39,9 +39,21 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   left out of the collision, and so are zero-area triangles: the game
   gets a NaN normal from them, and Lauren's hair (a simulated bone chain
   that checks the world) drew as spikes to infinity near them.
-- Lava is SlimeVolumes (pain, no water) sized by DrawScale3D; UC2's own
-  LavaVolume is a UT2003 leftover that sinks the camera like water and
-  turns a burned fighter into a skeleton model. It doesn't hurt yet.
+- Lava is pain-causing PhysicsVolumes like the stock ones (DamageType
+  Engine.fell), sized from the brush's bounding box by DrawScale3D, with
+  the state frame's class refs set to the new class. UC2's own LavaVolume
+  is a UT2003 leftover that sinks the camera like water. It hurts
+  (`UC1_LAVA_DPS`, 60 a second).
+- **Names the build adds need the flags 0x04070010** (load for client,
+  server and editor), as every stock name has. The loader makes a name
+  only if it carries the flag for its context, so in the game a name with
+  load-for-editor alone is None: property tags under it are dropped and
+  imports under it don't resolve. uc2pkg.py had the bytes swapped
+  (0x07040010) until 2026-12-24, which is why the lava didn't hurt in
+  Acid Rain (bPainCausing, DamagePerSec and DamageType are new names there).
+- `STG_SCRIPT_LOG=<file>[,<filter>...]` (src/script_log.c) logs the
+  UnrealScript calls the game makes, as class, object and function, and
+  shows whether a volume's Touch reaches CausePainTo.
 - A section's `_pb` must end with one spare dword after END, as every
   stock one does: D3D's RunPushBuffer copies small buffers into the ring
   but runs big ones (somewhere between 4.6 and 4.9 KB) by jumping to them,
@@ -90,11 +102,8 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   are rewritten to join every pair a pawn can walk (clear line, floor all
   the way, not too steep) or drop between, the 4 nearest a point
   (`UC1_NAV_LINKS`). Molten: 88 points, 413 links, one network; bots hunt.
-- Lava hurts: the host's spare BlockingVolumes become GamePlay
-  LavaVolumes (an import the build adds; pain and burning come from the
-  class defaults), their box brushes scaled by MainScale over each patch
-  of UC1 lava surfaces (`UC1_LAVA`). UC2 ignores KillZ: set above every
-  floor, it killed no one.
+- Lava (`UC1_LAVA`): see the PhysicsVolume note above. UC2 ignores
+  KillZ: set above every floor, it killed no one.
 - Still open: the sky zone is the host's, the lava's glow and surface
   motion (UC1's FluidSurfaceInfo) are not imported, and dealing the
   chunks to the slots in reverse (`UC1_SLOT_REVERSE=1`, a test aid) put

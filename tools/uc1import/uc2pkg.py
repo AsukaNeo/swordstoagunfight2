@@ -63,7 +63,11 @@ class Package:
     # ── names and references ──
     def name(self, i): return self.names[i]
 
-    def name_index(self, s, flags=0x07040010):
+    # Stock names carry 0x04070010: RF_LoadForClient | RF_LoadForServer |
+    # RF_LoadForEdit (0x70000). The loader makes a name only if it has the
+    # flag for the context it loads in; in the game a name with only
+    # LoadForEdit becomes None (property tags dropped, imports unresolved).
+    def name_index(self, s, flags=0x04070010):
         try: return self.names.index(s)
         except ValueError:
             self.names.append(s); self.name_flags.append(flags)

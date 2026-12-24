@@ -30,6 +30,7 @@ add_executable(${PROJECT_NAME} WIN32
     src/xiso.c                   # Xbox disc image reader
     src/dsound_guard.c           # DirectSound voice service, its list walk checked
     src/prof_sampler.c           # sampling profiler, off unless RECOMP_PROF=1
+    src/script_log.c             # STG_SCRIPT_LOG: UnrealScript calls by name
     ${RECOMP_GEN_SOURCES}
 )
 target_include_directories(${PROJECT_NAME} PRIVATE
