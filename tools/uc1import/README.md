@@ -13,7 +13,7 @@ out of git.
 | `upkg.py <out.bin> <offset>` | Names, imports and exports of one package table |
 | `props119.py` | Tagged properties, UE2 package version 119 / licensee 30 |
 | `linwalk.py <out.bin> [out.pkl]` | Places the map's objects in the stream by matching whole blocks |
-| `uc1level.py <dump out> <map>` | A UC1 map (from the UC1 recomp's dump) as triangles grouped by texture: BSP plus every StaticMeshActor, with vertex light baked from its Light actors |
+| `uc1level.py <dump out> <map>` | A UC1 map (from the UC1 recomp's dump) as triangles grouped by texture: BSP plus every StaticMeshActor, with UC1's baked mesh light, Light actors baked into the BSP |
 | `uc1build.py <game> <host .unr> <dump out> <map> <mod dir> [--offset x,y,z]` | Builds that level into a UC2 map as static meshes, one per texture, in the host's own mesh slots; hides the host's meshes and BSP |
 
 ### Building a UC1 level into a UC2 map (first pass)
@@ -24,9 +24,19 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
 
 - Slots must be actors in an ordinary ZoneInfo: one in the sky zone draws
   with the sky's camera, one in zone 0 not at all.
-- A StaticMeshInstance's colour stream is light **added** to the texture
-  (black in stock maps): white washes the texture out. The build bakes the
-  UC1 lights into it.
+- A StaticMeshInstance's colour stream is the light the texture is
+  **multiplied** by, doubled (black draws black; white washes the texture
+  out). UC1 placed meshes keep the light UC1 baked for them (the dump's
+  `staticmesh_instances.json`, shadows included) at `UC1_BAKED_SCALE` 2;
+  BSP and terrain get the Light actors baked in (no shadows: the dump has
+  no lightmaps).
+- Fighters and pickups are lit from the light list of the BSP leaf they
+  stand in (Model leaves are (zone, first light); the list runs to a None).
+  The UC1 map stands in host leaves whose lights are far off, so spare host
+  Lights move to the UC1 lights and join those leaves' lists
+  (`UC1_PAWN_LIGHTS=0` turns it off).
+- UC1 meshes that neither collide nor block (Molten's hanging banners) are
+  left out of the collision.
 - A section's `_pb` must end with one spare dword after END, as every
   stock one does: D3D's RunPushBuffer copies small buffers into the ring
   but runs big ones (somewhere between 4.6 and 4.9 KB) by jumping to them,

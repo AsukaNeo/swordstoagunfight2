@@ -15,6 +15,7 @@ they and the terrain use are left alone.
 """
 import argparse
 import json
+import math
 import os
 import shutil
 import struct
@@ -246,6 +247,8 @@ def build(game, host, dump, m1, out, offset=None):
             # the UC1 winding: collision is one-sided the other way from
             # drawing, and with the drawn winding pawns fell through floors
             ctris = [(a, c, b) for a, b, c in tris] if os.environ.get('UC1_FLIP', '1') == '1' else tris
+            # (banners: UC1 meshes that neither collide nor block)
+            ctris = [t for t in ctris if not any(len(verts[i]) > 4 for i in t)]
             e['data'] = uc2mesh.set_collision(e['data'], o, uc2mesh.collision(lverts, ctris))
         vs, cs, as_, uv = uc2mesh.streams(lverts, c, ext)
         n = len(lverts)
@@ -328,6 +331,9 @@ def build(game, host, dump, m1, out, offset=None):
         # so lava hurts by volumes instead
         if os.environ.get('UC1_LAVA', '1') == '1':
             lava_volumes(p, chunks, offset)
+    # pawns and pickups are lit by the lights of the BSP leaf they stand in
+    if os.environ.get('UC1_PAWN_LIGHTS', '1') == '1':
+        pawn_lights(p, dump, m1, chunks, offset)
     # its player starts go to the UC1 map's
     starts = [a for a in json.load(open(os.path.join(dump, 'level', m1, 'actors.json')))
               if a['cls'] == 'PlayerStart']
@@ -477,6 +483,88 @@ def bsp_leaves(p, pts):
                 break
             k = child
     return out
+
+
+LIGHT_EFFECTS = ('LE_None', 'LE_TorchWaver', 'LE_FireWaver', 'LE_WateryShimmer', 'LE_Searchlight',
+                 'LE_SlowWave', 'LE_FastWave', 'LE_CloudCast', 'LE_StaticSpot', 'LE_Shock',
+                 'LE_Disco', 'LE_Warp', 'LE_Spotlight', 'LE_NonIncidence', 'LE_Shell',
+                 'LE_OmniBumpMap', 'LE_Interference', 'LE_Cylinder', 'LE_Rotor', 'LE_Negative',
+                 'LE_Sunlight', 'LE_QuadraticNonIncidence')
+
+
+def pawn_lights(p, dump, m1, chunks, offset):
+    """Moving actors (pawns, weapons, pickups) take their light from the list
+    of lights on the BSP leaf they are in (Model: leaves are (zone, first
+    light), the lights list runs to a None). The UC1 map stands in host
+    leaves whose lights are far off, so pawns there were unlit: Lilith's
+    unlit skin drew as spikes. Spare host Light actors go to the UC1 lights'
+    spots, colours and radii, and join the lists of the leaves the UC1 map
+    is in."""
+    lights = [a for a in json.load(open(os.path.join(dump, 'level', m1, 'actors.json')))
+              if a['cls'] == 'Light' and a.get('Location')]
+    host = [i + 1 for i, e in enumerate(p.exports) if p.class_of(e) == 'Light']
+    host.sort(key=lambda i: 'bDirectional' in [p.names[t.name] for t in uc2props.read(p, p.exports[i - 1]['data'])[1]
+                                              if hasattr(t, 'name') and isinstance(t.name, int)])
+    scale = float(os.environ.get('UC1_PAWN_LIGHT', '1.0'))
+    used = []
+    for a, i in zip(lights, host):
+        e = p.exports[i - 1]
+        f, t, r = uc2props.read(p, e['data'])
+        l = a['Location']
+        set_tag(p, t, 'Location', 10, struct.pack('<3f', l['X'] + offset[0], l['Y'] + offset[1],
+                                                l['Z'] + offset[2]), 'Vector')
+        set_tag(p, t, 'LightBrightness', 4, struct.pack('<f', a.get('LightBrightness', 64) * scale))
+        set_tag(p, t, 'LightHue', 1, bytes([int(a.get('LightHue', 0)) & 255]))
+        set_tag(p, t, 'LightSaturation', 1, bytes([int(a.get('LightSaturation', 255)) & 255]))
+        set_tag(p, t, 'LightRadius', 4, struct.pack('<f', a.get('LightRadius', 64)))
+        fx = a.get('LightEffect', 'LE_None')
+        set_tag(p, t, 'LightEffect', 1, bytes([LIGHT_EFFECTS.index(fx) if fx in LIGHT_EFFECTS else 0]))
+        drop_tags(p, t, ('bDirectional', 'LightCone'))
+        e['data'] = uc2props.write(f, t, r)
+        used.append(i)
+    # the leaves the UC1 map stands in: its lights, starts and a spread of
+    # its corners (a little inward along the normal, so off the surface)
+    pts = [(l['Location']['X'] + offset[0], l['Location']['Y'] + offset[1],
+            l['Location']['Z'] + offset[2]) for l in lights]
+    for tex, verts, tris in chunks:
+        for v in verts[::25]:
+            n = v[2]
+            m = math.sqrt(sum(x * x for x in n)) or 1.0
+            pts.append(tuple(v[0][k] + offset[k] + 32 * n[k] / m for k in range(3)))
+    targets = sorted({lf for _, lf in bsp_leaves(p, pts) if lf >= 0})
+    model = max((e for e in p.exports if p.class_of(e) == 'Model'), key=lambda e: len(e['data']))
+    d = bytearray(model['data'])
+    f, t, r = uc2props.read(p, bytes(d), 0)
+    q = len(d) - len(r) + 40
+    q += 4 + 12 * struct.unpack_from('<I', d, q)[0]           # vectors
+    q += 4 + 12 * struct.unpack_from('<I', d, q)[0]           # points
+    q += 4 + 82 * struct.unpack_from('<I', d, q)[0]           # nodes
+    q += 4 + 52 * struct.unpack_from('<I', d, q)[0]           # surfs
+    q += 4 + 8 * struct.unpack_from('<I', d, q)[0]            # verts
+    q += 4                                                    # shared sides
+    q += 4 + 4 * struct.unpack_from('<I', d, q)[0]            # zones
+    q += 4                                                    # polys
+    q += 4 + 24 * struct.unpack_from('<I', d, q)[0]           # bounds
+    q += 4 + 4 * struct.unpack_from('<I', d, q)[0]            # leaf hulls
+    nl = struct.unpack_from('<I', d, q)[0]
+    lq = q + 4
+    q += 4 + 8 * nl
+    nli = struct.unpack_from('<I', d, q)[0]
+    lst = list(struct.unpack_from('<%di' % nli, d, q + 4))
+    end = q + 4 + 4 * nli
+    for lf in targets:
+        zone, first = struct.unpack_from('<2i', d, lq + 8 * lf)
+        old = []
+        j = first
+        while 0 <= j < len(lst) and lst[j] != 0:
+            old.append(lst[j])
+            j += 1
+        struct.pack_into('<i', d, lq + 8 * lf + 4, len(lst))
+        lst += old + used + [0]
+    d[q:end] = struct.pack('<I%di' % len(lst), len(lst), *lst)
+    model['data'] = bytes(d)
+    print('pawn lights: %d host lights moved to the UC1 lights, in %d leaves %s' % (
+        len(used), len(targets), targets[:12]))
 
 
 # UC2 pickups (no weapon pickups: weapons come from the armory) and the UC1
@@ -852,7 +940,7 @@ def to_local(p, tags, loc, verts, offset):
     rot = uc1level.rotation({'Pitch': pitch, 'Yaw': yaw, 'Roll': roll})
     sc = [ds * x for x in d3]
     out = []
-    for pos, uv, nrm in verts:
+    for pos, uv, nrm in (v[:3] for v in verts):
         w = [pos[k] + offset[k] - loc[k] for k in range(3)]
         lp = tuple(sum(w[j] * rot[i][j] for j in range(3)) / sc[i] + pp[i] for i in range(3))
         ln = tuple(sum(nrm[j] * rot[i][j] for j in range(3)) * sc[i] for i in range(3))

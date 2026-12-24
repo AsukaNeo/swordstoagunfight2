@@ -80,8 +80,9 @@ class Level:
             out.append(tuple(range(len(verts), len(verts) + 3)))
             verts.extend(t)
 
-    def obj_groups(self, path):
-        """{group: [(pos, uv, normal) * 3]} of an OBJ, V as the game reads it."""
+    def obj_groups(self, path, index=False):
+        """{group: [(pos, uv, normal) * 3]} of an OBJ, V as the game reads it;
+        with index, each corner also carries its OBJ vertex number (from 0)."""
         vs, vts, vns, groups, cur = [], [], [], {}, None
         for line in open(path):
             k = line.split()
@@ -101,7 +102,8 @@ class Level:
                     p = (c.split('/') + ['', ''])[:3]
                     face.append((vs[int(p[0]) - 1],
                                  vts[int(p[1]) - 1] if p[1] else (0.0, 0.0),
-                                 vns[int(p[2]) - 1] if p[2] else None))
+                                 vns[int(p[2]) - 1] if p[2] else None)
+                                + ((int(p[0]) - 1,) if index else ()))
                 for i in range(1, len(face) - 1):
                     cur.append(fix_normals((face[0], face[i], face[i + 1])))
         return groups
@@ -186,6 +188,15 @@ class Level:
         acts = json.load(open(os.path.join(self.out, 'level', self.m, 'actors.json')))
         self.lights = [a for a in acts if a.get('LightType') not in (None, 'LT_None')
                        and a.get('Location')]
+        # UC1's own light for each placed mesh: the StaticMeshInstance colour
+        # stream it baked (with shadows), one RGBA per OBJ vertex
+        baked = {}
+        if os.environ.get('UC1_BAKED', '1') == '1':
+            import numpy as np
+            fn = os.path.join(self.out, 'staticmesh_instances.json')
+            for r in (json.load(open(fn)) if os.path.exists(fn) else []):
+                if r.get('colors') and not r.get('all_black'):
+                    baked[r['actor']] = np.load(os.path.join(self.out, r['colors']))
         for a in acts:
             if a['cls'] != 'StaticMeshActor' or a.get('bHidden') or not a.get('StaticMesh'):
                 continue
@@ -193,7 +204,13 @@ class Level:
             if not sm or not sm.get('obj'):
                 self.missing[a['StaticMesh']] = self.missing.get(a['StaticMesh'], 0) + 1
                 continue
-            g = self.obj_groups(os.path.join(self.out, sm['obj']))
+            g = self.obj_groups(os.path.join(self.out, sm['obj']), index=True)
+            cols = baked.get(a.get('name'))
+            # banners and the like neither block nor collide in UC1: their
+            # corners carry a fifth field, True, and collision leaves them out
+            solid = a.get('bCollideActors', True) is not False and a.get('bBlockActors', True) is not False
+            if cols is not None and len(cols) != sm.get('vertices'):
+                cols = None
             rot = rotation(a.get('Rotation') or {})
             s = a.get('DrawScale', 1.0) or 1.0
             sc = tuple(s * x for x in vec(a.get('DrawScale3D'), 1.0))
@@ -206,7 +223,10 @@ class Level:
                 w = tuple(loc[j] + sum(p[i] * rot[i][j] for i in range(3)) for j in range(3))
                 n = [v[2][i] / (sc[i] or 1) for i in range(3)]
                 wn = tuple(sum(n[i] * rot[i][j] for i in range(3)) for j in range(3))
-                return (w, v[1], wn)
+                c = None if cols is None else tuple(x / 255.0 for x in cols[v[3]][:3])
+                if c is None and solid:
+                    return (w, v[1], wn)
+                return (w, v[1], wn, c) + (() if solid else (True,))
 
             for gi, tris in g.items():
                 i = int(gi.replace('section', ''))
@@ -251,7 +271,7 @@ class Level:
                     cv, ct, index = [], [], {}
                 tri = []
                 for i in t:
-                    p, uv, n = verts[i]
+                    p, uv, n = verts[i][:3]
                     key = (tuple(round(x, 2) for x in p), tuple(round(x, 5) for x in uv),
                            tuple(round(x, 3) for x in n)) if DEDUPE else (len(cv),)
                     if key not in index:
@@ -319,6 +339,9 @@ def bake_light(lv, verts, scale=1.0):
     N = np.array([v[2] for v in verts], np.float32)
     N /= np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-6)
     acc = np.full((len(verts), 3), float(os.environ.get('UC1_AMBIENT', '0.12')), np.float32)
+    # corners with UC1's baked light keep it (times UC1_BAKED_SCALE); the
+    # rest (BSP, terrain) get the Light actors below
+    has = np.array([len(v) > 3 and v[3] is not None for v in verts])
     for a in lv.lights:
         L = np.array(vec(a['Location']), np.float32)
         r = 25.0 * (a.get('LightRadius', 0) + 1)
@@ -328,6 +351,10 @@ def bake_light(lv, verts, scale=1.0):
         acc += f[:, None] * np.array(light_colour(a.get('LightHue', 0),
                                                    a.get('LightSaturation', 255),
                                                    a.get('LightBrightness', 64)), np.float32)
+    if has.any():
+        bs = float(os.environ.get('UC1_BAKED_SCALE', '2.0'))
+        acc[has] = np.array([v[3] for v in verts if len(v) > 3 and v[3] is not None],
+                            np.float32) * bs / scale
     c = np.clip(acc * scale * 255, 0, 255).astype(np.uint8)
     out = np.full((len(verts), 4), 255, np.uint8)
     out[:, 0], out[:, 1], out[:, 2] = c[:, 2], c[:, 1], c[:, 0]
@@ -359,7 +386,7 @@ def fix_normals(t):
     u = [b[i] - a[i] for i in range(3)]
     w = [c[i] - a[i] for i in range(3)]
     n = (u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0])
-    return tuple((v[0], v[1], v[2] if v[2] is not None else n) for v in t)
+    return tuple((v[0], v[1], v[2] if v[2] is not None else n) + tuple(v[3:]) for v in t)
 
 
 def load(out, m):

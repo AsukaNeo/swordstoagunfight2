@@ -141,7 +141,7 @@ def pack_normal(n):
 
 def streams(verts, c, e):
     vs = bytearray()
-    for p, uv, n in verts:
+    for p, uv, n in (v[:3] for v in verts):
         q = [max(-32767, min(32767, int(round((p[i] - c[i]) / e[i] * 32767)))) for i in range(3)]
         vs += struct.pack('<3hI', *q, pack_normal(n))
     white = b'\xff' * 4 * len(verts)
