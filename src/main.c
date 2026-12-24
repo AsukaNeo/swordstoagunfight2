@@ -171,6 +171,12 @@ static void stg_default_env(void)
          * frames every 30 s to at most 1 in 150 s, at 56-59 fps
          * (2026-12-22). */
         { "RECOMP_VIS_SYNC",        "1" },
+        /* The window shows the previous frame while this one is read back,
+         * instead of waiting on the GPU at every flip: 8.4 ms frames against
+         * 12.9 in DM-Molten-in-Acid-Rain at 240 Hz, and steadier at 60 (sd
+         * 0.85 against 1.39 ms, no more flicker, 12 fighters). One frame of
+         * latency. Frame dumps (RECOMP_FB_DUMP_FLIPS) want it off. */
+        { "RECOMP_ASYNC_FLIP",      "1" },
         /* D3D draws prebuilt index lists by JUMPing out of the ring and back.
          * The walk used to stop at each such JUMP and lose the list and the
          * rest of the segment after it, state included: shadow maps drawn as
