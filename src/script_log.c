@@ -1,5 +1,6 @@
 /**
- * Script call log: STG_SCRIPT_LOG=<file>[,<filter>[,<filter>...]]
+ * Script call hooks: the call log (STG_SCRIPT_LOG=<file>[,<filter>...])
+ * and unlock all (STG_UNLOCK_ALL, on by default).
  *
  * Writes each UnrealScript function call the interpreter makes by name
  * (virtual calls, opcode 0x1B: an FName follows the opcode) or by object
@@ -19,6 +20,13 @@
  * GNames (0x00440560 in a match) is found by scanning .data for a TArray
  * whose entry 0 is "None"; entry text at +0xC. Natives register during
  * startup, so the hooks start once 0x1B and 0x1C are filled in.
+ *
+ * Unlock all (on unless STG_UNLOCK_ALL=0): the same hooks answer true for
+ * the profile's availability checks (PlayerProfile.IsCharacterAvailable,
+ * IsVariantAvailable, IsMutatorAvailable, IsMapAvailable,
+ * UC2Arena_Character.VariantAvailable), so every fighter, costume, mutator
+ * and map can be picked. Nothing is saved to the profile. A native's
+ * result pointer is its second argument ([esp+8]); a bool is a 32-bit 1.
  */
 
 #include <stdio.h>
@@ -37,7 +45,14 @@ recomp_func_t recomp_lookup(uint32_t xbox_va);
 #define DATA_LO       0x003FF8A0u
 #define DATA_HI       0x0046D9A0u
 
-static int s_on = -1;
+static int s_on = -1, s_unlock;
+static const char *const s_unlock_fn[] = {
+    "IsCharacterAvailable", "IsVariantAvailable", "IsMutatorAvailable",
+    "IsMapAvailable", "VariantAvailable", "IsMaplistAvailable",
+};
+#define N_UNLOCK (sizeof s_unlock_fn / sizeof s_unlock_fn[0])
+static uint32_t s_unlock_name[N_UNLOCK];   /* FName index + 1 */
+static int s_unlock_ready;
 static FILE *s_log;
 static char s_filter[16][48];
 static int s_nfilter;
@@ -77,12 +92,12 @@ static uint32_t find_gnames(void)
                 if (num > bestn && num < 1000000 && max >= num) best = a, bestn = num, besto = off;
         }
     }
-    if (best) {
-        s_text = besto;
-        fprintf(s_log, "# GNames %08X (%u names, text at +%u)\n", best, bestn, besto);
-    } else
-        fprintf(s_log, "# GNames not found\n");
-    fflush(s_log);
+    if (best) s_text = besto;
+    if (s_log) {
+        if (best) fprintf(s_log, "# GNames %08X (%u names, text at +%u)\n", best, bestn, besto);
+        else fprintf(s_log, "# GNames not found\n");
+        fflush(s_log);
+    }
     return best;
 }
 
@@ -132,22 +147,66 @@ static void log_call(uint32_t self, const char *fn)
     fflush(s_log);
 }
 
+/* The FName indices of the availability checks: looked up again whenever
+ * GNames has grown (the menu's packages load after the hooks start). */
+static uint32_t s_unlock_scanned, s_unlock_missing = 0xFFFFFFFFu;
+static void unlock_names(void)
+{
+    uint32_t i, num, k, missing = 0;
+    char buf[64];
+    if (!s_gnames) return;
+    num = MEM32(s_gnames + 4);
+    if (num == s_unlock_scanned) return;
+    for (i = s_unlock_scanned; i < num; i++)
+        for (k = 0; k < N_UNLOCK; k++)
+            if (!s_unlock_name[k] && !strcmp(name_of(i, buf, sizeof buf), s_unlock_fn[k]))
+                s_unlock_name[k] = i + 1;
+    s_unlock_scanned = num;
+    for (k = 0; k < N_UNLOCK; k++) missing += !s_unlock_name[k];
+    if (!missing) s_unlock_ready = 1;
+    if (s_log && missing != s_unlock_missing) {
+        s_unlock_missing = missing;
+        fprintf(s_log, "# unlock names scanned to %u, %u of %u found\n", num,
+                (unsigned)(N_UNLOCK - missing), (unsigned)N_UNLOCK);
+        fflush(s_log);
+    }
+}
+
+static int is_unlock(uint32_t name)
+{
+    uint32_t k;
+    for (k = 0; k < N_UNLOCK; k++)
+        if (s_unlock_name[k] == name + 1) return 1;
+    return 0;
+}
+
+static void call_native(recomp_func_t fn, uint32_t name)
+{
+    uint32_t result = MEM32(g_esp + 8);
+    fn();
+    if (s_unlock && is_unlock(name) && ok_ptr(result))
+        MEM32(result) = 1;
+}
+
 static void hook_virtual(void)
 {
-    uint32_t stack = MEM32(g_esp + 4), code = MEM32(stack + 0xC);
+    uint32_t stack = MEM32(g_esp + 4), code = MEM32(stack + 0xC), name = MEM32(code);
     char fn[64];
     if (!s_gnames) s_gnames = find_gnames();
-    log_call(g_ecx, name_of(MEM32(code), fn, sizeof fn));
-    s_virt_fn();
+    if (s_unlock && !s_unlock_ready) unlock_names();
+    if (s_log) log_call(g_ecx, name_of(name, fn, sizeof fn));
+    call_native(s_virt_fn, name);
 }
 
 static void hook_final(void)
 {
-    uint32_t stack = MEM32(g_esp + 4), code = MEM32(stack + 0xC);
+    uint32_t stack = MEM32(g_esp + 4), code = MEM32(stack + 0xC), f = MEM32(code);
+    uint32_t name = ok_ptr(f) ? MEM32(f + 0x24) : 0xFFFFFFFFu;
     char fn[64];
     if (!s_gnames) s_gnames = find_gnames();
-    log_call(g_ecx, obj_name(MEM32(code), fn, sizeof fn));
-    s_final_fn();
+    if (s_unlock && !s_unlock_ready) unlock_names();
+    if (s_log) log_call(g_ecx, obj_name(f, fn, sizeof fn));
+    call_native(s_final_fn, name);
 }
 
 /* From recomp_lookup_manual: the hook for this target, if it is one. */
@@ -170,9 +229,11 @@ recomp_func_t stg_script_log_lookup(uint32_t va)
                 }
             }
             s_log = fopen(path, "w");
-            s_on = s_log != NULL;
             s_t0 = GetTickCount();
         }
+        v = getenv("STG_UNLOCK_ALL");
+        s_unlock = !(v && *v == '0');
+        s_on = s_log != NULL || s_unlock;
     }
     if (!s_on) return 0;
     if (!s_virt) {
@@ -184,8 +245,10 @@ recomp_func_t stg_script_log_lookup(uint32_t va)
         }
         s_virt_fn = recomp_lookup(s_virt);
         s_final_fn = recomp_lookup(s_final);
-        fprintf(s_log, "# virtual %08X final %08X\n", s_virt, s_final);
-        fflush(s_log);
+        if (s_log) {
+            fprintf(s_log, "# virtual %08X final %08X\n", s_virt, s_final);
+            fflush(s_log);
+        }
         if (!s_virt_fn || !s_final_fn) { s_on = 0; return 0; }
     }
     if (va == s_virt) return hook_virtual;
