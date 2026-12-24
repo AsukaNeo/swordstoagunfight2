@@ -16,7 +16,8 @@ what the GPU draws lives beside the map in XboxTextures:
                  common puts the data right after the header, else it is at
                  the offset in the data block. The buffer is BEGIN(prim),
                  index pairs (NV2A 0x1800, 2047 dwords a block), one 32-bit
-                 index (0x1808) for an odd count, END.
+                 index (0x1808) for an odd count, END, then one spare
+                 dword that D3D overwrites with its JUMP back.
 
 Neither file needs repacking: new data goes at the end of the data block
 and the header is repointed.
@@ -163,6 +164,11 @@ def pushbuffer(tris):
     if len(idx) % 2:
         out += struct.pack('<II', 0x00041808, idx[-1])
     out += struct.pack('<II', 0x000417FC, 0)
+    # a spare last dword, as in every stock buffer: D3D's RunPushBuffer
+    # writes its JUMP back to the ring over the buffer's last dword. Without
+    # it the JUMP replaced END's parameter, the draw never ended and every
+    # buffer D3D ran by jumping (the big ones) drew nothing.
+    out += struct.pack('<I', 0)
     return bytes(out)
 
 

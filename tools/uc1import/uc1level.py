@@ -126,7 +126,7 @@ class Level:
             # default 2: the full grid's triangles fill the game's command
             # ring with the rest of a level)
             w = int(round(len(vs_) ** 0.5))
-            step = int(os.environ.get('UC1_TERRAIN_STEP', '4'))
+            step = int(os.environ.get('UC1_TERRAIN_STEP', '1'))
             at = lambda x, y: vs_[min(y, w - 1) * w + min(x, w - 1)]
             for y in range(0, w - 1, step):
                 for x in range(0, w - 1, step):

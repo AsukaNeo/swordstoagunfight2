@@ -27,10 +27,17 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
 - A StaticMeshInstance's colour stream is light **added** to the texture
   (black in stock maps): white washes the texture out. The build bakes the
   UC1 lights into it.
-- The game's command ring fills at about 45,000 triangles drawn as plain
-  lists (1 s fence stalls, HUD gone): stock meshes are strips.
-- Corners shared between triangles draw wrongly in the game, cause not yet
-  found, so each triangle keeps its own vertices (`UC1_DEDUPE=1` to try).
+- A section's `_pb` must end with one spare dword after END, as every
+  stock one does: D3D's RunPushBuffer copies small buffers into the ring
+  but runs big ones (somewhere between 4.6 and 4.9 KB) by jumping to them,
+  and writes its JUMP back over the buffer's **last dword**. Without the
+  spare dword the JUMP replaced END's parameter and every big chunk drew
+  nothing. That was the "triangle budget" seen earlier: more triangles
+  only meant more big buffers. Molten with full terrain (about 51,000
+  triangles) now draws at 60 fps.
+- Corners shared between triangles drew wrongly in the game, before the
+  pushbuffer fix above (not retested since), so each triangle keeps its
+  own vertices (`UC1_DEDUPE=1` to try).
 - Collision (on; `UC1_COLLIDE=0` turns it off): each chunk gets its own
   box tree and triangles (uc2mesh.collision; layout in its comments), the
   host's other meshes get none, its terrain stops blocking (moving a
@@ -44,12 +51,18 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   opening node 0). Node layout: 82 bytes, children as doubled i16s at 31,
   zones at 51/52 and 69/70, leaves as i16s at 72/74.
 - UC1 player starts go 40 units up: UC2's pawns are taller.
-- Drawing is whole only where the UC1 level overlaps the host's old play
-  space. Elsewhere the camera's leaf is -1 and floors and the lower half of
-  the view go missing. The real fix is a BSP of the UC1 level's own, whose
-  leaves cover it.
+- Place the level in the host's open air (Molten: `--offset
+  7066,-2642,2132` in Acid Rain, all in leaf 51 of zone 1). Each chunk's
+  actor moves to its chunk's middle (`UC1_SLOT_MOVE`) and gets that spot's
+  zone and leaf (`UC1_SLOT_LEAF`); the level is cut into cubes so the
+  chunks fit the slots (`UC1_CELL`). Chunk actors block the camera
+  (bBlockCamera, bWorldGeometry).
+- UC1 terrain comes from the dump's `terrain0.obj` (`UC1_TERRAIN_STEP`
+  thins the grid; default 1, full).
 - Still open: bots use the host's paths (they wander off and die), pickups
-  are the host's, the sky zone is the host's.
+  are the host's, the sky zone is the host's, KillZ has no effect, the
+  lava is not imported, and dealing the chunks to the slots in reverse
+  (`UC1_SLOT_REVERSE=1`, a test aid) put wrong textures on some.
 
 ## How a `.lin` works
 

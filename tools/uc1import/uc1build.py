@@ -29,7 +29,7 @@ SKY = ('SKY_', 'NK_Remnant_Sky')
 # The UC1 level collides and the host's own collision goes (UC1_COLLIDE=0:
 # the host's collision stays and the UC1 level has none).
 COLLIDE = os.environ.get('UC1_COLLIDE', '1') == '1'
-EMPTY_PB = struct.pack('<IIII', 0x000417FC, 5, 0x000417FC, 0)
+EMPTY_PB = struct.pack('<IIIII', 0x000417FC, 5, 0x000417FC, 0, 0)   # + D3D's JUMP-back dword
 
 
 def refs(p, data, seen, depth=3):
@@ -142,6 +142,9 @@ def build(game, host, dump, m1, out, offset=None):
             chunks = lv.chunks(max_tris, cell=cell)
         print('%d chunks in %d slots (cubes of %s)' % (len(chunks), len(slots), cell))
         chunks.sort(key=lambda c: -len(c[2]))
+        if os.environ.get('UC1_SLOT_REVERSE') == '1':
+            # test aid: the same slots, chunks dealt to them the other way
+            slots[:len(chunks)] = slots[:len(chunks)][::-1]
     assert len(slots) >= len(chunks), '%d chunks, %d slots' % (len(chunks), len(slots))
     # a mesh that will draw nothing, for the extra actors of a slot
     spare = next(i for i, n in meshes if i not in sky and i not in
@@ -225,6 +228,10 @@ def build(game, host, dump, m1, out, offset=None):
         f, t, r = uc2props.read(p, e['data'], 0)
         o = len(e['data']) - len(r)
         e['data'], (lo, hi, c, ext, rad), _ = uc2mesh.patch_body(e['data'], o, lverts, tris)
+        print('chunk %s: %d tris, %s, at %s, box %s..%s' % (
+            mesh, len(tris), tex, ','.join('%.0f' % x for x in loc),
+            ','.join('%.0f' % (lo[k] + loc[k]) for k in range(3)),
+            ','.join('%.0f' % (hi[k] + loc[k]) for k in range(3))))
         if COLLIDE:
             # its own triangles (in the mesh's space, like the drawing)
             e['data'] = uc2mesh.set_collision(e['data'], o, uc2mesh.collision(lverts, tris))
