@@ -54,7 +54,11 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   Engine.fell), sized from the brush's bounding box by DrawScale3D, with
   the state frame's class refs set to the new class. UC2's own LavaVolume
   is a UT2003 leftover that sinks the camera like water. It hurts
-  (`UC1_LAVA_DPS`, 60 a second).
+  (`UC1_LAVA_DPS`, 60 a second) up to 20 units above the surface
+  (`UC1_LAVA_ABOVE`; 90 reached a bridge's deck).
+- Chunk actors don't set bWorldGeometry (`UC1_WORLD_GEOMETRY=1` does): no
+  stock UC2 map sets it, and with it Lauren blew up into spikes in
+  Molten's portcullis room (4 frames of 8; none in 32 without).
 - **Names the build adds need the flags 0x04070010** (load for client,
   server and editor), as every stock name has. The loader makes a name
   only if it carries the flag for its context, so in the game a name with

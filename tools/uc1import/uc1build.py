@@ -308,10 +308,15 @@ def build(game, host, dump, m1, out, offset=None):
                 if a is group[0] and COLLIDE:
                     # (bBlockCamera: else the camera behind the pawn goes
                     # through walls and shows the level from outside, all
-                    # faces turned away)
-                    for flag in ('bCollideActors', 'bBlockActors', 'bBlockPlayers',
-                                 'bBlockZeroExtentTraces', 'bBlockNonZeroExtentTraces',
-                                 'bBlockCamera', 'bWorldGeometry'):
+                    # faces turned away). Not bWorldGeometry: no stock UC2
+                    # map sets it, and it took effect only once added names
+                    # loaded; with it Lauren blew up into spikes again in
+                    # the portcullis room).
+                    flags = ('bCollideActors', 'bBlockActors', 'bBlockPlayers',
+                             'bBlockZeroExtentTraces', 'bBlockNonZeroExtentTraces', 'bBlockCamera')
+                    if os.environ.get('UC1_WORLD_GEOMETRY') == '1':
+                        flags += ('bWorldGeometry',)
+                    for flag in flags:
                         set_tag(p, ta, flag, 3, True)
                     a['data'] = uc2props.write(fa, ta, ra)
                 continue
@@ -701,7 +706,7 @@ def lava_volumes(p, chunks, offset):
     PhysicsVolumes like the stock pain volumes (UC1_LAVA_CLASS and
     UC1_LAVA_DAMAGE pick others), their box brushes scaled (DrawScale3D)
     over each patch of the UC1 level's lava surfaces, from a little under
-    them to a pawn's height above."""
+    them to 20 units above (UC1_LAVA_ABOVE)."""
     boxes = []
     for tex, verts, tris in chunks:
         if not any(k in tex.split('.')[-1] for k in LAVA):
@@ -735,7 +740,9 @@ def lava_volumes(p, chunks, offset):
     dtype = import_class(p, dt[0], dt[1]) if dt[0] else None
     dps = float(os.environ.get('UC1_LAVA_DPS', '60'))
     below = float(os.environ.get('UC1_LAVA_BELOW', '300'))
-    above = float(os.environ.get('UC1_LAVA_ABOVE', '90'))
+    # how far above the lava's surface the pain reaches: 90 took in the
+    # bridge over the lava by the side rooms (deck 33 above it)
+    above = float(os.environ.get('UC1_LAVA_ABOVE', '20'))
     n = 0
     for b, e in zip(sorted(boxes, key=lambda b: -(b[3] - b[0]) * (b[4] - b[1])), vols):
         f, t, r = uc2props.read(p, e['data'])
