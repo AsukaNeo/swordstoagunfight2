@@ -59,8 +59,17 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   (bBlockCamera, bWorldGeometry).
 - UC1 terrain comes from the dump's `terrain0.obj` (`UC1_TERRAIN_STEP`
   thins the grid; default 1, full).
-- Still open: bots use the host's paths (they wander off and die), pickups
-  are the host's, the sky zone is the host's, KillZ has no effect, the
+- UC1 BSP surfaces that are invisible zone portals (PF_Invisible,
+  PF_Portal) are left out: kept, they drew as black panels and walled
+  players in.
+- Pickups: the host's (UC2 has no weapon pickups) go to the UC1 map's
+  pickup spots by kind (`UC1_PICKUPS`); ammo takes the weapon bases.
+- Bots' paths (uc1nav.py, `UC1_NAV`): the host's navigation points move
+  onto the UC1 PathNodes, pickups and starts, and the host's ReachSpecs
+  are rewritten to join every pair a pawn can walk (clear line, floor all
+  the way, not too steep) or drop between, the 4 nearest a point
+  (`UC1_NAV_LINKS`). Molten: 88 points, 413 links, one network; bots hunt.
+- Still open: the sky zone is the host's, KillZ has no effect, the
   lava is not imported, and dealing the chunks to the slots in reverse
   (`UC1_SLOT_REVERSE=1`, a test aid) put wrong textures on some.
 

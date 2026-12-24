@@ -141,10 +141,20 @@ class Level:
         # The dump scales a surface's UVs by its texture's USize/VSize, or by
         # 1 when the material is not a texture (a TexPanner on a procedural
         # liquid): those are in texels, so scale them by the picture's size.
-        sized = {s['material'] for s in json.load(open(os.path.join(
-            self.out, 'level', self.m, 'bsp.json')))['surfs'] if s.get('usize')}
+        surfs = json.load(open(os.path.join(self.out, 'level', self.m, 'bsp.json')))['surfs']
+        sized = {s['material'] for s in surfs if s.get('usize')}
+        # Zone portals and other invisible sheets (PF_Invisible 0x1,
+        # PF_Portal 0x4000000) neither draw nor block in UC1; kept, they drew
+        # as black panels and walled players and bots in. The obj groups by
+        # material, so a material only such surfaces use is left out.
+        hide = {}
+        for s in surfs:
+            inv = bool(s.get('poly_flags', 0) & 0x4000001)
+            hide[s['material']] = hide.get(s['material'], True) and inv
         for mat, tris in self.obj_groups(os.path.join(
                 self.out, 'level', self.m, 'bsp.obj')).items():
+            if hide.get(mat):
+                continue
             tex = self.texture(mat)
             if tex and mat not in sized:
                 us, vs = self.texs[tex]['usize'], self.texs[tex]['vsize']

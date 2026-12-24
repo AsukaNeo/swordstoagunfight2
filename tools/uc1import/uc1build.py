@@ -20,6 +20,7 @@ import shutil
 import struct
 
 import uc1level
+import uc1nav
 import uc2mesh
 import uc2props
 import uc2tex
@@ -348,6 +349,11 @@ def build(game, host, dump, m1, out, offset=None):
             a['data'] = uc2props.write(f, t, r)
             k += 1
     print('%d player starts moved' % k)
+    if os.environ.get('UC1_PICKUPS', '1') == '1':
+        move_pickups(p, dump, m1, offset)
+    if os.environ.get('UC1_NAV', '1') == '1':
+        uc1nav.build(p, dump, m1, chunks, offset, set_tag,
+                     float(os.environ.get('UC1_START_LIFT', '40')) if COLLIDE else 0.0)
     # its terrain: every quad a hole
     for e in p.exports:
         if p.class_of(e) == 'TerrainInfo' and os.environ.get('UC1_KEEP_TERRAIN') != '1':
@@ -462,6 +468,65 @@ def bsp_leaves(p, pts):
                 break
             k = child
     return out
+
+
+# UC2 pickups (no weapon pickups: weapons come from the armory) and the UC1
+# actors whose spots suit each, best first. A UC1 weapon base becomes ammo
+# for its weapon's kind.
+PICKUP_SPOTS = {
+    'UCPickup_PowerUp_UDamage': ('UDamagePack',),
+    'UCPickup_Health_Super': ('SuperHealthPack',),
+    'UCPickup_Adrenaline_Super': ('UDamagePack', 'SuperHealthPack', 'AdrenalinePickup'),
+    'UCPickup_Health_Medium': ('MiniHealthPack', 'xWeaponBase'),
+    'UCPickup_Health_Small': ('MiniHealthPack', 'AdrenalinePickup'),
+    'UCPickup_Adrenaline_Small': ('AdrenalinePickup',),
+    'UCPickup_Ammo_Energy_Small': ('LinkGunPickup', 'ShockRiflePickup', 'LinkAmmoPickup',
+                                   'ShockAmmoPickup'),
+    'UCPickup_Ammo_Explosive_Small': ('RocketLauncherPickup', 'FlakCannonPickup', 'MinigunPickup',
+                                      'RocketAmmoPickup', 'FlakAmmoPickup', 'MinigunAmmoPickup',
+                                      'AssaultAmmoPickup'),
+}
+
+
+def move_pickups(p, dump, m1, offset):
+    """The host's pickups to the UC1 map's pickup spots, by kind; the rest
+    of the UC1 spots then take what is left; pickups with no spot go far
+    below, out of play."""
+    acts = json.load(open(os.path.join(dump, 'level', m1, 'actors.json')))
+    kinds = {c for v in PICKUP_SPOTS.values() for c in v}
+    spots = [a for a in acts if a['cls'] in kinds]
+    # a weapon pickup sits on its base: one spot, not two
+    spots = [a for a in spots if a['cls'] != 'xWeaponBase' or not any(
+        b is not a and b['cls'].endswith('Pickup') and abs(b['Location']['X'] - a['Location']['X']) < 1
+        and abs(b['Location']['Y'] - a['Location']['Y']) < 1 for b in spots)]
+    free = list(spots)
+    order = list(PICKUP_SPOTS)
+    host = sorted((a for a in p.exports if p.class_of(a) in PICKUP_SPOTS),
+                  key=lambda a: order.index(p.class_of(a)))
+    placed, left = [], []
+    for a in host:
+        want = PICKUP_SPOTS[p.class_of(a)]
+        s = next((s for c in want for s in free if s['cls'] == c), None)
+        if s is None:
+            left.append(a)
+            continue
+        free.remove(s)
+        placed.append((a, s['Location']))
+    for a in list(left):
+        if free:
+            placed.append((a, free.pop(0)['Location']))
+            left.remove(a)
+    for a, l in placed:
+        f, t, r = uc2props.read(p, a['data'])
+        set_tag(p, t, 'Location', 10, struct.pack('<3f', l['X'] + offset[0], l['Y'] + offset[1],
+                                                  l['Z'] + offset[2]), 'Vector')
+        a['data'] = uc2props.write(f, t, r)
+    for a in left:
+        f, t, r = uc2props.read(p, a['data'])
+        set_tag(p, t, 'Location', 10, struct.pack('<3f', 0.0, 0.0, -60000.0), 'Vector')
+        a['data'] = uc2props.write(f, t, r)
+    print('%d pickups moved to UC1 spots, %d out of play, %d UC1 spots empty'
+          % (len(placed), len(left), len(free)))
 
 
 def open_host(p, used, sky):
