@@ -22115,10 +22115,10 @@ index 0000000..96cff86
 +}
 diff --git a/src/kernel/vk/nv2a_vk_d3d11.cpp b/src/kernel/vk/nv2a_vk_d3d11.cpp
 new file mode 100644
-index 0000000..3c04ca0
+index 0000000..c7d3349
 --- /dev/null
 +++ b/src/kernel/vk/nv2a_vk_d3d11.cpp
-@@ -0,0 +1,2819 @@
+@@ -0,0 +1,2860 @@
 +/*
 + * nv2a_vk_d3d11.cpp - the Direct3D 11 subset of nv2a_vk_d3d11.h on Vulkan.
 + *
@@ -22461,13 +22461,45 @@ index 0000000..3c04ca0
 +    return data;
 +}
 +
++/* [ps1] Both files are written on a thread of their own. From the frame's
++ * submit they stopped the render thread for 0.5-1 s each time: the driver's
++ * cache data grows past 100 MB (Murakumo: 150 MB), and the list is rewritten
++ * whole, so in play that meets new pipelines -- weapon effects -- every save
++ * was a visible freeze. The submit now only asks; vkGetPipelineCacheData may
++ * run beside the worker builds (the cache is internally synchronised), and a
++ * save cut short at exit leaves only its .tmp. At most every 30 s. */
++static void pipeline_cache_write();
++static std::mutex s_save_lock;
++static std::condition_variable s_save_cv;
++static bool s_save_wanted, s_save_thread;
++
 +static void pipeline_cache_save(bool force)
 +{
 +    if (!s_cache_path[0] || !s_cache_dirty || !G.cache) return;
 +    ULONGLONG now = GetTickCount64();
-+    if (!force && now - s_cache_saved_at < 10000) return;
++    if (!force && now - s_cache_saved_at < 30000) return;
 +    s_cache_saved_at = now;
 +    s_cache_dirty = false;
++    std::lock_guard<std::mutex> lock(s_save_lock);
++    s_save_wanted = true;
++    if (!s_save_thread) {
++        s_save_thread = true;
++        std::thread([] {
++            for (;;) {
++                {
++                    std::unique_lock<std::mutex> wait(s_save_lock);
++                    s_save_cv.wait(wait, [] { return s_save_wanted; });
++                    s_save_wanted = false;
++                }
++                pipeline_cache_write();
++            }
++        }).detach();
++    }
++    s_save_cv.notify_one();
++}
++
++static void pipeline_cache_write()
++{
 +    size_t bytes = 0;
 +    if (vkGetPipelineCacheData(G.device, G.cache, &bytes, nullptr) != VK_SUCCESS || !bytes) return;
 +    std::vector<uint8_t> data(bytes);
@@ -23739,16 +23771,25 @@ index 0000000..3c04ca0
 +    for (const auto &d : descs) { if (d.vs) wanted.insert(d.vs); if (d.gs) wanted.insert(d.gs); if (d.ps) wanted.insert(d.ps); }
 +    uint32_t header[4] = {kListMagic, kListVersion, (uint32_t)sizeof(PipeDesc), 0};
 +    put(header, sizeof header);
++    /* [ps1] Entries are never changed or erased, and a map's elements keep
++     * their place when it grows: copy them outside the lock the render
++     * thread takes for a new module. */
++    std::vector<std::pair<uint64_t, const ModEntry *>> mods;
 +    {
 +        std::lock_guard<std::mutex> lock(s_mod_lock);
 +        for (uint64_t hash : wanted) {
 +            auto found = s_modules.find(hash);
-+            if (found == s_modules.end()) continue;
-+            uint32_t words = (uint32_t)found->second.spirv.size();
-+            put(&hash, 8); put(&found->second.stage, 4); put(&words, 4);
-+            put(found->second.spirv.data(), (size_t)words * 4);
-+            header[3]++;
++            if (found != s_modules.end()) mods.emplace_back(hash, &found->second);
 +        }
++    }
++    size_t total = sizeof header + 4 + descs.size() * sizeof(PipeDesc);
++    for (const auto &m : mods) total += 16 + m.second->spirv.size() * 4;
++    out.reserve(total);
++    for (const auto &m : mods) {
++        uint32_t words = (uint32_t)m.second->spirv.size();
++        put(&m.first, 8); put(&m.second->stage, 4); put(&words, 4);
++        put(m.second->spirv.data(), (size_t)words * 4);
++        header[3]++;
 +    }
 +    std::memcpy(out.data() + 12, &header[3], 4);
 +    uint32_t count = (uint32_t)descs.size();
