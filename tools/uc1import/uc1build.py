@@ -184,6 +184,8 @@ def build(game, host, dump, m1, out, offset=None):
             wl = [min(v[0][k] for v in verts) + offset[k] for k in range(3)]
             wh = [max(v[0][k] for v in verts) + offset[k] for k in range(3)]
             mid = tuple((wl[k] + wh[k]) / 2 for k in range(3))
+            if os.environ.get('UC1_SLOT_AT'):       # test: every actor at one spot
+                mid = tuple(map(float, os.environ['UC1_SLOT_AT'].split(',')))
             if bsp_leaves(p, [mid])[0][1] >= 0:
                 loc = mid
                 moved = True
@@ -254,8 +256,12 @@ def build(game, host, dump, m1, out, offset=None):
                 elif name + '_CS' in uma.res:
                     uma.set(name + '_CS', [n, white])
                 if a is group[0] and COLLIDE:
+                    # (bBlockCamera: else the camera behind the pawn goes
+                    # through walls and shows the level from outside, all
+                    # faces turned away)
                     for flag in ('bCollideActors', 'bBlockActors', 'bBlockPlayers',
-                                 'bBlockZeroExtentTraces', 'bBlockNonZeroExtentTraces'):
+                                 'bBlockZeroExtentTraces', 'bBlockNonZeroExtentTraces',
+                                 'bBlockCamera', 'bWorldGeometry'):
                         set_tag(p, ta, flag, 3, True)
                     a['data'] = uc2props.write(fa, ta, ra)
                 continue

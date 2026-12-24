@@ -68,6 +68,8 @@ class Level:
         if not tex:
             self.missing[mat] = self.missing.get(mat, 0) + len(tris)
             return
+        if tex in os.environ.get('UC1_SKIP', '').split(','):
+            return
         verts, out = self.groups.setdefault(tex, ([], []))
         for t in tris:
             out.append(tuple(range(len(verts), len(verts) + 3)))
@@ -98,6 +100,42 @@ class Level:
                 for i in range(1, len(face) - 1):
                     cur.append(fix_normals((face[0], face[i], face[i + 1])))
         return groups
+
+    def terrain(self):
+        """Terrain meshes (the dump's terrain{k}.obj, world space) with
+        their first layer's texture. UE2 maps a layer by world X/Y, one
+        repeat per UScale x the texture's size in units."""
+        path = os.path.join(self.out, 'level', self.m, 'terrain.json')
+        if not os.path.exists(path):
+            return
+        for tr in json.load(open(path)):
+            if not tr.get('obj'):
+                print('terrain %s: no mesh in the dump' % tr.get('name'))
+                continue
+            layer = next((l for l in tr['Layers'] if l.get('Texture')), None)
+            tex = self.texture(layer['Texture']) if layer else None
+            if not tex:
+                continue
+            us = (layer.get('UScale') or 1.0) * self.texs[tex]['usize']
+            vs = (layer.get('VScale') or 1.0) * self.texs[tex]['vsize']
+            vs_, tris = [], []
+            for line in open(os.path.join(self.out, 'level', self.m, tr['obj'])):
+                if line.startswith('v '):
+                    vs_.append(tuple(map(float, line.split()[1:4])))
+            # a w x w grid, row by row; every step-th point (UC1_TERRAIN_STEP,
+            # default 2: the full grid's triangles fill the game's command
+            # ring with the rest of a level)
+            w = int(round(len(vs_) ** 0.5))
+            step = int(os.environ.get('UC1_TERRAIN_STEP', '4'))
+            at = lambda x, y: vs_[min(y, w - 1) * w + min(x, w - 1)]
+            for y in range(0, w - 1, step):
+                for x in range(0, w - 1, step):
+                    a, b = at(x, y), at(x + step, y)
+                    c, d = at(x, y + step), at(x + step, y + step)
+                    for face in ((a, b, c), (b, d, c)):
+                        t = tuple((q, (q[0] / us, q[1] / vs), None) for q in face)
+                        tris.append(fix_normals(t))
+            self.add(layer['Texture'], tris)
 
     def bsp(self):
         # The dump scales a surface's UVs by its texture's USize/VSize, or by
@@ -302,6 +340,8 @@ def fix_normals(t):
 def load(out, m):
     lv = Level(out, m)
     lv.bsp()
+    if os.environ.get('UC1_TERRAIN', '1') == '1':
+        lv.terrain()
     lv.actors()
     return lv
 
