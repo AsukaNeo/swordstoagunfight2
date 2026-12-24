@@ -36,7 +36,12 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   Lights move to the UC1 lights and join those leaves' lists
   (`UC1_PAWN_LIGHTS=0` turns it off).
 - UC1 meshes that neither collide nor block (Molten's hanging banners) are
-  left out of the collision.
+  left out of the collision, and so are zero-area triangles: the game
+  gets a NaN normal from them, and Lauren's hair (a simulated bone chain
+  that checks the world) drew as spikes to infinity near them.
+- Lava is SlimeVolumes (pain, no water) sized by DrawScale3D; UC2's own
+  LavaVolume is a UT2003 leftover that sinks the camera like water and
+  turns a burned fighter into a skeleton model. It doesn't hurt yet.
 - A section's `_pb` must end with one spare dword after END, as every
   stock one does: D3D's RunPushBuffer copies small buffers into the ring
   but runs big ones (somewhere between 4.6 and 4.9 KB) by jumping to them,

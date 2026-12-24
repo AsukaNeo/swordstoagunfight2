@@ -62,6 +62,15 @@ def drop_tags(p, tags, names):
     tags[:] = [t for t in tags if isinstance(t, tuple) or p.names[t.name] not in names]
 
 
+def tri_area(verts, t):
+    """A triangle's area, from its corners' positions."""
+    a, b, c = (verts[i][0] for i in t)
+    u = [b[k] - a[k] for k in range(3)]
+    v = [c[k] - a[k] for k in range(3)]
+    x = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
+    return math.sqrt(sum(q * q for q in x)) / 2
+
+
 def build(game, host, dump, m1, out, offset=None):
     m = os.path.basename(host).split('.')[0]
     p = Package(host)
@@ -249,6 +258,10 @@ def build(game, host, dump, m1, out, offset=None):
             ctris = [(a, c, b) for a, b, c in tris] if os.environ.get('UC1_FLIP', '1') == '1' else tris
             # (banners: UC1 meshes that neither collide nor block)
             ctris = [t for t in ctris if not any(len(verts[i]) > 4 for i in t)]
+            # no zero-area triangles: their normal comes out NaN in the game,
+            # and Lauren's hair (a simulated bone chain that checks the world)
+            # took it and drew as spikes to infinity
+            ctris = [t for t in ctris if tri_area(lverts, t) >= float(os.environ.get('UC1_COLL_MIN_AREA', '0.01'))]
             e['data'] = uc2mesh.set_collision(e['data'], o, uc2mesh.collision(lverts, ctris))
         vs, cs, as_, uv = uc2mesh.streams(lverts, c, ext)
         n = len(lverts)
@@ -560,7 +573,10 @@ def pawn_lights(p, dump, m1, chunks, offset):
             old.append(lst[j])
             j += 1
         struct.pack_into('<i', d, lq + 8 * lf + 4, len(lst))
-        lst += old + used + [0]
+        # only the UC1 lights: the host's own (its sunlights and spotlights
+        # among them) reached fighters in the UC1 map, and by the lava pool
+        # (host leaf 42 in Acid Rain) Lauren's skin blew up into spikes
+        lst += (old if os.environ.get('UC1_KEEP_HOST_LIGHTS') == '1' else []) + used + [0]
     d[q:end] = struct.pack('<I%di' % len(lst), len(lst), *lst)
     model['data'] = bytes(d)
     print('pawn lights: %d host lights moved to the UC1 lights, in %d leaves %s' % (
@@ -658,8 +674,8 @@ LAVA = ('Lava', 'Liquid')
 
 
 def lava_volumes(p, chunks, offset):
-    """UC1 lava hurts: the host's spare BlockingVolumes become GamePlay
-    LavaVolumes (pain and burning from the class defaults), their box
+    """UC1 lava hurts: the host's spare BlockingVolumes become pain-causing
+    SlimeVolumes (UC1_LAVA_CLASS picks another GamePlay volume), their box
     brushes scaled (MainScale) over each patch of the UC1 level's lava
     surfaces, from a little under them to a pawn's height above."""
     boxes = []
@@ -684,7 +700,16 @@ def lava_volumes(p, chunks, offset):
                 out.append(list(b))
         boxes = out
     vols = [e for e in p.exports if p.class_of(e) == 'BlockingVolume']
-    cls = import_class(p, 'GamePlay', 'LavaVolume')
+    # Not GamePlay.LavaVolume: UC2 kept it from UT2003 unused. It is a water
+    # volume (the camera sank into the lava) and hurts with FellLava, whose
+    # bSkeletize swaps a burning fighter's mesh for a skeleton UC2 has none
+    # of: the fighter drew as spikes and took no damage. A plain
+    # PhysicsVolume that causes pain with GamePlay.Burned instead.
+    # SlimeVolume: pain on by default with GamePlay.Corroded, which does not
+    # skeletize. (A DamageType tag of our own did not take: type 8 loads but
+    # FellLava stayed, type 5 hung the map load.)
+    cls = import_class(p, 'GamePlay', os.environ.get('UC1_LAVA_CLASS', 'SlimeVolume'))
+    dps = float(os.environ.get('UC1_LAVA_DPS', '60'))
     below = float(os.environ.get('UC1_LAVA_BELOW', '300'))
     above = float(os.environ.get('UC1_LAVA_ABOVE', '90'))
     n = 0
@@ -704,13 +729,22 @@ def lava_volumes(p, chunks, offset):
         mf, mt, mr = uc2props.read(p, ms.value, 0)
         uc2props.get(p, mt, 'Scale').value = struct.pack('<3f', *scale)
         ms.value = uc2props.write(mf, mt, mr)
+        # MainScale is the editor's brush builder setting: in the game a brush
+        # keeps its built size, scaled only by DrawScale3D (so the volumes
+        # had been the old boxes' size, not the lava's, and hurt no one)
+        set_tag(p, t, 'DrawScale3D', 10, struct.pack('<3f', *scale), 'Vector')
         set_tag(p, t, 'PrePivot', 10, struct.pack('<3f', *[(lo[k] + hi[k]) / 2 for k in range(3)]), 'Vector')
         set_tag(p, t, 'Location', 10, struct.pack('<3f', *[(want_lo[k] + want_hi[k]) / 2 for k in range(3)]),
                 'Vector')
+        set_tag(p, t, 'bPainCausing', 3, True)
+        set_tag(p, t, 'DamagePerSec', 4, struct.pack('<f', dps))
+        set_tag(p, t, 'bWaterVolume', 3, False)
+        # slime's green view fog, made lava orange
+        set_tag(p, t, 'ViewFog', 10, struct.pack('<3f', 0.6, 0.18, 0.02), 'Vector')
         e['data'] = uc2props.write(f, t, r)
         e['cls'] = cls
         n += 1
-    print('lava: %d patches, %d LavaVolumes' % (len(boxes), n))
+    print('lava: %d patches, %d %ss' % (len(boxes), n, os.environ.get('UC1_LAVA_CLASS', 'SlimeVolume')))
 
 
 def open_host(p, used, sky):
