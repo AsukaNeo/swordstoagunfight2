@@ -35,6 +35,17 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   The UC1 map stands in host leaves whose lights are far off, so spare host
   Lights move to the UC1 lights and join those leaves' lists
   (`UC1_PAWN_LIGHTS=0` turns it off).
+- The Light actors' bake (BSP, terrain) casts shadows: a light hidden
+  from a corner by any of the level's triangles adds nothing
+  (`UC1_SHADOWS=0` turns it off; about a minute more per build). Without
+  them Molten's bright orange lights reached through the rock and its
+  grey stone drew salmon.
+- Every chunk's actor gets the one leaf most of the level is in
+  (`UC1_SLOT_ONE_LEAF=0` gives each the leaf at its middle). A static
+  actor draws only while its saved leaf is in view, and a big chunk in a
+  small leaf vanished for a frame whenever that leaf left the view (the
+  walkway floor blinked out). A leaf of -1 draws too, but lights the
+  meshes differently.
 - UC1 meshes that neither collide nor block (Molten's hanging banners) are
   left out of the collision, and so are zero-area triangles: the game
   gets a NaN normal from them, and Lauren's hair (a simulated bone chain

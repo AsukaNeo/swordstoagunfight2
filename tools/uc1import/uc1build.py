@@ -184,6 +184,19 @@ def build(game, host, dump, m1, out, offset=None):
     used = set()
     cache = os.path.join(out, '_uc1dds')
     tex_done = set()
+    # One leaf for every chunk: the one most of the level is in. A chunk
+    # (up to UC1_CELL across) draws only while its actor's leaf is in view,
+    # and with the leaf at its middle a big chunk vanished whenever that
+    # small leaf left the view, even with the chunk on screen (Molten's
+    # walkway floor blinked out). UC1_SLOT_ONE_LEAF=0: each its own leaf.
+    main_leaf = None
+    if os.environ.get('UC1_SLOT_ONE_LEAF', '1') == '1':
+        allc = [tuple((v[t[0]][0][k] + v[t[1]][0][k] + v[t[2]][0][k]) / 3 + offset[k] for k in range(3))
+                for _, v, ts in chunks for t in ts[::max(1, len(ts) // 200)]]
+        zl = [z for z in bsp_leaves(p, allc) if z[1] >= 0]
+        if zl:
+            main_leaf = max(set(zl), key=zl.count)
+            print('chunks all in zone %d leaf %d' % main_leaf)
     for (tex, verts, tris), (mi, mesh) in zip(chunks, slots):
         ti = tex_slot[tex]
         used.add(mi)
@@ -216,6 +229,8 @@ def build(game, host, dump, m1, out, offset=None):
                          for k in range(3)) for a, b, c in tris[::max(1, len(tris) // 2000)]]
             zl = bsp_leaves(p, [loc] if moved else cen)
             best = max(set(zl), key=zl.count)
+            if main_leaf is not None and best[1] >= 0:
+                best = main_leaf
             if best[1] >= 0 and (moved or best[0] == region[26]):
                 region = bytearray(region)
                 struct.pack_into('<i', region, 16, best[1])

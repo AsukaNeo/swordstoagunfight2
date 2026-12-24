@@ -330,10 +330,48 @@ def light_colour(hue, sat, bright):
     return tuple((x + sat / 255.0 * (1 - x)) * b for x in c)
 
 
+def _casters(lv):
+    """Every drawn triangle of the level as an (n, 3, 3) array, for shadows."""
+    import numpy as np
+    if getattr(lv, '_casters', None) is None:
+        tris = [[verts[i][0] for i in t] for verts, ts in lv.groups.values() for t in ts]
+        lv._casters = np.array(tris, np.float32).reshape(-1, 3, 3)
+    return lv._casters
+
+
+def _lit(P, L, T):
+    """Which points P (n, 3) see the light at L: no triangle of T (m, 3, 3)
+    crosses the segment between (Moller-Trumbore, either face)."""
+    import numpy as np
+    seen = np.ones(len(P), bool)
+    if not len(T) or not len(P):
+        return seen
+    e1, e2 = T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]
+    step = max(1, 4000000 // len(T))
+    for k in range(0, len(P), step):
+        O = P[k:k + step][:, None, :]                    # (b, 1, 3)
+        D = L[None, None, :] - O                         # (b, 1, 3)
+        h = np.cross(D, e2[None])                        # (b, m, 3)
+        a = (e1[None] * h).sum(2)
+        ok = np.abs(a) > 1e-6
+        f = np.where(ok, 1.0 / np.where(ok, a, 1.0), 0.0)
+        sv = O - T[None, :, 0]
+        u = f * (sv * h).sum(2)
+        q = np.cross(sv, e1[None])
+        v = f * (D * q).sum(2)
+        t = f * (e2[None] * q).sum(2)
+        hit = ok & (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 1e-3) & (t < 0.999)
+        seen[k:k + step] = ~hit.any(1)
+    return seen
+
+
 def bake_light(lv, verts, scale=1.0):
     """Vertex light from the map's Light actors: falloff over UE2's world
-    radius, 25 * (LightRadius + 1), times the facing; no shadows. Bytes
-    B, G, R, A a vertex."""
+    radius, 25 * (LightRadius + 1), times the facing, and shadows: a light
+    hidden from a corner by any of the level's triangles adds nothing
+    (UC1_SHADOWS=0 turns them off). Without them the lava's and the rooms'
+    bright orange lights reached through the rock, and stone that UC1 draws
+    dark grey drew salmon. Bytes B, G, R, A a vertex."""
     import numpy as np
     P = np.array([v[0] for v in verts], np.float32)
     N = np.array([v[2] for v in verts], np.float32)
@@ -342,12 +380,22 @@ def bake_light(lv, verts, scale=1.0):
     # corners with UC1's baked light keep it (times UC1_BAKED_SCALE); the
     # rest (BSP, terrain) get the Light actors below
     has = np.array([len(v) > 3 and v[3] is not None for v in verts])
+    shadows = os.environ.get('UC1_SHADOWS', '1') == '1'
+    T = _casters(lv) if shadows else None
     for a in lv.lights:
         L = np.array(vec(a['Location']), np.float32)
         r = 25.0 * (a.get('LightRadius', 0) + 1)
         d = L - P
         dist = np.linalg.norm(d, axis=1)
         f = np.clip(1 - dist / r, 0, 1) * np.clip((d * N).sum(1) / np.maximum(dist, 1e-3), 0, 1)
+        if shadows:
+            idx = np.nonzero((f > 0) & ~has)[0]
+            if len(idx):
+                # only triangles that reach into the light's sphere can cast
+                near = (T.min(1) <= L + r).all(1) & (T.max(1) >= L - r).all(1)
+                # each corner starts a little off its surface, so it does not
+                # shadow itself
+                f[idx[~_lit(P[idx] + N[idx] * 2.0, L, T[near])]] = 0
         acc += f[:, None] * np.array(light_colour(a.get('LightHue', 0),
                                                    a.get('LightSaturation', 255),
                                                    a.get('LightBrightness', 64)), np.float32)
