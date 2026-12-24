@@ -58,8 +58,13 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   chunks fit the slots (`UC1_CELL`). Chunk actors block the camera
   (bBlockCamera, bWorldGeometry).
 - UC1 terrain comes from the dump's `terrain0.obj` (`UC1_TERRAIN_STEP`
-  thins the grid; default 1, full), wound (a, c, b) per grid quad: the
-  other way it drew nothing from above, though pawns stood on it.
+  thins the grid; default 1, full).
+- Winding: UC1 data turns its fronts counter-clockwise; UC2 draws only
+  clockwise ones, so every drawn triangle is turned round (`UC1_FLIP`,
+  default 1). Unturned, the game showed only back faces (cave and room
+  walls gone from inside, sky through them, black floors). Collision is
+  one-sided the other way and keeps the UC1 winding: built from the drawn
+  triangles, pawns fell through the floors.
 - UC1 BSP surfaces that are invisible zone portals (PF_Invisible,
   PF_Portal) are left out: kept, they drew as black panels and walled
   players in.

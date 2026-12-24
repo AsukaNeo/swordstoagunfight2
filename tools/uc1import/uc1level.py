@@ -71,6 +71,11 @@ class Level:
         if tex in os.environ.get('UC1_SKIP', '').split(','):
             return
         verts, out = self.groups.setdefault(tex, ([], []))
+        # UC1 data turns its fronts counter-clockwise; UC2 (D3D) culls those
+        # and keeps clockwise ones. Unflipped, the game showed only back
+        # faces: cave and room walls gone from inside, sky through them.
+        if os.environ.get('UC1_FLIP', '1') == '1':
+            tris = [(t[0], t[2], t[1]) for t in tris]
         for t in tris:
             out.append(tuple(range(len(verts), len(verts) + 3)))
             verts.extend(t)
@@ -138,13 +143,10 @@ class Level:
                 for x in range(0, w - 1, step):
                     a, b = at(x, y), at(x + step, y)
                     c, d = at(x, y + step), at(x + step, y + step)
-                    # UC2 (D3D) fronts are clockwise seen from outside, so a
-                    # grid whose (a, b, c) turns counter-clockwise from above
-                    # is wound (a, c, b): the other way it drew nothing from
-                    # above though pawns stood on it. The grid decides, in
-                    # case a dump runs its rows the other way (all 25 UC1
-                    # terrains as dumped 2026-12-23 need (a, c, b)).
-                    faces = ((a, c, b), (b, c, d)) if up else ((a, b, c), (b, d, c))
+                    # counter-clockwise from above, like the rest of the UC1
+                    # data (add() turns it round for UC2). The grid decides,
+                    # in case a dump runs its rows the other way.
+                    faces = ((a, b, c), (b, d, c)) if up else ((a, c, b), (b, c, d))
                     for face in faces:
                         t = tuple((q, (q[0] / us, q[1] / vs), None) for q in face)
                         tris.append(fix_normals(t))

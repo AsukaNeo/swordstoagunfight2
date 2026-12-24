@@ -216,6 +216,14 @@ def build(game, host, dump, m1, out, offset=None):
                 group[0]['data'] = uc2props.write(f0, t0, r0)
             else:
                 print('slot %s: chunk mostly in zone %d leaf %d, not moved' % (mesh, best[0], best[1]))
+        if os.environ.get('UC1_SLOT_NOLEAF') == '1':
+            # test: no leaf, so no host wall can hide it
+            region = bytearray(region)
+            struct.pack_into('<i', region, 16, -1)
+            region = bytes(region)
+            uc2props.get(p, t0, 'Region').value = region
+            group[0]['data'] = uc2props.write(f0, t0, r0)
+            f0, t0, r0 = uc2props.read(p, group[0]['data'])
         print('slot %s: zone %d leaf %d' % (mesh, region[26], struct.unpack_from('<i', region, 16)[0]))
         # level coordinates, moved by offset, less the actor's location
         if MOVE_ACTORS:
@@ -234,8 +242,11 @@ def build(game, host, dump, m1, out, offset=None):
             ','.join('%.0f' % (lo[k] + loc[k]) for k in range(3)),
             ','.join('%.0f' % (hi[k] + loc[k]) for k in range(3))))
         if COLLIDE:
-            # its own triangles (in the mesh's space, like the drawing)
-            e['data'] = uc2mesh.set_collision(e['data'], o, uc2mesh.collision(lverts, tris))
+            # its own triangles (in the mesh's space, like the drawing), in
+            # the UC1 winding: collision is one-sided the other way from
+            # drawing, and with the drawn winding pawns fell through floors
+            ctris = [(a, c, b) for a, b, c in tris] if os.environ.get('UC1_FLIP', '1') == '1' else tris
+            e['data'] = uc2mesh.set_collision(e['data'], o, uc2mesh.collision(lverts, ctris))
         vs, cs, as_, uv = uc2mesh.streams(lverts, c, ext)
         n = len(lverts)
         vs_off, cs_off, uv_off = uma.append(vs, 4), uma.append(cs, 4), uma.append(uv, 4)
@@ -340,8 +351,10 @@ def build(game, host, dump, m1, out, offset=None):
             lift = float(os.environ.get('UC1_START_LIFT', '40')) if COLLIDE else 0.0
             set_tag(p, t, 'Location', 10, struct.pack('<3f', l['X'] + offset[0],
                     l['Y'] + offset[1], l['Z'] + offset[2] + lift), 'Vector')
-            set_tag(p, t, 'Rotation', 10, struct.pack('<3i', 0,
-                    (starts[k].get('Rotation') or {}).get('Yaw', 0), 0), 'Rotator')
+            yaw = (starts[k].get('Rotation') or {}).get('Yaw', 0)
+            if os.environ.get('UC1_SPAWN_YAW'):
+                yaw = int(os.environ['UC1_SPAWN_YAW'])   # test aid, 16384 = +Y
+            set_tag(p, t, 'Rotation', 10, struct.pack('<3i', 0, yaw, 0), 'Rotator')
             a['data'] = uc2props.write(f, t, r)
             k += 1
     print('%d player starts moved' % k)
