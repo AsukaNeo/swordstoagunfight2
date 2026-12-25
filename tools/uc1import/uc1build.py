@@ -86,6 +86,7 @@ def build(game, host, dump, m1, out, offset=None):
     lv = uc1level.load(dump, m1, os.path.join(out, '_uc1dds'))
     max_tris = int(os.environ.get('UC1_MAX_TRIS', '12000'))
     chunks = lv.chunks(max_tris)
+    lifts = lv.lifts() if os.environ.get('UC1_LIFTS', '1') == '1' else []
     if offset is None:
         offset = (0.0, 0.0, 0.0)
 
@@ -146,7 +147,7 @@ def build(game, host, dump, m1, out, offset=None):
         cell = None if want == 'auto' else (float(want) or None)
         if want == 'auto':
             for size in range(512, 8193, 128):
-                if len(lv.chunks(max_tris, cell=size)) <= len(slots):
+                if len(lv.chunks(max_tris, cell=size)) <= len(slots) - len(lifts):
                     cell = size
                     break
         if cell:
@@ -156,10 +157,11 @@ def build(game, host, dump, m1, out, offset=None):
         if os.environ.get('UC1_SLOT_REVERSE') == '1':
             # test aid: the same slots, chunks dealt to them the other way
             slots[:len(chunks)] = slots[:len(chunks)][::-1]
-    assert len(slots) >= len(chunks), '%d chunks, %d slots' % (len(chunks), len(slots))
+    assert len(slots) >= len(chunks) + len(lifts), '%d chunks, %d lifts, %d slots' % (
+        len(chunks), len(lifts), len(slots))
     # a mesh that will draw nothing, for the extra actors of a slot
     spare = next(i for i, n in meshes if i not in sky and i not in
-                 {s[0] for s in slots[:len(chunks)]} and n + '_0_pb' in pb.res)
+                 {s[0] for s in slots[:len(chunks) + len(lifts)]} and n + '_0_pb' in pb.res)
     spare_n = uma.get(p.name(p.exports[spare - 1]['name']) + '_VS')[0]
     spare_cs = uma.append(b'\xff' * 4 * spare_n, 4)
 
@@ -173,13 +175,27 @@ def build(game, host, dump, m1, out, offset=None):
             refs(p, e['data'], keep)
     texslots = [i + 1 for i, e in enumerate(p.exports) if p.class_of(e) == 'Texture'
                 and i + 1 not in keep and p.name(e['name']) in tex_xpr.res]
-    ntex = len({c[0] for c in chunks})
+    fx = lv.emitters() if os.environ.get('UC1_EMITTERS', '1') == '1' else []
+    ntex = len({c[0] for c in chunks} | {l['tex'] for l in lifts} | {x[4] for x in fx})
     assert len(texslots) >= ntex, '%d textures, %d texture slots' % (ntex, len(texslots))
     # one texture slot per UC1 texture, shared by its pieces
     tex_slot = {}
     for c in chunks:
         if c[0] not in tex_slot:
             tex_slot[c[0]] = texslots[len(tex_slot)]
+    for t in [l['tex'] for l in lifts] + [x[4] for x in fx]:
+        if t not in tex_slot:
+            tex_slot[t] = texslots[len(tex_slot)]
+    # materials that blend need a Shader: the host's own, unused once its
+    # meshes are hidden, get the texture as Diffuse and Opacity
+    shaders = [i + 1 for i, e in enumerate(p.exports) if p.class_of(e) == 'Shader' and i + 1 not in keep]
+    material = {}
+    for tex, ti in tex_slot.items():
+        t = lv.texs[tex]
+        material[tex] = ti
+        if t.get('blend') and any(c[0] == tex for c in chunks):
+            material[tex] = blend_shader(p, shaders.pop(), ti, t['blend'], t.get('two'))
+            print('%s: %s, shader %s' % (tex, t['blend'], p.obj_name(material[tex])))
 
     used = set()
     cache = os.path.join(out, '_uc1dds')
@@ -192,12 +208,34 @@ def build(game, host, dump, m1, out, offset=None):
     main_leaf = None
     if os.environ.get('UC1_SLOT_ONE_LEAF', '1') == '1':
         allc = [tuple((v[t[0]][0][k] + v[t[1]][0][k] + v[t[2]][0][k]) / 3 + offset[k] for k in range(3))
-                for _, v, ts in chunks for t in ts[::max(1, len(ts) // 200)]]
+                for x, v, ts in chunks if not x.endswith('@sky') for t in ts[::max(1, len(ts) // 200)]]
         zl = [z for z in bsp_leaves(p, allc) if z[1] >= 0]
         if zl:
             main_leaf = max(set(zl), key=zl.count)
             print('chunks all in zone %d leaf %d' % main_leaf)
-    for (tex, verts, tris), (mi, mesh) in zip(chunks, slots):
+            p.main_leaf = main_leaf[1]      # nocsg gives the host's solid space the same
+    sky_at = sky_region = None
+    for e in p.exports:
+        if p.class_of(e) == 'SkyZoneInfo':
+            f, t, r = uc2props.read(p, e['data'])
+            sky_at = struct.unpack('<3f', uc2props.get(p, t, 'Location').value)
+            sky_region = bytes(uc2props.get(p, t, 'Region').value)
+    level_offset = offset
+    # surfaces that block and do not draw (the sky's backdrops) go into the
+    # collision of the biggest chunk, whose box grows to take them in
+    walls = next((k for k, c in enumerate(chunks) if not c[0].endswith('@sky')), None) if lv.walls else None
+    for k, ((tex, verts, tris), (mi, mesh)) in enumerate(zip(chunks, slots)):
+        in_sky = tex.endswith('@sky')
+        # the UC1 sky keeps its place around its camera's spot, the host's here
+        offset = tuple(sky_at[j] - lv.sky[j] for j in range(3)) if in_sky else level_offset
+        extra = []
+        if k == walls:
+            verts = list(verts)
+            for w in lv.walls:
+                # drawn winding, as the chunk's own triangles have
+                extra.append(tuple(range(len(verts), len(verts) + 3)))
+                verts += [w[0], w[2], w[1]] if os.environ.get('UC1_FLIP', '1') == '1' else list(w)
+            print('%d backdrop triangles block, on %s' % (len(extra), mesh))
         ti = tex_slot[tex]
         used.add(mi)
         group = actors[mi]
@@ -205,7 +243,13 @@ def build(game, host, dump, m1, out, offset=None):
         loc = struct.unpack('<3f', uc2props.get(p, t0, 'Location').value)
         region = bytes(uc2props.get(p, t0, 'Region').value)
         moved = False
-        if os.environ.get('UC1_SLOT_MOVE', '1') == '1' and not MOVE_ACTORS:
+        if in_sky:
+            loc, region = sky_at, sky_region
+            set_tag(p, t0, 'Location', 10, struct.pack('<3f', *loc), 'Vector')
+            uc2props.get(p, t0, 'Region').value = region
+            group[0]['data'] = uc2props.write(f0, t0, r0)
+            f0, t0, r0 = uc2props.read(p, group[0]['data'])
+        elif os.environ.get('UC1_SLOT_MOVE', '1') == '1' and not MOVE_ACTORS:
             # the actor goes to its chunk's middle (the engine culls a static
             # actor by where it stands, not by its mesh's bounds)
             wl = [min(v[0][k] for v in verts) + offset[k] for k in range(3)]
@@ -221,7 +265,7 @@ def build(game, host, dump, m1, out, offset=None):
                 f0, t0, r0 = uc2props.read(p, group[0]['data'])
             else:
                 print('slot %s: chunk middle is solid, actor not moved' % mesh)
-        if os.environ.get('UC1_SLOT_LEAF', '1') == '1':
+        if os.environ.get('UC1_SLOT_LEAF', '1') == '1' and not in_sky:
             # A static actor draws while the leaf in its saved Region is in
             # view, so it takes the leaf most of its chunk is in (its spot
             # in the host level is far from the chunk it now draws).
@@ -258,6 +302,7 @@ def build(game, host, dump, m1, out, offset=None):
             lverts, mirror = to_local(p, t0, loc, verts, offset)
             if mirror:                  # a mirrored actor turns the faces
                 tris = [(a, c, b) for a, b, c in tris]
+                extra = [(a, c, b) for a, b, c in extra]
         e = p.exports[mi - 1]
         f, t, r = uc2props.read(p, e['data'], 0)
         o = len(e['data']) - len(r)
@@ -270,14 +315,17 @@ def build(game, host, dump, m1, out, offset=None):
             # its own triangles (in the mesh's space, like the drawing), in
             # the UC1 winding: collision is one-sided the other way from
             # drawing, and with the drawn winding pawns fell through floors
-            ctris = [(a, c, b) for a, b, c in tris] if os.environ.get('UC1_FLIP', '1') == '1' else tris
+            ctris = [] if in_sky else tris + extra
+            if os.environ.get('UC1_FLIP', '1') == '1':
+                ctris = [(a, c, b) for a, b, c in ctris]
             # (banners: UC1 meshes that neither collide nor block)
             ctris = [t for t in ctris if not any(len(verts[i]) > 4 for i in t)]
             # no zero-area triangles: their normal comes out NaN in the game,
             # and Lauren's hair (a simulated bone chain that checks the world)
             # took it and drew as spikes to infinity
             ctris = [t for t in ctris if tri_area(lverts, t) >= float(os.environ.get('UC1_COLL_MIN_AREA', '0.01'))]
-            e['data'] = uc2mesh.set_collision(e['data'], o, uc2mesh.collision(lverts, ctris))
+            e['data'] = uc2mesh.set_collision(e['data'], o, uc2mesh.collision(lverts, ctris)
+                                              if ctris else uc2mesh.empty_collision())
         vs, cs, as_, uv = uc2mesh.streams(lverts, c, ext)
         n = len(lverts)
         vs_off, cs_off, uv_off = uma.append(vs, 4), uma.append(cs, 4), uma.append(uv, 4)
@@ -305,6 +353,10 @@ def build(game, host, dump, m1, out, offset=None):
                         uma.set(name + '_CS', [spare_n, spare_cs])
                 elif name + '_CS' in uma.res:
                     uma.set(name + '_CS', [n, white])
+                if a is group[0]:
+                    # the host's Skins would draw over the mesh's material
+                    drop_tags(p, ta, ('Skins',))
+                    a['data'] = uc2props.write(fa, ta, ra)
                 if a is group[0] and COLLIDE:
                     # (bBlockCamera: else the camera behind the pawn goes
                     # through walls and shows the level from outside, all
@@ -317,7 +369,9 @@ def build(game, host, dump, m1, out, offset=None):
                     if os.environ.get('UC1_WORLD_GEOMETRY') == '1':
                         flags += ('bWorldGeometry',)
                     for flag in flags:
-                        set_tag(p, ta, flag, 3, True)
+                        set_tag(p, ta, flag, 3, not in_sky)
+                    if in_sky:
+                        set_tag(p, ta, 'bUnlit', 3, True)
                     a['data'] = uc2props.write(fa, ta, ra)
                 continue
             si = uc2props.get(p, ta, 'StaticMeshInstance')
@@ -340,33 +394,43 @@ def build(game, host, dump, m1, out, offset=None):
         if tex not in tex_done:
             tex_done.add(tex)
             write_texture(p, tex_xpr, ti, w, h, mips, xfmt, ufmt, data)
-        f, t, r = uc2props.read(p, e['data'], 0)
-        mt = uc2props.get(p, t, 'Materials')
-        v = bytearray(mt.value)
-        k = v.index(struct.pack('<i', p.name_index('Material')) + b'\x25')
-        struct.pack_into('<i', v, k + 5, ti)
-        mt.value = bytes(v)
-        e['data'] = uc2props.write(f, t, r)
+        set_material(p, e, material[tex])
         print('%-45s -> %-8s %-8s %6d tris  %dx%d' % (tex, mesh, tname, len(tris), w, h))
+
+    offset = level_offset
+    solid = [c for c in chunks if not c[0].endswith('@sky')]
+    lift_smi = place_lifts(p, lv, lifts, slots[len(chunks):], actors, spare, uma, pb, tex_xpr,
+                           tex_slot, tex_done, cache, offset, (spare_n, spare_cs))
+    used.update(s[0] for s in slots[len(chunks):len(chunks) + len(lift_smi)])
+
+    for tex in {x[4] for x in fx}:
+        if tex not in tex_done:
+            tex_done.add(tex)
+            w, h, mips, xfmt, ufmt, data = uc2tex.read_dds(lv.dds(tex, cache, OPAQUE))
+            write_texture(p, tex_xpr, tex_slot[tex], w, h, mips, xfmt, ufmt, data)
+    place_emitters(p, fx, tex_slot, offset)
 
     # the rest of the host's meshes draw nothing
     hidden = 0
     for name in list(pb.res):
         mesh = name.rsplit('_', 2)[0]
         idx = p.find(mesh, 'StaticMesh') if mesh in {n for _, n in meshes} else 0
-        if idx and idx not in used and idx not in sky:
+        # (the host's sky too: a UC1 map brings its own, or has none)
+        if idx and idx not in used and (idx not in sky or os.environ.get('UC1_SKY', '1') == '1'):
             com = pb.get(name, 4)[0] & 0x7FFFFFFF
             pb.set(name, [com, len(EMPTY_PB), len(EMPTY_PB), pb.append(EMPTY_PB, 16)])
             hidden += 1
     if COLLIDE:
-        open_host(p, used, sky)
+        open_host(p, used, sky, {l['mover'] for l in lifts if 'mover' in l})
         # UC2 ignores KillZ (a test with it above every floor killed no one),
         # so lava hurts by volumes instead
         if os.environ.get('UC1_LAVA', '1') == '1':
-            lava_volumes(p, chunks, offset)
+            lava_volumes(p, solid, offset)
     # pawns and pickups are lit by the lights of the BSP leaf they stand in
     if os.environ.get('UC1_PAWN_LIGHTS', '1') == '1':
-        pawn_lights(p, dump, m1, chunks, offset)
+        pawn_lights(p, dump, m1, solid, offset)
+    if os.environ.get('UC1_FOG', '1') == '1' and lv.zone:
+        zone_look(p, lv.zone)
     # its player starts go to the UC1 map's
     starts = [a for a in json.load(open(os.path.join(dump, 'level', m1, 'actors.json')))
               if a['cls'] == 'PlayerStart']
@@ -401,7 +465,7 @@ def build(game, host, dump, m1, out, offset=None):
         move_pickups(p, dump, m1, offset)
     if os.environ.get('UC1_NAV', '1') == '1':
         uc1nav.build(p, dump, m1, chunks, offset, set_tag,
-                     float(os.environ.get('UC1_START_LIFT', '40')) if COLLIDE else 0.0)
+                     float(os.environ.get('UC1_START_LIFT', '40')) if COLLIDE else 0.0, lifts)
     # its terrain: every quad a hole
     for e in p.exports:
         if p.class_of(e) == 'TerrainInfo' and os.environ.get('UC1_KEEP_TERRAIN') != '1':
@@ -413,7 +477,7 @@ def build(game, host, dump, m1, out, offset=None):
     # zeros (the BSP's vertices collapse to a point)
     stride = lambda name, h: h[0] * (10 if name.endswith('_VS') else 8 if name.endswith('_UV0')
                                      else 28 if '_vs_' in name else 4)
-    keep_names = set()
+    keep_names = set(lift_smi)
     for i, nm in meshes:
         if i in used or i in sky:
             keep_names.update(nm + s for s in ('_VS', '_CS', '_AS', '_UV0', '_UV1'))
@@ -475,6 +539,8 @@ def write_texture(p, tex_xpr, ti, w, h, mips, xfmt, ufmt, data):
     uc2tex.set_prop(p, t, 'VBits', bytes([vb]))
     for nm, v in (('USize', w), ('VSize', h), ('UClamp', w), ('VClamp', h)):
         uc2tex.set_prop(p, t, nm, struct.pack('<i', v))
+    # the host's detail texture is another slot, with another picture now
+    drop_tags(p, t, ('Detail', 'DetailScale'))
     te['data'] = uc2props.write(f, t, r)
 
 
@@ -523,6 +589,30 @@ LIGHT_EFFECTS = ('LE_None', 'LE_TorchWaver', 'LE_FireWaver', 'LE_WateryShimmer',
                  'LE_Disco', 'LE_Warp', 'LE_Spotlight', 'LE_NonIncidence', 'LE_Shell',
                  'LE_OmniBumpMap', 'LE_Interference', 'LE_Cylinder', 'LE_Rotor', 'LE_Negative',
                  'LE_Sunlight', 'LE_QuadraticNonIncidence')
+
+
+def zone_look(p, z):
+    """The host's zones take the UC1 zone's distance fog and ambient light
+    (pawns take the ambient), its sky no fog."""
+    h, s, b = (z.get(k) or 0 for k in ('AmbientHue', 'AmbientSaturation', 'AmbientBrightness'))
+    c = z.get('DistanceFogColor') or {}
+    for e in p.exports:
+        cls = p.class_of(e)
+        if cls not in ('ZoneInfo', 'SkyZoneInfo', 'LevelInfo'):
+            continue
+        f, t, r = uc2props.read(p, e['data'])
+        set_tag(p, t, 'bDistanceFog', 3, bool(z.get('bDistanceFog')) and cls != 'SkyZoneInfo')
+        if cls != 'SkyZoneInfo':
+            set_tag(p, t, 'DistanceFogColor', 10, bytes(int(c.get(k, 0)) & 255 for k in 'BGRA'), 'Color')
+            set_tag(p, t, 'DistanceFogStart', 4, struct.pack('<f', z.get('DistanceFogStart') or 0.0))
+            set_tag(p, t, 'DistanceFogEnd', 4, struct.pack('<f', z.get('DistanceFogEnd') or 0.0))
+            set_tag(p, t, 'AmbientVector', 10, struct.pack('<3f', *uc1level.light_colour(h, s, b)), 'Vector')
+            set_tag(p, t, 'AmbientBrightness', 1, bytes([int(b) & 255]))
+            set_tag(p, t, 'AmbientHue', 1, bytes([int(h) & 255]))
+            set_tag(p, t, 'AmbientSaturation', 1, bytes([int(s) & 255]))
+        e['data'] = uc2props.write(f, t, r)
+    print('fog %s %s..%s, colour %s; ambient %s,%s,%s' % (z.get('bDistanceFog'), z.get(
+        'DistanceFogStart'), z.get('DistanceFogEnd'), [c.get(k) for k in 'RGB'], h, s, b))
 
 
 def pawn_lights(p, dump, m1, chunks, offset):
@@ -779,7 +869,265 @@ def lava_volumes(p, chunks, offset):
     print('lava: %d patches, %d %ss, %s' % (len(boxes), n, lc[1], '.'.join(dt)))
 
 
-def open_host(p, used, sky):
+def blend_shader(p, i, ti, blend, two):
+    """Shader export i draws texture export ti see-through: by its alpha
+    (Opacity), or added to what is behind it (OutputBlending Translucent)."""
+    e = p.exports[i - 1]
+    f, t, r = uc2props.read(p, e['data'], 0)
+    t[:] = [x for x in t if isinstance(x, tuple)]
+    set_tag(p, t, 'Diffuse', 5, struct.pack('<i', ti))
+    if blend == 'alpha':
+        set_tag(p, t, 'Opacity', 5, struct.pack('<i', ti))
+    else:
+        set_tag(p, t, 'OutputBlending', 1, bytes([3]))
+    if two:
+        set_tag(p, t, 'TwoSided', 3, True)
+    e['data'] = uc2props.write(f, t, r)
+    return i
+
+
+def place_emitters(p, fx, tex_slot, offset):
+    """UC1's xEmitters as UC2 SpriteEmitters on the host's Emitter actors.
+    An actor holds several, each at its own StartLocationOffset, so close
+    emitters share one when there are more than the host has. The host's own
+    SpriteEmitters are rewritten, then new exports added. UC1's on/off pulses
+    are not kept: a pulsing jet runs all the time at a lower rate."""
+    host = [i + 1 for i, e in enumerate(p.exports) if p.class_of(e) == 'Emitter']
+    groups = [[x] for x in fx]
+    mid = lambda g: [sum(x[1][k] for x in g) / len(g) for k in range(3)]
+    while len(groups) > len(host):
+        a, b = min(((i, j) for i in range(len(groups)) for j in range(i)),
+                   key=lambda ij: math.dist(mid(groups[ij[0]]), mid(groups[ij[1]])))
+        groups[b] += groups.pop(a)
+    subs = [i + 1 for i, e in enumerate(p.exports) if p.class_of(e) == 'SpriteEmitter']
+    if not subs:
+        return
+    model = dict(p.exports[subs[0] - 1])
+    none = lambda: ('None', 1, p.name_index('None'))
+
+    def tags(items):
+        t = [none()]
+        for name, type_, value, st in items:
+            set_tag(p, t, name, type_, value, st)
+        return t
+    fl = lambda v: struct.pack('<f', v)
+    rng = lambda a, b: uc2props.write(b'', tags([('Min', 4, fl(min(a, b)), None), ('Max', 4, fl(max(a, b)), None)]))
+    vrng = lambda r: uc2props.write(b'', tags([(c, 10, rng(*r[k]), 'Range') for k, c in enumerate('XYZ')]))
+    most = float(os.environ.get('UC1_FX_MAX', '24'))
+    n = 0
+    for g, i in zip(groups, host):
+        loc = [mid(g)[k] + offset[k] for k in range(3)]
+        mine = []
+        for name, at, rot, pr, tex in g:
+            life = sorted(pr['mLifeRange'])
+            on, off = sum(pr['mRegenOnTime']) / 2, sum(pr['mRegenOffTime']) / 2
+            duty = on / (on + off) if on and off else 1.0
+            rate = sum(pr['mRegenRange']) / 2 * max(duty, 0.5)
+            # as many as are alive at once, at most UC1_FX_MAX an emitter
+            count = max(2, min(most, rate * life[1]))
+            speed = sorted(pr['mSpeedRange'])
+            dev = vec3(pr.get('mDirDev'))
+            vel = [sorted((rot[0][k] * speed[0], rot[0][k] * speed[1])) for k in range(3)]
+            vel = [(v[0] - dev[k] * speed[1], v[1] + dev[k] * speed[1]) for k, v in enumerate(vel)]
+            pos = vec3(pr.get('mPosDev'))
+            size = [s * SPRITE for s in sorted(pr['mSizeRange'])]
+            ms = sum(pr['mSizeRange']) / 2
+            grow = max(0.05, (ms + pr.get('mGrowthRate', 0) * sum(life) / 2) / ms)
+            alpha = pr.get('Style') == 'STY_Alpha'
+            # added sprites take their strength from their colour, not Opacity
+            dim = 1.0 if alpha else FX_FLAME if pr.get('Style') == 'STY_Additive' else FX_SMOKE
+            col = [int(sum(c[k] for c in pr['mColorRange']) / 2 * dim) for k in 'BGR'] + [255]
+            mean = sum(life) / 2
+            drag = max(0.0, pr.get('mAirResistance') or 0.0)
+            scale = lambda rt, rs: uc2props.write(b'', tags([('RelativeTime', 4, fl(rt), None),
+                                                            ('RelativeSize', 4, fl(rs), None)]))
+            tint = lambda rt: uc2props.write(b'', tags([('RelativeTime', 4, fl(rt), None),
+                                                       ('Color', 10, bytes(col), 'Color')]))
+            items = [
+                ('UseColorScale', 3, True, None), ('FadeOut', 3, True, None), ('FadeIn', 3, True, None),
+                ('UniformSize', 3, True, None), ('bIsInstanced', 3, True, None),
+                ('UseSizeScale', 3, True, None), ('UseRegularSizeScale', 3, False, None),
+                ('Acceleration', 10, struct.pack('<3f', 0, 0, -950.0 * sum(pr['mMassRange']) / 2), 'Vector'),
+                ('ColorScale', 9, struct.pack('<i', 2) + tint(0.0) + tint(1.0), None),
+                ('FadeOutStartTime', 4, fl(mean * 0.5), None),
+                ('FadeInEndTime', 4, fl(mean * max(0.1, pr.get('mAttenKa') or 0.2)), None),
+                ('Opacity', 4, fl(0.4 if alpha else 1.0), None),
+                ('MaxParticles', 2, struct.pack('<i', int(count)), None),
+                ('StartLocationOffset', 10, struct.pack('<3f', *[at[k] + offset[k] - loc[k] for k in range(3)]),
+                 'Vector'),
+                ('StartLocationRange', 10, vrng([(-pos[k], pos[k]) for k in range(3)]), 'RangeVector'),
+                ('SizeScale', 9, struct.pack('<i', 2) + scale(0.0, 1.0) + scale(1.0, grow), None),
+                ('StartSizeRange', 10, vrng([size] * 3), 'RangeVector'),
+                ('DrawStyle', 1, bytes([1 if alpha else 3]), None),
+                ('Texture', 5, struct.pack('<i', tex_slot[tex]), None),
+                ('LifetimeRange', 10, rng(*life), 'Range'),
+                ('StartVelocityRange', 10, vrng(vel), 'RangeVector'),
+                ('VelocityLossRange', 10, vrng([(drag, drag)] * 3), 'RangeVector'),
+            ]
+            if pr.get('mRandOrient'):
+                items += [('SpinParticles', 3, True, None),
+                          ('StartSpinRange', 10, vrng([(0, 1), (0, 0), (0, 0)]), 'RangeVector')]
+            cols, rows = pr.get('mNumTileColumns') or 1, pr.get('mNumTileRows') or 1
+            if cols * rows > 1:
+                items += [('TextureUSubdivisions', 2, struct.pack('<i', cols), None),
+                          ('TextureVSubdivisions', 2, struct.pack('<i', rows), None),
+                          ('UseRandomSubdivision', 3, True, None)]
+            data = uc2props.write(b'', tags(items))
+            if n < len(subs):
+                k = subs[n]
+                p.exports[k - 1]['data'] = data
+            else:
+                e = {q: v for q, v in model.items() if q not in ('orig', 'off')}
+                e.update(name=p.name_index('SpriteEmitter%d' % (100 + n)), data=data)
+                p.exports.append(e)
+                k = len(p.exports)
+            mine.append(k)
+            n += 1
+        e = p.exports[i - 1]
+        f, t, r = uc2props.read(p, e['data'])
+        drop_tags(p, t, ('Rotation', 'DrawScale3D', 'DetailLevel', 'AutoDestroy', 'AutoReset',
+                         'TimeTillResetRange', 'bDirectional'))
+        set_tag(p, t, 'Emitters', 9, struct.pack('<i%di' % len(mine), len(mine), *mine))
+        set_tag(p, t, 'Location', 10, struct.pack('<3f', *loc), 'Vector')
+        (zone, leaf), = bsp_leaves(p, [loc])
+        reg = uc2props.get(p, t, 'Region')
+        if reg is not None and leaf >= 0:
+            v = bytearray(reg.value)
+            struct.pack_into('<i', v, 16, leaf)
+            struct.pack_into('<i', v, 6, bsp_zone_refs(p)[zone])
+            v[26] = zone
+            reg.value = bytes(v)
+        e['data'] = uc2props.write(f, t, r)
+    # the host's other emitters (its clouds and sparks) go far below
+    for i in host[len(groups):]:
+        e = p.exports[i - 1]
+        f, t, r = uc2props.read(p, e['data'])
+        set_tag(p, t, 'Location', 10, struct.pack('<3f', 0.0, 0.0, -200000.0), 'Vector')
+        e['data'] = uc2props.write(f, t, r)
+    print('emitters: %d on %d host actors' % (n, len(groups)))
+
+
+def vec3(d):
+    return uc1level.vec(d)
+
+
+# UC2 sprites drawn at an xEmitter's own size and full strength came out
+# smaller and much brighter than UC1's steam (Gael, 2026-12-25).
+SPRITE = float(os.environ.get('UC1_FX_SIZE', '1.0'))
+FX_SMOKE = float(os.environ.get('UC1_FX_SMOKE', '0.15'))
+FX_FLAME = float(os.environ.get('UC1_FX_FLAME', '0.5'))
+
+
+def place_lifts(p, lv, lifts, slots, actors, spare, uma, pb, tex_xpr, tex_slot, tex_done,
+                cache, offset, spare_cs):
+    """UC1's lifts on the host's movers: each takes a free mesh slot for its
+    shape and one of the host's movers, those with a LiftCenter (bots ride
+    them) first. Sets l['mover'] on each lift placed; returns the colour
+    stream names they use."""
+    marked = {}
+    for e in p.exports:
+        if p.class_of(e) == 'LiftCenter':
+            f, t, r = uc2props.read(p, e['data'])
+            marked[struct.unpack('<i', uc2props.get(p, t, 'MyLift').value)[0]] = 1
+    movers = []
+    for i, e in enumerate(p.exports):
+        if p.class_of(e) == 'Mover':
+            f, t, r = uc2props.read(p, e['data'])
+            if uc2props.get(p, t, 'StaticMeshInstance'):
+                movers.append(i + 1)
+    movers.sort(key=lambda i: i not in marked)
+    stand = None                    # the InitialState the host's lifts have
+    for i in movers:
+        f, t, r = uc2props.read(p, p.exports[i - 1]['data'])
+        s = uc2props.get(p, t, 'InitialState')
+        if i in marked and s:
+            stand = bytes(s.value)
+    names = []
+    for l, i, (mi, mesh) in zip(lifts, movers, slots):
+        loc = tuple(l['loc'][k] + offset[k] for k in range(3))
+        # the shape, about the mover's place at its first key
+        lverts = [(tuple(v[0][k] - l['loc'][k] for k in range(3)), v[1], v[2]) for v in l['verts']]
+        tris = l['tris']
+        e = p.exports[mi - 1]
+        f, t, r = uc2props.read(p, e['data'], 0)
+        o = len(e['data']) - len(r)
+        e['data'], (lo, hi, c, ext, rad), _ = uc2mesh.patch_body(e['data'], o, lverts, tris)
+        ctris = [(a, c_, b) for a, b, c_ in tris] if os.environ.get('UC1_FLIP', '1') == '1' else tris
+        ctris = [t_ for t_ in ctris if tri_area(lverts, t_) >= 0.01]
+        e['data'] = uc2mesh.set_collision(e['data'], o, uc2mesh.collision(lverts, ctris))
+        vs, cs, as_, uv = uc2mesh.streams(lverts, c, ext)
+        n = len(lverts)
+        for suffix, d in (('VS', vs), ('CS', cs), ('AS', as_), ('UV0', uv)):
+            uma.set('%s_%s' % (mesh, suffix), [n, uma.append(d, 4)])
+        white = uma.append(uc1level.bake_light(lv, l['verts'], float(os.environ.get('UC1_LIGHT', '1.0'))), 4)
+        buf = uc2mesh.pushbuffer(tris)
+        com = pb.get(mesh + '_0_pb', 4)[0] & 0x7FFFFFFF
+        pb.set(mesh + '_0_pb', [com, len(buf), len(buf), pb.append(buf, 16)])
+        # the slot's own actors show the empty mesh; the first one's
+        # instance (made for this mesh) goes to the mover, and its for it
+        me = p.exports[i - 1]
+        fm, tm, rm = uc2props.read(p, me['data'])
+        mine = uc2props.get(p, tm, 'StaticMeshInstance')
+        for k, a in enumerate(actors[mi]):
+            fa, ta, ra = uc2props.read(p, a['data'])
+            si = uc2props.get(p, ta, 'StaticMeshInstance')
+            if k == 0:
+                si.value, mine.value = mine.value, si.value
+                names.append(p.obj_name(struct.unpack('<i', mine.value)[0]) + '_CS')
+                uma.set(names[-1], [n, white])
+            nm = p.obj_name(struct.unpack('<i', si.value)[0]) + '_CS'
+            if nm in uma.res:
+                uma.set(nm, list(spare_cs))
+            uc2props.get(p, ta, 'StaticMesh').value = struct.pack('<i', spare)
+            a['data'] = uc2props.write(fa, ta, ra)
+        uc2props.get(p, tm, 'StaticMesh').value = struct.pack('<i', mi)
+        drop_tags(p, tm, ('DrawScale', 'DrawScale3D', 'PrePivot', 'Physics', 'RotationRate', 'bFixedRotationDir',
+                          'bAlwaysRotate', 'bIgnoreEncroachers', 'bCollideActors', 'bBlockActors',
+                          'bBlockPlayers', 'MoverEncroachType', 'AmbientGlow', 'DetailLevel', 'Touching',
+                          'bDynamicLightMover', 'bSpecialLit', 'DelayTime'))
+        zero = struct.pack('<3i', 0, 0, 0)
+        for key in ('Rotation', 'BaseRot'):
+            set_tag(p, tm, key, 10, zero, 'Rotator')
+        for key in ('Location', 'BasePos'):
+            set_tag(p, tm, key, 10, struct.pack('<3f', *loc), 'Vector')
+        set_tag(p, tm, 'MoveTime', 4, struct.pack('<f', l['time']))
+        set_tag(p, tm, 'StayOpenTime', 4, struct.pack('<f', l['stay']))
+        if stand:
+            set_tag(p, tm, 'InitialState', 6, stand)
+        key = uc2props.get(p, tm, 'KeyPos')
+        if key is None:
+            set_tag(p, tm, 'KeyPos', 10, bytes(12), 'Vector')
+            key = uc2props.get(p, tm, 'KeyPos')
+            key.index = 1
+        key.value = struct.pack('<3f', *l['move'])
+        me['data'] = uc2props.write(fm, tm, rm)
+        ti, tex = tex_slot[l['tex']], l['tex']
+        w, h, mips, xfmt, ufmt, data = uc2tex.read_dds(lv.dds(tex, cache, OPAQUE))
+        if tex not in tex_done:
+            tex_done.add(tex)
+            write_texture(p, tex_xpr, ti, w, h, mips, xfmt, ufmt, data)
+        set_material(p, e, ti)
+        l['mover'] = i
+        print('lift %s: %s on %s, %d tris, %s, at %s, moves %s in %g s%s' % (
+            l['name'], mesh, p.name(me['name']), len(tris), tex, ','.join('%.0f' % x for x in loc),
+            ','.join('%.0f' % x for x in l['move']), l['time'], '' if i in marked else ' (no bot points)'))
+    if len(names) < len(lifts):
+        print('lifts: %d of %d placed' % (len(names), len(lifts)))
+    return names
+
+
+def set_material(p, e, ti):
+    """A single-section mesh export's material becomes texture export ti."""
+    f, t, r = uc2props.read(p, e['data'], 0)
+    mt = uc2props.get(p, t, 'Materials')
+    v = bytearray(mt.value)
+    k = v.index(struct.pack('<i', p.name_index('Material')) + b'\x25')
+    struct.pack_into('<i', v, k + 5, ti)
+    mt.value = bytes(v)
+    e['data'] = uc2props.write(f, t, r)
+
+
+def open_host(p, used, sky, lifts=()):
     """Take the host's own collision away: its other meshes', its BSP's, its
     volumes', terrain's, water's and movers'."""
     n = 0
@@ -874,10 +1222,12 @@ def open_host(p, used, sky):
                 a['data'] = uc2props.write(fa, ta, ra)
         model['data'] = bytes(d)
         break
-    # volumes, terrain, water and movers go far below
+    # volumes, terrain, water and movers go far below (not the UC1 lifts)
     moved = 0
-    for e in p.exports:
+    for i, e in enumerate(p.exports):
         c = p.class_of(e)
+        if i + 1 in lifts:
+            continue
         if c == 'TerrainInfo':
             # moving it leaves its sectors (drawing and collision) in place
             f, t, r = uc2props.read(p, e['data'])
@@ -926,7 +1276,8 @@ def nocsg(p, model):
         if g is not None and bytes(g.value)[26] == zone:
             lf = struct.unpack_from('<i', bytes(g.value), 16)[0]
             leaves[lf] = leaves.get(lf, 0) + 1
-    leaf = int(os.environ.get('UC1_SOLID_LEAF', max((k for k in leaves if k >= 0), key=leaves.get)))
+    leaf = int(os.environ.get('UC1_SOLID_LEAF', getattr(p, 'main_leaf', None)
+                              or max((k for k in leaves if k >= 0), key=leaves.get)))
     # every zone but the sky's becomes the main one: a slot in a side zone is
     # otherwise drawn only when that zone's portals are in view
     q = base + 82 * nodes

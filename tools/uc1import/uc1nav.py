@@ -98,13 +98,68 @@ def _f(p, t, name):
     return struct.unpack('<3f', v.value) if v else None
 
 
-def build(p, dump, m1, chunks, offset, set_tag, lift=40.0):
+def lift_points(p, acts, lifts, uc1, offset, lift, set_tag):
+    """The LiftCenter and LiftExits of each UC1 lift placed on a host mover
+    that has them: ({export: position}, [(distance, from, to)], centres).
+    A host lift's points name their mover and tag already."""
+    group = {}
+    for i, e in enumerate(p.exports):
+        c = p.class_of(e)
+        if c in ('LiftCenter', 'LiftExit'):
+            f, t, r = uc2props.read(p, e['data'])
+            ml = uc2props.get(p, t, 'MyLift')
+            kf = uc2props.get(p, t, 'SuggestedKeyFrame')
+            key = c if c == 'LiftCenter' else kf.value[0] if kf else 0
+            group.setdefault(struct.unpack('<i', ml.value)[0], {})[key] = i + 1
+    pos, links, centres = {}, [], set()
+    for l in lifts:
+        g = group.get(l.get('mover'))
+        if not g or 'LiftCenter' not in g:
+            continue
+        mine = [a for a in acts if a.get('LiftTag') == l['tag'] or a.get('MyLift') == l['name']]
+        centre = next((a for a in mine if a['cls'] == 'LiftCenter'), None)
+        if not centre:
+            continue
+        ci = g['LiftCenter']
+        pos[ci] = uc1(centre)
+        centres.add(ci)
+        e = p.exports[ci - 1]
+        f, t, r = uc2props.read(p, e['data'])
+        rel = struct.pack('<3f', *[pos[ci][k] - l['loc'][k] - offset[k] for k in range(3)])
+        for name in ('LiftOffset', 'RelativeLocation'):
+            set_tag(p, t, name, 10, rel, 'Vector')
+        rr = uc2props.get(p, t, 'RelativeRotation')
+        if rr:
+            rr.value = bytes(12)
+        e['data'] = uc2props.write(f, t, r)
+        n = 0
+        for a in mine:
+            x = g.get(int(a.get('SuggestedKeyFrame') or 0)) if a['cls'] == 'LiftExit' else None
+            if x and x not in pos:
+                pos[x] = uc1(a)
+                d = math.dist(pos[x], pos[ci])
+                links += [(d, x, ci), (d, ci, x)]
+                n += 1
+        print('lift %s: bot centre and %d exits' % (l['name'], n))
+    return pos, links, centres
+
+
+def build(p, dump, m1, chunks, offset, set_tag, lift=40.0, lifts=()):
     acts = json.load(open(os.path.join(dump, 'level', m1, 'actors.json')))
     off = offset
     uc1 = lambda a: (a['Location']['X'] + off[0], a['Location']['Y'] + off[1], a['Location']['Z'] + off[2] + lift)
     navc = ('PathNode', 'InventorySpot', 'PlayerStart', 'UCJumpSpot_CornerJump', 'LiftExit', 'LiftCenter')
     nav = [(i + 1, e) for i, e in enumerate(p.exports) if p.class_of(e) in navc]
-    pos = {}
+    # the dump's actors.json has no lift tags: properties.jsonl does
+    props = {}
+    for line in open(os.path.join(dump, 'properties.jsonl'), encoding='utf8'):
+        if '"Lift' in line:
+            d = json.loads(line)
+            if d['class'] in ('LiftExit', 'LiftCenter'):
+                props.setdefault(d['name'], d['props'])
+    lacts = [dict(props[a['name']], cls=a['cls'], name=a['name'], Location=a['Location'])
+             for a in acts if a['name'] in props]
+    pos, lift_links, centres = lift_points(p, lacts, lifts, uc1, offset, lift, set_tag)
     # InventorySpots follow their pickups; PlayerStarts are already moved
     for i, e in nav:
         f, t, r = uc2props.read(p, e['data'])
@@ -130,7 +185,7 @@ def build(p, dump, m1, chunks, offset, set_tag, lift=40.0):
     for i, s in zip(spare, spots):
         pos[i] = s
     tr = Tris(chunks, offset)
-    ids = sorted(pos)
+    ids = sorted(set(pos) - centres)
     edges = {i: [] for i in ids}
     for x in range(len(ids)):
         for y in range(x + 1, len(ids)):
@@ -161,16 +216,22 @@ def build(p, dump, m1, chunks, offset, set_tag, lift=40.0):
             if uc2props.get(p, t, 'Distance') and uc2props.get(p, t, 'CollisionRadius'):
                 specs.append(i + 1)
     # nearest neighbours first, so a cap on specs keeps short links
-    want = sorted((d, s, t) for s in ids for d, t in edges[s])
+    # (and the lifts' own before any)
+    want = [(d, s, t, 32) for d, s, t in lift_links] + \
+        sorted((d, s, t, 1) for s in ids for d, t in edges[s])
+    edges.update({c: [] for c in centres})
+    for d, s, t in lift_links:
+        edges[s].append((d, t))
+    ids = sorted(pos)
     out = {i: [] for i, _ in nav}
     k = 0
-    for d, s, t in want:
+    for d, s, t, how in want:
         if k >= len(specs):
             break
         e = p.exports[specs[k] - 1]
         f, tg, r = uc2props.read(p, e['data'], 0)
         for name, val in (('Distance', int(d)), ('Start', s), ('End', t), ('CollisionRadius', 120),
-                          ('CollisionHeight', 120), ('reachFlags', 1)):
+                          ('CollisionHeight', 120), ('reachFlags', how)):
             uc2props.get(p, tg, name).value = struct.pack('<i', val)
         e['data'] = uc2props.write(f, tg, r)
         out[s].append(specs[k])

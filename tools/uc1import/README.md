@@ -27,9 +27,9 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
 - A StaticMeshInstance's colour stream is the light the texture is
   **multiplied** by, doubled (black draws black; white washes the texture
   out). UC1 placed meshes keep the light UC1 baked for them (the dump's
-  `staticmesh_instances.json`, shadows included) at `UC1_BAKED_SCALE` 2;
-  BSP and terrain get the Light actors baked in (no shadows: the dump has
-  no lightmaps).
+  `staticmesh_instances.json`, shadows included) at `UC1_BAKED_SCALE` 1,
+  plus their zone's ambient light, which UC1 adds as it draws; BSP and
+  terrain get the lights baked in (the dump has no lightmaps).
 - Fighters and pickups are lit from the light list of the BSP leaf they
   stand in (Model leaves are (zone, first light); the list runs to a None).
   The UC1 map stands in host leaves whose lights are far off, so spare host
@@ -39,8 +39,12 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   light (Gael and Molten, 2026-12-24): falloff (1 - d/r) squared times the
   facing, about 1.5 x the light's colour (`UC1_LIGHT_FIT`, `UC1_FALLOFF`),
   over an ambient of 0.03 (`UC1_AMBIENT`; it was 0.12, which washed out
-  every dark corner), then the baked meshes' scale (`UC1_BAKED_SCALE` 2;
-  1 blacked out Gael's ceiling). It casts shadows: a light hidden
+  every dark corner) or the zone's ambient light. Suns (Sunlight actors)
+  have no falloff: facing times 1.25 x the colour (`UC1_SUN`). BSP comes
+  out 3 x as bright as the same light on a mesh (`UC1_BSP_SCALE`, from
+  Molten's floor in UC1), and its polygons are split to 256 units
+  (`UC1_EDGE`): whole, a floor's few corners stood in the walls' shadow
+  and all of it drew black. The bake casts shadows: a light hidden
   from a corner by any of the level's triangles adds nothing
   (`UC1_SHADOWS=0` turns it off; about a minute more per build). Without
   them Molten's bright orange lights reached through the rock and its
@@ -124,27 +128,37 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   (`UC1_NAV_LINKS`). Molten: 88 points, 413 links, one network; bots hunt.
 - Lava (`UC1_LAVA`): see the PhysicsVolume note above. UC2 ignores
   KillZ: set above every floor, it killed no one.
-- Water (UC1 FluidSurfaceInfo, `UC1_WATER`): a flat grid the sheet's size
-  (hexagonal rows are sqrt(3)/2 apart), drawn but not solid. UC2 ignores
-  Style on static meshes, so it can't be see-through; its texture is the
-  floor under it mixed half and half with the water shader's colour
-  (`UC1_WATER_MIX`), as UC1 draws the shader at half opacity over that
-  floor. Gael's pools show their grates through green, as in UC1.
-- DM-Gael goes into Acid Rain at `--offset 6031,43,1175` (Molten's middle).
-  Built first try: 96 path points, starts, pickups and both pools. UC1
-  reference frames from its starts are in the UC1 recomp's
-  screenshots/gael_ref (positions.txt has the spots); `UC1_SPAWN_AT=<i>`
-  puts the UC2 starts there for a matching view.
-- Lauren's spikes are a rendering fault, not level data: rare, gone for
-  runs at a time in one build, and the stray-visibility-test skip
-  (RECOMP_VIS_STRAY) fires in clean runs. Visibility tests draw with
-  colour on at many index counts (4 to 6260), most of them real geometry,
-  so the count alone can't pick out the strays.
-- Still open: the sky zone is the host's, the lava's glow and surface
-  motion are not imported, nor are emitters (Gael's steam, its red lamp
-  glows), and dealing the
-  chunks to the slots in reverse (`UC1_SLOT_REVERSE=1`, a test aid) put
-  wrong textures on some.
+- UC2 ignores an actor's Style on static meshes, but the mesh's *material*
+  blends. The host's Shaders, unused once its meshes are hidden, become
+  one each for UC1 materials that blend: alpha (Diffuse and Opacity) or
+  additive (OutputBlending 3), two-sided where UC1's are (`UC1_BLEND=0`
+  turns it off).
+- Water (UC1 FluidSurfaceInfo, `UC1_WATER`): a flat grid the sheet's size,
+  with the water shader's softened environment map, see-through.
+- The host actor's `Skins` and the host texture's `Detail` must go. Skins
+  drew over the new material (orange ground on Antalus, wrong textures on
+  some slots elsewhere), and Detail names another slot, with another
+  picture in it now (moss on bare rock).
+- Terrain: a layer's TerrainMatrix maps world to texture repeats. Each
+  square takes the last layer whose weight map covers it by half, so
+  layers meet at hard edges where UC1 blends them.
+- Sky: UC1's sky zone (`UC1_SKY`) goes round the host's SkyZoneInfo, at
+  full brightness, and the host's own sky draws nothing. Backdrop surfaces
+  (PF_FakeBackdrop) only block. Cloud layers don't move.
+- The host's zones take the UC1 zone's distance fog and ambient light
+  (`UC1_FOG`).
+- Lifts (`UC1_LIFTS`): UC1 Movers go on the host's three StandOpenTimed
+  lifts, with their LiftCenter and LiftExits, so bots use them; a fourth
+  goes on a spinner, without bot points.
+- Emitters (`UC1_EMITTERS`): UC1 sprite emitters become SpriteEmitters on
+  the host's 13 Emitter actors. A translucent sprite ignores Opacity, so
+  dimming is in its ColorScale. At most `UC1_FX_MAX` particles each; UC1's
+  on/off pulses are not kept.
+- Offsets that put the whole level in one host leaf of Acid Rain: Molten
+  7066,-2642,2132; Gael 6031,43,1175; Antalus -1832,6846,3236.
+- Still open: the lava's glow and surface motion, blended terrain layers,
+  fighters look dark in Molten and Gael, and the host's ambient sounds
+  still play.
 
 ## How a `.lin` works
 
