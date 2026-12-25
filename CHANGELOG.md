@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.2-beta (2026-12-25)
+
+- **Every fighter, costume and mutator is unlocked** from the start. Your
+  profile isn't changed.
+- Fixed objects flashing the wrong texture, or a wall vanishing, for a frame.
+- **Fewer stutters.** New shaders no longer hold up the frame, and the shader
+  cache is saved in the background. Frames are paced more evenly.
+- 3D sound is closer to the console: the right filter for each ear, the right
+  speakers, and the game's own low-pass and equalizer settings.
+- **Update button.** The title card shows when a newer release is out and can
+  download and install it for you, keeping your settings. Settings > System >
+  Updates: Notify (the default), Auto or Off. This version is the last one you
+  need to fetch by hand.
+- The last 20 plays' logs are kept in the `logs` folder, and the screen stays
+  awake while you play.
+- Known: rarely, the game can freeze during a match while the controller
+  rumbles.
+
 ## 0.9.1-beta (2026-12-22)
 
 - **Up to 16 fighters** per match: Settings > Gameplay > Fighters, in every
