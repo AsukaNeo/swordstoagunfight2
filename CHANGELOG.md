@@ -4,6 +4,8 @@
 
 - **Every fighter, costume and mutator is unlocked** from the start. Your
   profile isn't changed.
+- **Fixed matches that could drop to a few frames a second**, draw black walls
+  or crash soon after starting.
 - Fixed objects flashing the wrong texture, or a wall vanishing, for a frame.
 - **Fewer stutters.** New shaders no longer hold up the frame, and the shader
   cache is saved in the background. Frames are paced more evenly.
