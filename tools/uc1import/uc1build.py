@@ -83,7 +83,7 @@ def build(game, host, dump, m1, out, offset=None):
     shutil.copy(os.path.join(xt, m + '.xpr'), xpr_path)
     tex_xpr = uc2mesh.Xpr(xpr_path)
 
-    lv = uc1level.load(dump, m1)
+    lv = uc1level.load(dump, m1, os.path.join(out, '_uc1dds'))
     max_tris = int(os.environ.get('UC1_MAX_TRIS', '12000'))
     chunks = lv.chunks(max_tris)
     if offset is None:

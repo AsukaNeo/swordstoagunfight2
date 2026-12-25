@@ -35,7 +35,12 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   The UC1 map stands in host leaves whose lights are far off, so spare host
   Lights move to the UC1 lights and join those leaves' lists
   (`UC1_PAWN_LIGHTS=0` turns it off).
-- The Light actors' bake (BSP, terrain) casts shadows: a light hidden
+- The Light actors' bake (BSP, terrain) is fitted to UC1's own baked mesh
+  light (Gael and Molten, 2026-12-24): falloff (1 - d/r) squared times the
+  facing, about 1.5 x the light's colour (`UC1_LIGHT_FIT`, `UC1_FALLOFF`),
+  over an ambient of 0.03 (`UC1_AMBIENT`; it was 0.12, which washed out
+  every dark corner), then the baked meshes' scale (`UC1_BAKED_SCALE` 2;
+  1 blacked out Gael's ceiling). It casts shadows: a light hidden
   from a corner by any of the level's triangles adds nothing
   (`UC1_SHADOWS=0` turns it off; about a minute more per build). Without
   them Molten's bright orange lights reached through the rock and its
@@ -119,8 +124,25 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   (`UC1_NAV_LINKS`). Molten: 88 points, 413 links, one network; bots hunt.
 - Lava (`UC1_LAVA`): see the PhysicsVolume note above. UC2 ignores
   KillZ: set above every floor, it killed no one.
+- Water (UC1 FluidSurfaceInfo, `UC1_WATER`): a flat grid the sheet's size
+  (hexagonal rows are sqrt(3)/2 apart), drawn but not solid. UC2 ignores
+  Style on static meshes, so it can't be see-through; its texture is the
+  floor under it mixed half and half with the water shader's colour
+  (`UC1_WATER_MIX`), as UC1 draws the shader at half opacity over that
+  floor. Gael's pools show their grates through green, as in UC1.
+- DM-Gael goes into Acid Rain at `--offset 6031,43,1175` (Molten's middle).
+  Built first try: 96 path points, starts, pickups and both pools. UC1
+  reference frames from its starts are in the UC1 recomp's
+  screenshots/gael_ref (positions.txt has the spots); `UC1_SPAWN_AT=<i>`
+  puts the UC2 starts there for a matching view.
+- Lauren's spikes are a rendering fault, not level data: rare, gone for
+  runs at a time in one build, and the stray-visibility-test skip
+  (RECOMP_VIS_STRAY) fires in clean runs. Visibility tests draw with
+  colour on at many index counts (4 to 6260), most of them real geometry,
+  so the count alone can't pick out the strays.
 - Still open: the sky zone is the host's, the lava's glow and surface
-  motion (UC1's FluidSurfaceInfo) are not imported, and dealing the
+  motion are not imported, nor are emitters (Gael's steam, its red lamp
+  glows), and dealing the
   chunks to the slots in reverse (`UC1_SLOT_REVERSE=1`, a test aid) put
   wrong textures on some.
 

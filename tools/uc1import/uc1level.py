@@ -154,6 +154,111 @@ class Level:
                         tris.append(fix_normals(t))
             self.add(layer['Texture'], tris)
 
+    def fluids(self, cache):
+        """UC1 FluidSurfaceInfos (water sheets) as flat grids, drawn but not
+        solid (their corners carry the passable flag, like the banners).
+        A hexagonal grid of FluidXSize x FluidYSize points, FluidGridSpacing
+        apart (rows sqrt(3)/2 of that), centred on the actor. UC2 static
+        meshes draw opaque, so the texture is the shader's environment map
+        (a cubemap's side face) mixed half and half with its Opacity
+        texture's colour: UC1 draws the reflection at that opacity."""
+        from PIL import Image
+        props = {}
+        fn = os.path.join(self.out, 'properties.jsonl')
+        for line in open(fn):
+            if '"FluidSurfaceInfo"' in line:
+                d = json.loads(line)
+                props[d['name']] = d['props']
+        acts = json.load(open(os.path.join(self.out, 'level', self.m, 'actors.json')))
+        for a in acts:
+            if a['cls'] != 'FluidSurfaceInfo' or a.get('bHidden') or a['name'] not in props:
+                continue
+            pr = props[a['name']]
+            skin = (a.get('Skins') or [None])[0]
+            pr_ = pr
+            sp = pr_.get('FluidGridSpacing') or 24.0
+            hexa = pr_.get('FluidGridType', 'FGT_Hexagonal') == 'FGT_Hexagonal'
+            w = ((pr_.get('FluidXSize') or 2) - 1) * sp
+            h = ((pr_.get('FluidYSize') or 2) - 1) * sp * (math.sqrt(3) / 2 if hexa else 1.0)
+            loc = vec(a.get('Location'))
+            floor = self.floor_under(loc, w, h)
+            tex = self.water_texture(skin, cache, floor)
+            if not tex:
+                self.missing[skin] = self.missing.get(skin, 0) + 1
+                continue
+            # one repeat per the floor texture's size in units (UC1 draws
+            # the floor through the water); else the sheet's UTiles/VTiles
+            if floor:
+                us, vs_ = 1.0 / self.texs[floor]['usize'], 1.0 / self.texs[floor]['vsize']
+            else:
+                us = (pr.get('UTiles') or 1.0) / w
+                vs_ = (pr.get('VTiles') or 1.0) / h
+            # cells about 64 units, so the light bake has corners to work with
+            nx, ny = max(1, int(round(w / 64))), max(1, int(round(h / 64)))
+            pt = lambda i, j: ((loc[0] - w / 2 + w * i / nx, loc[1] - h / 2 + h * j / ny, loc[2]),
+                               (i / nx * w * us, j / ny * h * vs_), (0.0, 0.0, 1.0), None, True)
+            tris = []
+            for j in range(ny):
+                for i in range(nx):
+                    a_, b_, c_, d_ = pt(i, j), pt(i + 1, j), pt(i, j + 1), pt(i + 1, j + 1)
+                    # counter-clockwise from above, like the UC1 data
+                    tris += [(a_, b_, c_), (b_, d_, c_)]
+            self.add(tex, tris)
+            print('water %s: %.0f x %.0f at %s, %s' % (a['name'], w, h,
+                  ','.join('%.0f' % x for x in loc), tex))
+
+    def floor_under(self, loc, w, h):
+        """The texture with the most upward-facing area under a water sheet
+        (within 300 units below it), or None."""
+        area = {}
+        for tex, (verts, tris) in self.groups.items():
+            if tex.startswith('UC1Water.'):
+                continue
+            for t in tris:
+                p = [verts[i][0] for i in t]
+                cx, cy, cz = (sum(q[k] for q in p) / 3 for k in range(3))
+                if abs(cx - loc[0]) > w / 2 or abs(cy - loc[1]) > h / 2 or not (loc[2] - 300 < cz < loc[2]):
+                    continue
+                ux, uy, uz = (p[1][k] - p[0][k] for k in range(3))
+                vx, vy, vz = (p[2][k] - p[0][k] for k in range(3))
+                nz = ux * vy - uy * vx
+                area[tex] = area.get(tex, 0.0) + abs(nz) / 2
+        best = max(area, key=area.get) if area else None
+        return best if best and self.texs[best].get('png') and self.texs[best].get('usize') else None
+
+    def water_texture(self, mat, cache, floor=None):
+        """A texture entry for a water shader: its Diffuse environment map's
+        cubemap side face mixed with its Opacity texture's colour; with a
+        floor texture, half that colour over the floor, as UC1 blends the
+        shader at half opacity over what lies under it."""
+        m = self.mats.get(mat)
+        if not m:
+            return self.texture(mat)
+        pr = m['props']
+        env = self.mats.get(pr.get('Diffuse') or '', {})
+        cube = env.get('props', {}).get('Material') or env.get('base_texture') or m.get('base_texture')
+        ct = self.texs.get(cube or '')
+        if not ct or not ct.get('faces'):
+            return self.texture(mat)
+        from PIL import Image
+        face = Image.open(os.path.join(self.out, ct['faces'][0])).convert('RGB').resize((64, 64), Image.BILINEAR)
+        op = self.texture(pr.get('Opacity'))
+        if op and self.texs[op].get('png'):
+            tint = Image.open(os.path.join(self.out, self.texs[op]['png'])).convert('RGB').resize((64, 64))
+            face = Image.blend(face, tint, float(os.environ.get('UC1_WATER_TINT', '0.5')))
+        name = 'UC1Water.' + mat
+        if floor:
+            fl = Image.open(os.path.join(self.out, self.texs[floor]['png'])).convert('RGB')
+            fl = fl.resize((min(256, fl.size[0]), min(256, fl.size[1])), Image.LANCZOS)
+            avg = face.resize((1, 1), Image.BOX).getpixel((0, 0))
+            face = Image.blend(fl, Image.new('RGB', fl.size, avg), float(os.environ.get('UC1_WATER_MIX', '0.5')))
+            name += '.' + floor
+        os.makedirs(cache, exist_ok=True)
+        png = os.path.join(os.path.abspath(cache), name + '.png')
+        face.save(png)
+        self.texs[name] = {'path': name, 'png': png, 'usize': face.size[0], 'vsize': face.size[1], 'format': 'RGB8'}
+        return name
+
     def bsp(self):
         # The dump scales a surface's UVs by its texture's USize/VSize, or by
         # 1 when the material is not a texture (a TexPanner on a procedural
@@ -376,7 +481,15 @@ def bake_light(lv, verts, scale=1.0):
     P = np.array([v[0] for v in verts], np.float32)
     N = np.array([v[2] for v in verts], np.float32)
     N /= np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-6)
-    acc = np.full((len(verts), 3), float(os.environ.get('UC1_AMBIENT', '0.12')), np.float32)
+    # In UC1's baked units (the meshes' colour streams), fitted to them on
+    # Gael and Molten (2026-12-24): falloff (1 - d/r) squared times the
+    # facing beats the linear falloff, at about 1.5 x the light's colour,
+    # over an ambient of about 0.03. The whole bake then takes the baked
+    # meshes' scale (UC1_BAKED_SCALE), so BSP and meshes agree.
+    bs = float(os.environ.get('UC1_BAKED_SCALE', '2.0'))
+    gain = float(os.environ.get('UC1_LIGHT_FIT', '1.5'))
+    power = float(os.environ.get('UC1_FALLOFF', '2'))
+    acc = np.full((len(verts), 3), float(os.environ.get('UC1_AMBIENT', '0.03')), np.float32)
     # corners with UC1's baked light keep it (times UC1_BAKED_SCALE); the
     # rest (BSP, terrain) get the Light actors below
     has = np.array([len(v) > 3 and v[3] is not None for v in verts])
@@ -387,7 +500,7 @@ def bake_light(lv, verts, scale=1.0):
         r = 25.0 * (a.get('LightRadius', 0) + 1)
         d = L - P
         dist = np.linalg.norm(d, axis=1)
-        f = np.clip(1 - dist / r, 0, 1) * np.clip((d * N).sum(1) / np.maximum(dist, 1e-3), 0, 1)
+        f = np.clip(1 - dist / r, 0, 1) ** power * np.clip((d * N).sum(1) / np.maximum(dist, 1e-3), 0, 1)
         if shadows:
             idx = np.nonzero((f > 0) & ~has)[0]
             if len(idx):
@@ -396,13 +509,13 @@ def bake_light(lv, verts, scale=1.0):
                 # each corner starts a little off its surface, so it does not
                 # shadow itself
                 f[idx[~_lit(P[idx] + N[idx] * 2.0, L, T[near])]] = 0
-        acc += f[:, None] * np.array(light_colour(a.get('LightHue', 0),
+        acc += gain * f[:, None] * np.array(light_colour(a.get('LightHue', 0),
                                                    a.get('LightSaturation', 255),
                                                    a.get('LightBrightness', 64)), np.float32)
+    acc *= bs
     if has.any():
-        bs = float(os.environ.get('UC1_BAKED_SCALE', '2.0'))
         acc[has] = np.array([v[3] for v in verts if len(v) > 3 and v[3] is not None],
-                            np.float32) * bs / scale
+                            np.float32) * bs
     c = np.clip(acc * scale * 255, 0, 255).astype(np.uint8)
     out = np.full((len(verts), 4), 255, np.uint8)
     out[:, 0], out[:, 1], out[:, 2] = c[:, 2], c[:, 1], c[:, 0]
@@ -437,12 +550,14 @@ def fix_normals(t):
     return tuple((v[0], v[1], v[2] if v[2] is not None else n) + tuple(v[3:]) for v in t)
 
 
-def load(out, m):
+def load(out, m, cache=None):
     lv = Level(out, m)
     lv.bsp()
     if os.environ.get('UC1_TERRAIN', '1') == '1':
         lv.terrain()
     lv.actors()
+    if os.environ.get('UC1_WATER', '1') == '1':
+        lv.fluids(cache or '_uc1water')
     return lv
 
 
