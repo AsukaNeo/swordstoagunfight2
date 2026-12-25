@@ -36,11 +36,8 @@ def allow_list(game_exe):
     return {
         "swordstoagunfight2.exe": game_exe,
         "README.txt": None,                     # generated
-        # The Vulkan pipelines play needs, built in the background from the start so
-        # a first start hitches less: pipeline descriptions and our own generated
-        # SPIR-V, no game data (toolkit [pl2]). From a dev build's
-        # shadercache\vulkan.pipelist; copy a longer play's over it to grow it.
-        "vulkan.pipelist": os.path.join(ROOT, "assets", "vulkan.pipelist"),
+        # No vulkan.pipelist: its vertex shaders are translated from the game's own
+        # vertex programs. Each player's PC builds its own in shadercache.
         "licenses/swordstoagunfight2-LICENSE.txt": os.path.join(ROOT, "LICENSE"),
         "licenses/swordstoagunfight2-NOTICE.txt": os.path.join(ROOT, "NOTICE"),
         "licenses/xboxrecomp-LICENSE.txt": os.path.join(TOOLKIT, "LICENSE"),
@@ -52,7 +49,7 @@ def allow_list(game_exe):
 
 
 FORBIDDEN_EXT = (".xbe", ".iso", ".xiso", ".wma", ".xmv", ".bik", ".wav", ".bmp",
-                 ".png", ".log", ".c", ".h", ".pdb", ".json", ".zal", ".geo", ".txr")
+                 ".png", ".log", ".c", ".h", ".pdb", ".json", ".zal", ".geo", ".txr", ".pipelist")
 
 
 def run(cmd):
