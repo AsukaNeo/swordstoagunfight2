@@ -21071,7 +21071,7 @@ index fa82d87..a6fbfe3 100644
 +    return *(volatile uint32_t *)&s_gpu.flips;
 +}
 diff --git a/src/kernel/nv2a_pb_scan.c b/src/kernel/nv2a_pb_scan.c
-index a339477..3788999 100644
+index a339477..dc66505 100644
 --- a/src/kernel/nv2a_pb_scan.c
 +++ b/src/kernel/nv2a_pb_scan.c
 @@ -38,7 +38,10 @@ static int s_seen_count;
@@ -21181,7 +21181,7 @@ index a339477..3788999 100644
              s_get = put, s_pend_left = 0;
              break;
          }
-@@ -504,16 +541,71 @@ int nv2a_pb_dma_walk(void)
+@@ -504,16 +541,95 @@ int nv2a_pb_dma_walk(void)
  static int s_in_call;
  int nv2a_pb_scan_in_call(void) { return s_in_call; }
  
@@ -21228,6 +21228,19 @@ index a339477..3788999 100644
 +    return on;
 +}
 +
++/* [pj1] How often the corner cases round a prebuilt pushbuffer come up. */
++static unsigned s_pj1[4];
++static void pb_note_pj1(int k)
++{
++    static const char *const what[4] = {
++        "PUT stopped inside D3D's words after a prebuilt pushbuffer (kept for the next segment)",
++        "a return past PUT did not meet the next segment",
++        "a wrap's JUMP lay past prebuilt pushbuffers",
++        "a JUMP in the ring ended a segment early" };
++    if (s_pj1[k]++ < 4 || (s_pj1[k] & 1023) == 0)
++        fprintf(stderr, "[PB] %s (%u)\n", what[k], s_pj1[k]);
++}
++
  static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
                                  uint32_t *jumps, uint32_t *unknown)
  {
@@ -21240,8 +21253,19 @@ index a339477..3788999 100644
 +    uint32_t call_site = 0;               /* the ring word after the JUMP out */
 +
 +    if (!in_call && s_resume_va) {
++        /* [pj1] PUT can stop inside those words: the note is kept until a
++         * segment reaches past them. Dropped, the walk read them as
++         * commands, the return address as a header that swallowed the next
++         * dozen words, and lost the state and draws up to where it found its
++         * feet again (a mesh drawn with the last one's texture for a frame). */
++        if (s_resume_va > end_va && s_resume_va - va <= 64u) {
++            pb_note_pj1(0);
++            return 0;
++        }
 +        if (s_resume_va > va && s_resume_va <= end_va)
 +            va = s_resume_va;
++        else if (s_resume_va != va)
++            pb_note_pj1(1);
 +        s_resume_va = 0;
 +    }
  
@@ -21253,7 +21277,7 @@ index a339477..3788999 100644
          /* The 4 MB bounds are guesses: a pushbuffer near the top of the
           * window ends where the window does, and a target past it (data
           * read as a CALL or JUMP) is not followed. */
-@@ -522,6 +614,7 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+@@ -522,6 +638,7 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
          if (end_va > window_end)
              end_va = window_end;
          w = *(const uint32_t *)(mem + va);
@@ -21261,7 +21285,7 @@ index a339477..3788999 100644
          va += 4;
          words++;
  
-@@ -529,8 +622,103 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+@@ -529,8 +646,105 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
              uint32_t target = (w & 3u) == 1u ? (w & 0xFFFFFFFCu)
                                               : (w & 0x1FFFFFFCu);
              (*jumps)++;
@@ -21360,6 +21384,8 @@ index a339477..3788999 100644
 +                        }
 +                    }
 +                }
++                if (end_va - va > 8 && end_va > va)
++                    pb_note_pj1(3);
 +                g_pb_jump_target = target & 0x0FFFFFFFu;   /* [pb2] */
 +                g_pb_jump_seen = 1;
 +                break;
@@ -21367,7 +21393,7 @@ index a339477..3788999 100644
              va = 0x80000000u | (target & 0x0FFFFFFFu);
              end_va = va + 0x400000u;
              continue;
-@@ -556,14 +744,35 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+@@ -556,14 +770,35 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
              uint32_t method =  w & 0x1FFCu;
              int noninc = (w & 0xE0000000u) == 0x40000000u;
  
@@ -21404,7 +21430,7 @@ index a339477..3788999 100644
                      if (s_exec_enabled)
                          exec_word(subch, m, *(const uint32_t *)(mem + va));
                  }
-@@ -574,6 +783,18 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+@@ -574,6 +809,18 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
              continue;
          }
          (*unknown)++;
@@ -21423,7 +21449,7 @@ index a339477..3788999 100644
      }
      return words;
  }
-@@ -599,6 +820,27 @@ void nv2a_pb_scan_segment(uint32_t start_va, uint32_t end_va)
+@@ -599,6 +846,42 @@ void nv2a_pb_scan_segment(uint32_t start_va, uint32_t end_va)
      s_tot_segments++;
  }
  
@@ -21447,6 +21473,21 @@ index a339477..3788999 100644
 +            va += ((w >> 18) & 0x7FFu) * 4u;          /* skip the parameters */
 +    }
 +    return 0;
++}
++/* [pj1] The ring's own JUMP at or after va: JUMPs out to prebuilt
++ * pushbuffers, below the ring or above it, are passed over, each with the
++ * words D3D keeps after it (read as commands, the first of them hid the
++ * JUMP that wraps). As nv2a_pb_find_jump otherwise. */
++uint32_t nv2a_pb_find_ring_jump(uint32_t va, uint32_t end_va, uint32_t *target)
++{
++    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
++    unsigned out = 0;
++    uint32_t at = nv2a_pb_find_jump(va, end_va, target);
++    while (at && pb_follow_jumps() && !pb_in_ring(*target) && out++ < 4096)
++        at = nv2a_pb_find_jump(pb_ring_after_jump(mem, at + 4), end_va, target);
++    if (at && out)
++        pb_note_pj1(2);
++    return at;
 +}
  /* Where the first top-level JUMP from va points, and the address just past
   * it, without running anything (0: none before end_va or the window's end). */
@@ -27434,7 +27475,7 @@ index 0000000..f60266e
 +#endif /* XR_VK_DYNAMIC */
 +#endif /* RECOMP_VK_DYN_H */
 diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
-index 36739a1..a6ffb36 100644
+index 36739a1..58e0662 100644
 --- a/src/kernel/xbox_memory_layout.c
 +++ b/src/kernel/xbox_memory_layout.c
 @@ -74,6 +74,17 @@ static HANDLE g_mapping_handle = NULL;
@@ -28021,7 +28062,7 @@ index 36739a1..a6ffb36 100644
                  /* Survey the segment the title just submitted, once. */
                  {
                      extern void nv2a_pb_scan(uint32_t);
-@@ -1836,19 +2030,80 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1836,19 +2030,73 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                           * wrap, not a rewind: the scan follows the JUMP the
                           * title left at the wrap. Without one, the ring is
                           * taken to start at the lowest PUT seen. */
@@ -28059,7 +28100,7 @@ index 36739a1..a6ffb36 100644
 +                                        nv2a_pb_scan_segment(XBOX_CONTIG_BASE | (last_put & 0x0FFFFFFFu),
 +                                                     XBOX_CONTIG_BASE | (put_hi   & 0x0FFFFFFFu));
 +                                } else {
-+                                    extern uint32_t nv2a_pb_find_jump(uint32_t, uint32_t, uint32_t *);
++                                    extern uint32_t nv2a_pb_find_ring_jump(uint32_t, uint32_t, uint32_t *);
 +                                    uint32_t tgt = 0;                 /* [pb3] */
 +                                    uint32_t from = XBOX_CONTIG_BASE | (last_put & 0x0FFFFFFFu);
 +                                    {   /* D3D's own words after a prebuilt pushbuffer's JUMP: not commands */
@@ -28068,15 +28109,8 @@ index 36739a1..a6ffb36 100644
 +                                        if (r > from && r - from <= 64u)
 +                                            from = r;
 +                                    }
-+                                    uint32_t at = nv2a_pb_find_jump(from, from + 0x100000u, &tgt);
-+                                    {   /* skip JUMPs out to prebuilt pushbuffers: not the wrap */
-+                                        extern volatile uint32_t g_pb_ring_lo;
-+                                        const char *fj = getenv("RECOMP_PB_FOLLOW_JUMPS");
-+                                        unsigned guard = 0;
-+                                        while (fj && atoi(fj) && at && g_pb_ring_lo
-+                                               && tgt + 0x1000u < g_pb_ring_lo && guard++ < 4096)
-+                                            at = nv2a_pb_find_jump(at + 4, from + 0x100000u, &tgt);
-+                                    }
++                                    /* past JUMPs out to prebuilt pushbuffers: not the wrap [pj1] */
++                                    uint32_t at = nv2a_pb_find_ring_jump(from, from + 0x100000u, &tgt);
 +                                    g_pb_jump_seen = at != 0;
 +                                    g_pb_jump_target = tgt;
 +                                    if (at && tgt <= (put & 0x0FFFFFFFu)) {
@@ -28111,7 +28145,7 @@ index 36739a1..a6ffb36 100644
                          }
                      }
                      /* Periodic, because what the title submits at init is not
-@@ -1878,6 +2133,8 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1878,6 +2126,8 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                      get_written = put;
                  }
                  last_put = put; last_put_ms = now_ms;
@@ -28120,7 +28154,7 @@ index 36739a1..a6ffb36 100644
                  /* GET as well as PUT. A title that stops submitting has either
                   * finished or is spinning on the GPU catching up, and only GET
                   * tells those apart -- D3D waits for GET to reach PUT before it
-@@ -1887,7 +2144,11 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1887,7 +2137,11 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                   * in its device struct rather than assuming 0xFD800000, and
                   * mirroring the wrong block leaves it spinning on a GET that
                   * never moves. */
@@ -28133,7 +28167,7 @@ index 36739a1..a6ffb36 100644
                      uint32_t g = *(volatile uint32_t *)
                                   ((char *)regs + NV2A_USER_DMA_GET);
                      fprintf(stderr, "  [NV2A] DMA_PUT = 0x%08X  DMA_GET = "
-@@ -1919,11 +2180,17 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1919,11 +2173,17 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
           * which silently breaks every timeout that polls it: Halo's DHCP setup
           * waits on a tick deadline that never arrives and spins forever bringing
           * up XNet. A live clock is also just the truth -- KeTickCount ticks on
@@ -28154,7 +28188,7 @@ index 36739a1..a6ffb36 100644
          Sleep(0);  /* yield; the waiter is spinning on another core */
      }
      return 0;
-@@ -2003,6 +2270,17 @@ extern volatile uint32_t g_icall_trace_idx;
+@@ -2003,6 +2263,17 @@ extern volatile uint32_t g_icall_trace_idx;
  void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
                                uint32_t edi0, uint32_t esp0)
  {
@@ -28172,7 +28206,7 @@ index 36739a1..a6ffb36 100644
      enum { SLOTS = 32 };
      static uint32_t seen[SLOTS];
      static uint64_t hits[SLOTS];
-@@ -2073,13 +2351,19 @@ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
+@@ -2073,13 +2344,19 @@ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
   * guest-only longjmp is not enough; in short, the recompiled frames are C
   * frames and something has to unwind them.
   *
@@ -28195,7 +28229,7 @@ index 36739a1..a6ffb36 100644
      jmp_buf  native;
  } recomp_jmp_slot;
  
-@@ -2088,24 +2372,32 @@ static RECOMP_TLS int             s_jmp_used;
+@@ -2088,24 +2365,32 @@ static RECOMP_TLS int             s_jmp_used;
  
  jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
  {
@@ -28234,7 +28268,7 @@ index 36739a1..a6ffb36 100644
              continue;
  
          /* The callee-saved registers and the stack, exactly as the CRT's
-@@ -2718,6 +3010,17 @@ static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
+@@ -2718,6 +3003,17 @@ static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
                  WD_NV2A(NV2A_PFIFO_DMA_PUT), WD_NV2A(NV2A_PFIFO_DMA_GET),
                  WD_NV2A(NV2A_PFIFO_REF), WD_NV2A(NV2A_PFIFO_DMA_SUBROUTINE));
  #undef WD_NV2A
@@ -28252,7 +28286,7 @@ index 36739a1..a6ffb36 100644
      }
  
      for (i = 0; i < 400 && esp; i++) {
-@@ -2745,11 +3048,15 @@ static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
+@@ -2745,11 +3041,15 @@ static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
      return 0;
  }
  
@@ -28268,7 +28302,7 @@ index 36739a1..a6ffb36 100644
      if (!secs || !*secs)
          return;
      s_watchdog_secs = (unsigned)atoi(secs);
-@@ -2768,6 +3075,166 @@ void xbox_WatchdogStart(void)
+@@ -2768,6 +3068,166 @@ void xbox_WatchdogStart(void)
          CloseHandle(h);
  }
  
@@ -28435,7 +28469,7 @@ index 36739a1..a6ffb36 100644
  /* SSE. 128 bits of architectural state, per-thread like the rest. */
  RECOMP_TLS RecompMmx g_mm0, g_mm1, g_mm2, g_mm3;
  RECOMP_TLS RecompMmx g_mm4, g_mm5, g_mm6, g_mm7;
-@@ -3503,7 +3970,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -3503,7 +3963,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          g_nv2a_memory = layout_commit_at((LPVOID)nv2a_native, XBOX_NV2A_SIZE);
          /* The pushbuffer survey rides on the same poll, so either
           * variable arms it. */
@@ -28444,7 +28478,7 @@ index 36739a1..a6ffb36 100644
          s_nv2a_trace = getenv("RECOMP_NV2A_TRACE") != NULL
                      || getenv("RECOMP_PB_SCAN") != NULL
                      || getenv("RECOMP_PB_EXEC") != NULL;
-@@ -3775,6 +4242,45 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -3775,6 +4235,45 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                  (int)((mirrors_ok + 1) * g_memory_size / (1024 * 1024)));
      }
  
@@ -28490,7 +28524,7 @@ index 36739a1..a6ffb36 100644
      /* Guest address space above the mirrors, for titles that ask for a specific
       * high address. RECOMP_EXT_VMA; a no-op without it. Straight after the
       * mirrors, while a fixed host address is still likely to be free. */
-@@ -3844,6 +4350,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -3844,6 +4343,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
              ? layout_map_view(g_contig_mapping, tiled_size,
                                (LPVOID)tiled_native)
              : NULL;
@@ -28498,7 +28532,7 @@ index 36739a1..a6ffb36 100644
          if (g_tiled_view) {
              /* Prove the alias rather than assert it. Everything the title
               * renders goes through this window and is read back through the
-@@ -3960,6 +4467,11 @@ void xbox_MemoryLayoutShutdown(void)
+@@ -3960,6 +4460,11 @@ void xbox_MemoryLayoutShutdown(void)
       * tiled alias, and every one of those comes back as "failed" while init
       * still returns TRUE because they are best-effort. The result is a layout
       * that looks initialised and has no device apertures at all. */
@@ -28510,7 +28544,7 @@ index 36739a1..a6ffb36 100644
      if (g_tiled_view) {
          UnmapViewOfFile(g_tiled_view);
          g_tiled_view = NULL;
-@@ -4115,7 +4627,7 @@ int xbox_HeapReclaimEnabled(void)
+@@ -4115,7 +4620,7 @@ int xbox_HeapReclaimEnabled(void)
  {
      static int on = -1;
      if (on < 0)
@@ -28519,7 +28553,7 @@ index 36739a1..a6ffb36 100644
      return on;
  }
  
-@@ -4145,6 +4657,42 @@ static int heap_insert_free(int at, uint32_t addr, uint32_t size)
+@@ -4145,6 +4650,42 @@ static int heap_insert_free(int at, uint32_t addr, uint32_t size)
      return 1;
  }
  
@@ -28562,7 +28596,7 @@ index 36739a1..a6ffb36 100644
  /* Take exactly `size` bytes, aligned, out of free block `i`; what is left in
   * front of and behind the piece stays free. Returns 0 when the block has no
   * room for them. Caller holds g_heap_lock. */
-@@ -4442,6 +4990,194 @@ static void contig_take(uint32_t first, uint32_t n)
+@@ -4442,6 +4983,194 @@ static void contig_take(uint32_t first, uint32_t n)
          g_contig_first_free++;
  }
  
@@ -28757,7 +28791,7 @@ index 36739a1..a6ffb36 100644
  /* Whether page q may start or extend a new block.
   *
   * The first pass also keeps out of the loaded image's physical range. Here
-@@ -4497,6 +5233,8 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4497,6 +5226,8 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      if (limit > CONTIG_USABLE) limit = CONTIG_USABLE;
  
      contig_lock();
@@ -28766,7 +28800,7 @@ index 36739a1..a6ffb36 100644
      if (lo_page < g_contig_first_free) lo_page = g_contig_first_free;
      for (pass = contig_avoid_image() ? 0 : 1; pass < 2 && !result; pass++) {
          int avoid = pass == 0;
-@@ -4523,6 +5261,15 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4523,6 +5254,15 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      if (result) {
          g_contig_allocs++;
          contig_report("alloc", result, n);
@@ -28782,7 +28816,7 @@ index 36739a1..a6ffb36 100644
      } else {
          uint32_t best = 0, run = 0;
          for (q = 0; q < CONTIG_USABLE; q++) {
-@@ -4539,12 +5286,18 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4539,12 +5279,18 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      }
      contig_unlock();
  
@@ -28803,7 +28837,7 @@ index 36739a1..a6ffb36 100644
          memset((void *)((uintptr_t)result + g_memory_offset), 0,
                 (size_t)n * CONTIG_PAGE);
      }
-@@ -4613,13 +5366,19 @@ int xbox_ContiguousFree(uint32_t va)
+@@ -4613,13 +5359,19 @@ int xbox_ContiguousFree(uint32_t va)
          }
          return 0;
      }
@@ -28828,7 +28862,7 @@ index 36739a1..a6ffb36 100644
      contig_unlock();
      return 1;
  }
-@@ -4672,190 +5431,52 @@ uint32_t xbox_ContiguousInUseBytes(void)
+@@ -4672,190 +5424,52 @@ uint32_t xbox_ContiguousInUseBytes(void)
      return g_contig_pages_in_use * CONTIG_PAGE;
  }
  
@@ -29052,7 +29086,7 @@ index 36739a1..a6ffb36 100644
  }
  
  
-@@ -5015,15 +5636,9 @@ uint32_t xbox_HeapBlockSize(uint32_t xbox_va)
+@@ -5015,15 +5629,9 @@ uint32_t xbox_HeapBlockSize(uint32_t xbox_va)
      if (!xbox_va)
          return 0;
      AcquireSRWLockShared(&g_heap_lock);
@@ -29071,7 +29105,7 @@ index 36739a1..a6ffb36 100644
      ReleaseSRWLockShared(&g_heap_lock);
      return r;
  }
-@@ -5042,10 +5657,8 @@ void xbox_HeapFree(uint32_t xbox_va)
+@@ -5042,10 +5650,8 @@ void xbox_HeapFree(uint32_t xbox_va)
                  frees, xbox_va, g_heap_block_count);
          fflush(stderr);
      }
@@ -29084,7 +29118,7 @@ index 36739a1..a6ffb36 100644
          g_heap_blocks[i].free = 1; g_heap_blocks[i].named = 0;
          if (++matched % 512 == 0) {
              fprintf(stderr, "  [HEAP] frees=%d matched=%d blocks=%d\n",
-@@ -5063,7 +5676,7 @@ void xbox_HeapFree(uint32_t xbox_va)
+@@ -5063,7 +5669,7 @@ void xbox_HeapFree(uint32_t xbox_va)
           * An emptied slot keeps its address: heap_block_at binary-searches
           * the table by address. */
          {
@@ -29093,7 +29127,7 @@ index 36739a1..a6ffb36 100644
              if (xbox_HeapReclaimEnabled()) {
                  while (n < g_heap_block_count && g_heap_blocks[n].size == 0) n++;
                  while (p >= 0 && g_heap_blocks[p].size == 0) p--;
-@@ -5071,18 +5684,13 @@ void xbox_HeapFree(uint32_t xbox_va)
+@@ -5071,18 +5677,13 @@ void xbox_HeapFree(uint32_t xbox_va)
              if (n < g_heap_block_count && g_heap_blocks[n].free &&
                  g_heap_blocks[i].addr + g_heap_blocks[i].size == g_heap_blocks[n].addr) {
                  g_heap_blocks[i].size += g_heap_blocks[n].size;
