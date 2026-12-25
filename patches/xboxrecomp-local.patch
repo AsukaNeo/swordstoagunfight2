@@ -1355,10 +1355,127 @@ index 3a3996f..115f6fe 100644
  static inline void stl_le_phys(void *as, hwaddr addr, uint32_t val) {
      (void)as;
 diff --git a/src/apu/apu_state.h b/src/apu/apu_state.h
-index f17f75f..9324ed0 100644
+index f17f75f..2d4bdb8 100644
 --- a/src/apu/apu_state.h
 +++ b/src/apu/apu_state.h
-@@ -386,6 +386,9 @@ typedef struct MCPXAPUVoiceFilter {
+@@ -153,7 +153,6 @@ typedef struct DSPState {
+ typedef struct {
+     float f;
+     float q;
+-    float qnrm;
+     float h;
+     float b;
+     float l;
+@@ -165,7 +164,6 @@ typedef struct {
+ static inline void setup_svf(sv_filter *sv, float fc, float q, int t) {
+     sv->f = fc;
+     sv->q = q;
+-    sv->qnrm = (float)sqrt(sv->q / 2.0 + 0.01);
+     switch (t) {
+     case F_LP: sv->op = &(sv->l); break;
+     case F_HP: sv->op = &(sv->h); break;
+@@ -175,11 +173,14 @@ static inline void setup_svf(sv_filter *sv, float fc, float q, int t) {
+     }
+ }
+ 
++/* The voice filter's coefficients describe the plain filter: f = 2 sin(pi fc
++ * / 48000) and damping q = 10^(-dB/20) for a DLS2 resonance of dB, which puts
++ * the lowpass at 0 dB below the cutoff and at the resonance's gain at it, as
++ * DLS2 defines them. So the input is not scaled by q and the band is not
++ * soft-limited: both lowered the whole response as the resonance rose. */
+ static inline float run_svf(sv_filter *sv, float in) {
+     float out;
+-    in = sv->qnrm * in;
+     for (int i = 0; i < F_R; i++) {
+-        sv->b = flush_to_zero(sv->b - sv->b * sv->b * sv->b * 0.001f);
+         sv->h = flush_to_zero(in - sv->l - sv->q * sv->b);
+         sv->b = sv->b + sv->f * sv->h;
+         sv->l = flush_to_zero(sv->l + sv->f * sv->b);
+@@ -201,10 +202,16 @@ static inline float run_svf(sv_filter *sv, float in) {
+ #define HRTF_BUFLEN             (HRTF_NUM_TAPS + HRTF_MAX_DELAY_SAMPLES)
+ #define HRTF_PARAM_SMOOTH_ALPHA 0.01f
+ 
++/* [hr1] The history is kept twice over (buf[i] == buf[i + HRTF_BUFLEN]) so a
++ * tap reads it without wrapping, and the coefficients stop being smoothed
++ * once a step leaves them unchanged (settled), until new targets come. Same
++ * output, bit for bit; the filter was most of the APU thread's time with
++ * many 3D voices (Unreal Championship's tutorial: 74% of a core). */
+ typedef struct {
+     int buf_pos;
++    int settled;
+     struct {
+-        float buf[HRTF_BUFLEN];
++        float buf[2 * HRTF_BUFLEN];
+         float hrir_coeff_cur[HRTF_NUM_TAPS];
+         float hrir_coeff_tar[HRTF_NUM_TAPS];
+     } ch[2];
+@@ -225,6 +232,7 @@ static inline void hrtf_filter_clear_history(HrtfFilter *f) {
+ static inline void
+ hrtf_filter_set_target_params(HrtfFilter *f, float hrir_coeff[2][HRTF_NUM_TAPS],
+                               float itd) {
++    f->settled = 0;
+     f->itd_tar = fmaxf(-(float)HRTF_MAX_DELAY_SAMPLES,
+                         fminf(itd, (float)HRTF_MAX_DELAY_SAMPLES));
+     for (int ch = 0; ch < 2; ch++) {
+@@ -246,14 +254,24 @@ static inline float hrtf_filter_smooth_param(float cur, float tar) {
+ }
+ 
+ static inline void hrtf_filter_step_parameters(HrtfFilter *f) {
++    int changed = 0;
++    if (f->settled)
++        return;
+     for (int ch = 0; ch < 2; ch++) {
+         float *cc = f->ch[ch].hrir_coeff_cur;
+         float *ct = f->ch[ch].hrir_coeff_tar;
+         for (int k = 0; k < HRTF_NUM_TAPS; k++) {
+-            cc[k] = hrtf_filter_smooth_param(cc[k], ct[k]);
++            float v = hrtf_filter_smooth_param(cc[k], ct[k]);
++            changed |= v != cc[k];
++            cc[k] = v;
+         }
+     }
+-    f->itd_cur = hrtf_filter_smooth_param(f->itd_cur, f->itd_tar);
++    {
++        float v = hrtf_filter_smooth_param(f->itd_cur, f->itd_tar);
++        changed |= v != f->itd_cur;
++        f->itd_cur = v;
++    }
++    f->settled = !changed;
+ }
+ 
+ static inline void hrtf_filter_process(HrtfFilter *f,
+@@ -264,20 +282,21 @@ static inline void hrtf_filter_process(HrtfFilter *f,
+         for (int ch = 0; ch < 2; ch++) {
+             float *buf = f->ch[ch].buf;
+             float *coeff = f->ch[ch].hrir_coeff_cur;
+-            buf[f->buf_pos] = in[n][ch];
++            buf[f->buf_pos] = buf[f->buf_pos + HRTF_BUFLEN] = in[n][ch];
+             float d = f->itd_cur * (ch == 0 ? +1.0f : -1.0f);
+             if (d < 0.0f) d = 0.0f;
+             int di = (int)d;
+             float dfrac = d - di;
+             float acc = 0.0f;
+-            for (int k = 0; k < HRTF_NUM_TAPS; k++) {
+-                int idx1 = (f->buf_pos - di - k + HRTF_BUFLEN) % HRTF_BUFLEN;
+-                float s = buf[idx1];
+-                if (dfrac > 0.0f) {
+-                    int idx2 = (idx1 - 1 + HRTF_BUFLEN) % HRTF_BUFLEN;
+-                    s = s * (1 - dfrac) + buf[idx2] * dfrac;
+-                }
+-                acc += coeff[k] * s;
++            /* buf_pos - di - k, wrapped, is the same slot as this index into
++             * the doubled history: always within 1 .. 2 * HRTF_BUFLEN - 1. */
++            const float *at = buf + f->buf_pos + HRTF_BUFLEN - di;
++            if (dfrac > 0.0f) {
++                for (int k = 0; k < HRTF_NUM_TAPS; k++)
++                    acc += coeff[k] * (at[-k] * (1 - dfrac) + at[-k - 1] * dfrac);
++            } else {
++                for (int k = 0; k < HRTF_NUM_TAPS; k++)
++                    acc += coeff[k] * at[-k];
+             }
+             out[n][ch] = acc;
+         }
+@@ -386,6 +405,9 @@ typedef struct MCPXAPUVoiceFilter {
      float rs_last[2], rs_next[2], rs_pos;
      int   rs_have;
      sv_filter svf[2];
@@ -1368,7 +1485,7 @@ index f17f75f..9324ed0 100644
      HrtfFilter hrtf;
      float gain_prev[8];     /* each bin's gain at the end of the last frame */
      bool gain_valid;
-@@ -494,6 +497,7 @@ struct MCPXAPUState {
+@@ -494,6 +516,7 @@ struct MCPXAPUState {
      /* The sequencer's sample counter (what XGSCNT reads back). Resets when
       * the title writes XGSCNT; advances 48 kHz while the sequencer runs. */
      uint64_t sample_count;
@@ -1377,7 +1494,7 @@ index f17f75f..9324ed0 100644
      int ep_frame_div;
      int sleep_acc_us;
 diff --git a/src/apu/apu_vp.c b/src/apu/apu_vp.c
-index 2f74341..56c21e9 100644
+index 2f74341..1b145ca 100644
 --- a/src/apu/apu_vp.c
 +++ b/src/apu/apu_vp.c
 @@ -73,6 +73,10 @@ static const struct {
@@ -1449,7 +1566,27 @@ index 2f74341..56c21e9 100644
      set_notify_status(d, v, notifier, NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
  }
  
-@@ -243,6 +269,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -216,11 +242,17 @@ static bool is_voice_locked(MCPXAPUState *d, uint16_t v)
+  * HRIR coefficient setter
+  * ============================================================ */
+ 
++/* A tap is a sign-magnitude byte: bit 7 the sign, bits 0-6 the magnitude in
++ * 1/128. Read as two's complement every negative tap turned into
++ * -(128 - magnitude), so the smallest ones became the largest and a title's
++ * impulse responses never decayed. */
+ static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
+-                               int8_t value)
++                               uint8_t value)
+ {
+     int entry = d->vp.hrtf.current_entry;
+-    d->vp.hrtf.entries[entry].hrir[channel][coeff_idx] = int8_to_float(value);
++    float magnitude = (value & 0x7F) / 128.0f;
++    d->vp.hrtf.entries[entry].hrir[channel][coeff_idx] =
++        (value & 0x80) ? -magnitude : magnitude;
+ }
+ 
+ /* ============================================================
+@@ -243,6 +275,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
  
      case NV1BA0_PIO_VOICE_ON: {
          selected_handle = argument & NV1BA0_PIO_VOICE_ON_HANDLE;
@@ -1458,7 +1595,7 @@ index 2f74341..56c21e9 100644
  
          bool locked = is_voice_locked(d, (uint16_t)selected_handle);
          if (!locked) voice_lock(d, (uint16_t)selected_handle, true);
-@@ -322,6 +350,27 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+@@ -322,6 +356,27 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
          voice_set_mask(d, (uint16_t)selected_handle, NV_PAVS_VOICE_PAR_STATE,
                         NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE, 1);
  
@@ -1486,7 +1623,33 @@ index 2f74341..56c21e9 100644
          if (!locked) voice_lock(d, (uint16_t)selected_handle, false);
          break;
      }
-@@ -1275,6 +1324,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -556,10 +611,10 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+         if (method >= NV1BA0_PIO_SET_HRIR && method < NV1BA0_PIO_SET_HRIR_X) {
+             assert(d->vp.hrtf.current_entry < HRTF_ENTRY_COUNT);
+             slot = (method - NV1BA0_PIO_SET_HRIR) / 4;
+-            int8_t left0 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT0);
+-            int8_t right0 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT0);
+-            int8_t left1 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT1);
+-            int8_t right1 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT1);
++            uint8_t left0 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT0);
++            uint8_t right0 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT0);
++            uint8_t left1 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT1);
++            uint8_t right1 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT1);
+             int coeff_idx = slot * 2;
+             set_hrir_coeff_tar(d, 0, coeff_idx, left0);
+             set_hrir_coeff_tar(d, 1, coeff_idx, right0);
+@@ -567,8 +622,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+             set_hrir_coeff_tar(d, 1, coeff_idx + 1, right1);
+         } else if (method == NV1BA0_PIO_SET_HRIR_X) {
+             assert(d->vp.hrtf.current_entry < HRTF_ENTRY_COUNT);
+-            int8_t left30 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_LEFT30);
+-            int8_t right30 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_RIGHT30);
++            uint8_t left30 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_LEFT30);
++            uint8_t right30 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_RIGHT30);
+             int16_t itd = (int16_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_ITD);
+             set_hrir_coeff_tar(d, 0, 30, left30);
+             set_hrir_coeff_tar(d, 1, 30, right30);
+@@ -1275,6 +1330,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                  d->vp.ssl[v].ssl_index = 0;
                  voice_off(d, (uint16_t)v);
              } else {
@@ -1494,7 +1657,7 @@ index 2f74341..56c21e9 100644
                  set_notify_status(d, v, MCPX_HW_NOTIFIER_SSLA_DONE +
                                    d->vp.ssl[v].ssl_index,
                                    NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
-@@ -1338,7 +1388,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -1338,7 +1394,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                  uint32_t linear_addr = block_index * (uint32_t)block_size;
                  if (stream) {
                      hwaddr addr = segment_offset + linear_addr;
@@ -1503,7 +1666,7 @@ index 2f74341..56c21e9 100644
                             block_size);
                  } else {
                      linear_addr += ba;
-@@ -1347,7 +1397,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -1347,7 +1403,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                          hwaddr addr = get_data_ptr(d->regs[NV_PAPU_VPSGEADDR],
                                                     0xFFFFFFFF, linear_addr);
                          adpcm_block[word_index] =
@@ -1512,7 +1675,7 @@ index 2f74341..56c21e9 100644
                          linear_addr += 4;
                      }
                  }
-@@ -1377,19 +1427,19 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -1377,19 +1433,19 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                  float fval;
                  switch (sample_size) {
                  case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_U8:
@@ -1536,7 +1699,7 @@ index 2f74341..56c21e9 100644
                      fval = int32_to_float(ival);
                      break;
                  default:
-@@ -1425,6 +1475,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+@@ -1425,6 +1481,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                      d->vp.ssl[v].count[ssl_index] = 0;
                  d->vp.ssl[v].ssl_index = next_index;
                  d->vp.ssl[v].ssl_seg = 0;
@@ -1544,7 +1707,7 @@ index 2f74341..56c21e9 100644
                  set_notify_status(d, v, MCPX_HW_NOTIFIER_SSLA_DONE + ssl_index,
                                    NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
              }
-@@ -1538,6 +1589,52 @@ done:
+@@ -1538,6 +1595,52 @@ done:
   * Voice processing (main per-voice function)
   * ============================================================ */
  
@@ -1597,10 +1760,20 @@ index 2f74341..56c21e9 100644
  static void voice_process(MCPXAPUState *d,
                            float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
                            float sample_buf[NUM_SAMPLES_PER_FRAME][2],
-@@ -1699,9 +1796,57 @@ static void voice_process(MCPXAPUState *d,
-         }
-     }
- 
+@@ -1692,9 +1795,57 @@ static void voice_process(MCPXAPUState *d,
+             float q_f = clampf(q / (1.0f * 0x8000), 0.079407f, 1.0f);
+             sv_filter *filter = &d->vp.filters[v].svf[ch];
+             setup_svf(filter, fc_f, q_f, F_LP);
+-            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
++            /* Not clipped here: a resonant peak goes above full scale before
++             * the voice's volume brings it down. The mix is limited at the
++             * output. */
++            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
+                 samples[i][ch] = run_svf(filter, samples[i][ch]);
+-                samples[i][ch] = fminf(fmaxf(samples[i][ch], -1.0f), 1.0f);
++        }
++    }
++
 +    /* Parametric equalizer, FMODE 2. DirectSound's SetFilter copies its
 +     * DSFILTERDESC into the voice as is (sub_002FC202 in Swords to a
 +     * Gunfight 2): the mode to CFG_MISC bits 16-17, the 3-bit Q to bits
@@ -1644,10 +1817,10 @@ index 2f74341..56c21e9 100644
 +                h[1] = h[0]; h[0] = x;
 +                h[3] = h[2]; h[2] = y;
 +                samples[i][ch] = fminf(fmaxf(x + gain * y, -1.0f), 1.0f);
-+            }
-+        }
-+    }
-+
+             }
+         }
+     }
+@@ -1702,6 +1853,7 @@ static void voice_process(MCPXAPUState *d,
      /* HRTF processing for 3D voices. RECOMP_APU_HRTF=0 turns it off: it is
       * on by default (xemu's), and so far checked on one title. */
      static int hrtf_on = -1;
@@ -1655,7 +1828,7 @@ index 2f74341..56c21e9 100644
      if (hrtf_on < 0) {
          const char *e = getenv("RECOMP_APU_HRTF");
          hrtf_on = !(e && e[0] == '0');
-@@ -1711,10 +1856,31 @@ static void voice_process(MCPXAPUState *d,
+@@ -1711,10 +1863,31 @@ static void voice_process(MCPXAPUState *d,
              (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_CFG_HRTF_TARGET,
                                       NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE);
          if (hrtf_handle != HRTF_NULL_HANDLE) {
@@ -1687,7 +1860,7 @@ index 2f74341..56c21e9 100644
  
      /* Mix into bins */
      for (int b = 0; b < 8; b++) {
-@@ -1735,9 +1901,14 @@ static void voice_process(MCPXAPUState *d,
+@@ -1735,9 +1908,14 @@ static void voice_process(MCPXAPUState *d,
          float g0 = f->gain_valid ? f->gain_prev[b] : g;
          float step = (g - g0) / NUM_SAMPLES_PER_FRAME;
          f->gain_prev[b] = g;
@@ -1705,7 +1878,7 @@ index 2f74341..56c21e9 100644
          }
      }
      d->vp.filters[v].gain_valid = true;
-@@ -1797,13 +1968,143 @@ static void vp_trace_positions(MCPXAPUState *d)
+@@ -1797,13 +1975,143 @@ static void vp_trace_positions(MCPXAPUState *d)
      }
  }
  
@@ -1849,7 +2022,7 @@ index 2f74341..56c21e9 100644
  
      memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
  
-@@ -1814,6 +2115,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1814,6 +2122,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
          next = voice_list_regs[list].next;
  
          d->regs[current] = d->regs[top];
@@ -1857,7 +2030,7 @@ index 2f74341..56c21e9 100644
          uint16_t prev = 0xFFFF;
  
          for (int i = 0; d->regs[current] != 0xFFFF; i++) {
-@@ -1823,6 +2125,35 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1823,6 +2132,35 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
              }
  
              uint16_t v = (uint16_t)d->regs[current];
@@ -1893,7 +2066,7 @@ index 2f74341..56c21e9 100644
              d->regs[next] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
                                 NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
              bool idle = !voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
-@@ -1838,13 +2169,44 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1838,13 +2176,44 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
               * reached, the idle voices behind it never reported, and the
               * title spun waiting on one of them (JSRF froze after minutes of
               * play, voice 0x17 behind 0x13 in the 3D list). An idle one is
@@ -1942,7 +2115,7 @@ index 2f74341..56c21e9 100644
                      if (voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
                                         NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE) == v) {
                          if (prev == 0xFFFF)
-@@ -1854,9 +2216,9 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1854,9 +2223,9 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
                                             NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE,
                                             0xFFFF);
                          if (++healed <= 20)
@@ -1954,7 +2127,7 @@ index 2f74341..56c21e9 100644
                      }
                      ReleaseSRWLockExclusive(&s_fe_lock);
                      break;
-@@ -1881,6 +2243,8 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+@@ -1881,6 +2250,8 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
          }
      }
  
@@ -1963,7 +2136,7 @@ index 2f74341..56c21e9 100644
      /* One trap at a time: a second idle voice in the same frame would
       * overwrite FEDECPARAM before the ISR has read the first; the rest trap
       * on later frames, once the ISR has resumed the front end. Each frame
-@@ -1969,6 +2333,7 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
+@@ -1969,6 +2340,7 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
      memset(d->vp.submix_headroom, 0, sizeof(d->vp.submix_headroom));
      memset((void *)d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
      d->vp.idle_trap_last = 0xFFFF;
@@ -3774,7 +3947,7 @@ index 1259d2e..bea7b68 100644
   * in templates/runtime/recomp_types.h for generated code. */
  void xbox_Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]);
 diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
-index 2c61727..21dd0ad 100644
+index 2c61727..53f2d90 100644
 --- a/src/kernel/kernel_bridge.c
 +++ b/src/kernel/kernel_bridge.c
 @@ -94,8 +94,15 @@ static int bridge_va_mapped(uint32_t va, uint32_t bytes)
@@ -4829,10 +5002,22 @@ index 2c61727..21dd0ad 100644
          if (n++ < 3)
              fprintf(stderr, "  [NV2A] vblank -> ISR %s\n",
                      claimed < 0 ? "not callable" :
-@@ -3432,6 +3779,473 @@ static int kernel_drain_dpcs(int *ran)
-     }
- }
- 
+@@ -3422,15 +3769,482 @@ static int kernel_drain_dpcs(int *ran)
+              * next pass anyway. */
+             return g_dpc_head != g_dpc_tail;
+         }
+-        if (!dpc_pop(&d)) {
+-            xbox_DispatchGateLeave();
++        if (!dpc_pop(&d)) {
++            xbox_DispatchGateLeave();
++            return 0;
++        }
++        if (d.dpc && kernel_run_dpc(d.dpc, d.arg1, d.arg2))
++            (*ran)++;
++        xbox_DispatchGateLeave();
++    }
++}
++
 +/* ---- [si1] the GPU's software-method interrupt -----------------------------
 + *
 + * D3D announces each buffer swap with a NO_OPERATION whose parameter is a
@@ -5260,8 +5445,11 @@ index 2c61727..21dd0ad 100644
 +                            " (timer thread phase %ld, DPC routine %08X)\n",
 +                    g_swm_addr, g_swm_data, s_tt_phase, s_tt_routine);
 +            fflush(stderr);
-+            return 0;
-+        }
+             return 0;
+         }
+-        if (d.dpc && kernel_run_dpc(d.dpc, d.arg1, d.arg2))
+-            (*ran)++;
+-        xbox_DispatchGateLeave();
 +        while (!swm_wait(INFINITE))
 +            ;
 +    }
@@ -5296,13 +5484,12 @@ index 2c61727..21dd0ad 100644
 +        if (g_swm_state == 1)
 +            return;
 +        SwitchToThread();
-+    }
-+}
+     }
+ }
 +/* ---- end [si1] ----------------------------------------------------------- */
-+
+ 
  /* The timer thread's drain, for tests/irq_progress: the timer thread itself
   * cannot start without a title's TLS image for its TIB. */
- int xbox_DpcDrainTimer(int *ran)
 @@ -3460,9 +4274,122 @@ int xbox_DpcDrainHere(void)
   * VOID KeInitializeDpc(PKDPC Dpc, PKDEFERRED_ROUTINE DeferredRoutine,
   *                       PVOID DeferredContext)
@@ -5527,7 +5714,35 @@ index 2c61727..21dd0ad 100644
  static HANDLE bridge_take_handle(uint32_t token)
  {
      if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG) {
-@@ -4874,6 +5827,16 @@ static void bridge_NtReadFile(void)
+@@ -4665,6 +5618,10 @@ static void bridge_XeUnloadSection(void) { bridge_XeSection(0); }
+  * lives in guest stack memory that a title can corrupt: records must climb
+  * toward the stack top, stay inside the stack, and stay 4-byte aligned. A
+  * chain that breaks any of those is truncated instead of followed.
++ *
++ * "The stack" is the one the caller stands on. A worker's comes from the
++ * heap, and so does a fiber's, not from XBOX_STACK_BASE..XBOX_STACK_TOP:
++ * bounded by those two, no handler ever ran on any thread but the first.
+  */
+ #define XBOX_SEH_END_OF_CHAIN 0xFFFFFFFFu
+ #define XBOX_EXCEPTION_UNWINDING  0x02u
+@@ -4678,6 +5635,7 @@ static void bridge_RtlUnwind(void)
+     uint32_t reg          = BRIDGE_MEM32(XBOX_FS_BASE);
+     uint32_t prev_reg     = 0;
+     uint32_t scratch      = 0;
++    uint32_t esp          = g_esp;
+     int      guard;
+ 
+     /* An unwind with no record of its own still has to tell the handlers it
+@@ -4697,7 +5655,7 @@ static void bridge_RtlUnwind(void)
+ 
+         if (reg == XBOX_SEH_END_OF_CHAIN || reg == 0 || reg == target_frame)
+             break;
+-        if ((reg & 3u) || reg < XBOX_STACK_BASE || reg >= XBOX_STACK_TOP)
++        if ((reg & 3u) || reg - esp >= XBOX_STACK_SIZE)
+             break;                       /* not a stack frame: chain is broken */
+         if (prev_reg && reg <= prev_reg)
+             break;                       /* not climbing: cycle or corruption */
+@@ -4874,6 +5832,16 @@ static void bridge_NtReadFile(void)
                      got > 2 ? p[2] : 0, got > 3 ? p[3] : 0);
          fflush(stderr);
      }
@@ -5544,7 +5759,7 @@ index 2c61727..21dd0ad 100644
      bridge_write_iostatus(iostatus, ios.Status, (uint32_t)ios.Information);
      bridge_complete_file_io(STACK_ARG(1), STACK_ARG(2), STACK_ARG(3),
                              iostatus);
-@@ -5110,25 +6073,84 @@ static void bridge_NtQueryDirectoryFile(void)
+@@ -5110,25 +6078,84 @@ static void bridge_NtQueryDirectoryFile(void)
      bridge_write_iostatus(ios_va, ios.Status, (uint32_t)ios.Information);
  }
  
@@ -5633,7 +5848,7 @@ index 2c61727..21dd0ad 100644
      if (retlen_va) BRIDGE_MEM32(retlen_va) = (uint32_t)len;
  
      /* Say so when the buffer could not be filled.
-@@ -5471,6 +6493,77 @@ static void bridge_RtlRaiseException(void)
+@@ -5471,6 +6498,77 @@ static void bridge_RtlRaiseException(void)
      if (raise_count <= 10) {
          fprintf(stderr, "  [KERNEL] RtlRaiseException: record=0x%08X code=0x%08X (#%d)\n",
                  record_ptr, code, raise_count);
@@ -5711,7 +5926,7 @@ index 2c61727..21dd0ad 100644
          fflush(stderr);
      }
  
-@@ -5488,6 +6581,19 @@ static void bridge_RtlRaiseException(void)
+@@ -5488,6 +6586,19 @@ static void bridge_RtlRaiseException(void)
          _clearfp();
      }
  
@@ -5731,7 +5946,7 @@ index 2c61727..21dd0ad 100644
      g_eax = 0;
  }
  
-@@ -5677,10 +6783,12 @@ static void bridge_KeQueryBasePriorityThread(void)
+@@ -5677,10 +6788,12 @@ static void bridge_KeQueryBasePriorityThread(void)
      g_eax = h ? (uint32_t)xbox_KeQueryBasePriorityThread(h) : 0;
  }
  
@@ -5746,7 +5961,646 @@ index 2c61727..21dd0ad 100644
  }
  
  /* ── KeStallExecutionProcessor (ordinal 151, 1 arg) */
-@@ -8539,6 +9647,8 @@ static void bridge_KePulseEvent(void)
+@@ -6504,6 +7617,41 @@ static void bridge_RtlRip(void)
+     g_eax = 0;
+ }
+ 
++/* ── ANSI <-> Unicode, the part all seven conversions share ──────────────
++ *
++ * One byte is one character. The console has no code page tables, and the
++ * host's own ANSI code page must not decide what a title reads: the same bytes
++ * came out differently on a Japanese PC, a Western PC and Linux. A character
++ * above 0xFF has no byte and becomes '?'. Both stop at the shorter of source
++ * and destination, never write a terminator, and return the characters done. */
++static uint32_t bridge_widen(uint32_t dst_va, uint32_t dst_chars,
++                             uint32_t src_va, uint32_t src_chars)
++{
++    uint32_t i, n = src_chars < dst_chars ? src_chars : dst_chars;
++
++    if (!dst_va || !src_va)
++        return 0;
++    for (i = 0; i < n; i++)
++        BRIDGE_MEM16(dst_va + i * 2) = BRIDGE_MEM8(src_va + i);
++    return n;
++}
++
++static uint32_t bridge_narrow(uint32_t dst_va, uint32_t dst_chars,
++                              uint32_t src_va, uint32_t src_chars, int upcase)
++{
++    uint32_t i, n = src_chars < dst_chars ? src_chars : dst_chars;
++
++    if (!dst_va || !src_va)
++        return 0;
++    for (i = 0; i < n; i++) {
++        uint32_t c = BRIDGE_MEM16(src_va + i * 2);
++        if (upcase)
++            c = (uint32_t)towupper((wint_t)c);
++        BRIDGE_MEM8(dst_va + i) = (uint8_t)(c > 0xFF ? '?' : c);
++    }
++    return n;
++}
++
+ /* ── RtlAnsiStringToUnicodeString (ordinal 260, 3 args) ──────────────────
+  *
+  * NOT a call into xbox_RtlAnsiStringToUnicodeString. That one HeapAllocs on
+@@ -6522,9 +7670,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
+     uint32_t dst_va  = STACK_ARG(0);
+     uint32_t src_va  = STACK_ARG(1);
+     uint32_t do_alloc = STACK_ARG(2);
+-    uint32_t s_len, s_buf_va, d_max, d_buf_va = 0;
++    uint32_t s_len, s_buf_va, d_buf_va = 0;
+     uint32_t unicode_bytes;
+-    int result;
+ 
+     if (!dst_va || !src_va) {
+         g_eax = 0xC000000Du;   /* STATUS_INVALID_PARAMETER */
+@@ -6532,13 +7679,12 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
+     }
+     s_len   = BRIDGE_MEM16(src_va + 0);
+     s_buf_va = BRIDGE_MEM32(src_va + 4);
+-    if (!s_buf_va) {
++    if (s_len && !s_buf_va) {
+         g_eax = 0xC000000Du;
+         return;
+     }
+     unicode_bytes = (uint32_t)(s_len + 1) * sizeof(WCHAR);
+ 
+-    d_max = BRIDGE_MEM16(dst_va + 2);
+     if (do_alloc) {
+         d_buf_va = xbox_HeapAlloc(unicode_bytes, 16);
+         if (!d_buf_va) {
+@@ -6548,8 +7694,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
+         BRIDGE_MEM16(dst_va + 2) = (uint16_t)unicode_bytes;
+         BRIDGE_MEM32(dst_va + 4) = d_buf_va;
+     } else {
+-        if (d_max < unicode_bytes) {
+-            g_eax = 0xC0000205u;   /* STATUS_BUFFER_OVERFLOW */
++        if (BRIDGE_MEM16(dst_va + 2) < unicode_bytes) {
++            g_eax = (uint32_t)STATUS_BUFFER_OVERFLOW;
+             return;
+         }
+         d_buf_va = BRIDGE_MEM32(dst_va + 4);
+@@ -6559,16 +7705,10 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
+         }
+     }
+ 
+-    result = MultiByteToWideChar(CP_ACP, 0,
+-        (const char*)XBOX_TO_NATIVE(s_buf_va), (int)s_len,
+-        (WCHAR*)XBOX_TO_NATIVE(d_buf_va), (int)(unicode_bytes / sizeof(WCHAR)));
+-    if (result > 0) {
+-        BRIDGE_MEM16(dst_va + 0) = (uint16_t)(result * sizeof(WCHAR));
+-        ((WCHAR*)XBOX_TO_NATIVE(d_buf_va))[result] = 0;
+-        g_eax = 0;
+-    } else {
+-        g_eax = 0xC0000001u;   /* STATUS_UNSUCCESSFUL */
+-    }
++    bridge_widen(d_buf_va, s_len, s_buf_va, s_len);
++    BRIDGE_MEM16(d_buf_va + s_len * 2) = 0;
++    BRIDGE_MEM16(dst_va + 0) = (uint16_t)(s_len * sizeof(WCHAR));
++    g_eax = 0;
+ }
+ 
+ /* ── RtlUnicodeStringToAnsiString (ordinal 308, 3 args)
+@@ -6578,54 +7718,49 @@ static void bridge_RtlUnicodeStringToAnsiString(void)
+     uint32_t dst_va  = STACK_ARG(0);
+     uint32_t src_va  = STACK_ARG(1);
+     uint32_t do_alloc = STACK_ARG(2);
+-    uint32_t s_len, s_buf_va, d_max, d_buf_va = 0;
+-    uint32_t ansi_bytes;
+-    int result;
++    uint32_t chars, s_buf_va, d_max, d_buf_va = 0;
+ 
+     if (!dst_va || !src_va) {
+         g_eax = 0xC000000Du;
+         return;
+     }
+-    s_len   = BRIDGE_MEM16(src_va + 0);
++    chars    = BRIDGE_MEM16(src_va + 0) / sizeof(WCHAR);
+     s_buf_va = BRIDGE_MEM32(src_va + 4);
+-    if (!s_buf_va) {
++    if (chars && !s_buf_va) {
+         g_eax = 0xC000000Du;
+         return;
+     }
+-    ansi_bytes = s_len / sizeof(WCHAR) + 1;
+ 
+-    d_max = BRIDGE_MEM16(dst_va + 2);
+     if (do_alloc) {
+-        d_buf_va = xbox_HeapAlloc(ansi_bytes, 16);
++        d_max = chars + 1;
++        d_buf_va = xbox_HeapAlloc(d_max, 16);
+         if (!d_buf_va) {
+             g_eax = 0xC0000017u;
+             return;
+         }
+-        BRIDGE_MEM16(dst_va + 2) = (uint16_t)ansi_bytes;
++        BRIDGE_MEM16(dst_va + 2) = (uint16_t)d_max;
+         BRIDGE_MEM32(dst_va + 4) = d_buf_va;
+     } else {
+-        if (d_max < ansi_bytes) {
+-            g_eax = 0xC0000205u;
+-            return;
+-        }
++        d_max = BRIDGE_MEM16(dst_va + 2);
+         d_buf_va = BRIDGE_MEM32(dst_va + 4);
+-        if (!d_buf_va) {
++        if (d_max && !d_buf_va) {
+             g_eax = 0xC000000Du;
+             return;
+         }
+     }
+ 
+-    result = WideCharToMultiByte(CP_ACP, 0,
+-        (const WCHAR*)XBOX_TO_NATIVE(s_buf_va), (int)(s_len / sizeof(WCHAR)),
+-        (char*)XBOX_TO_NATIVE(d_buf_va), (int)ansi_bytes, NULL, NULL);
+-    if (result > 0) {
+-        BRIDGE_MEM16(dst_va + 0) = (uint16_t)result;
+-        if ((uint16_t)result < d_max)
+-            ((char*)XBOX_TO_NATIVE(d_buf_va))[result] = 0;
+-        g_eax = 0;
+-    } else {
+-        g_eax = 0xC0000001u;
++    /* Too small a buffer still gets the part that fits, and the caller hears
++     * about it from the status. */
++    g_eax = 0;
++    if (chars >= d_max) {
++        g_eax = (uint32_t)STATUS_BUFFER_OVERFLOW;
++        if (!d_max)
++            return;
++        chars = d_max - 1;
+     }
++    bridge_narrow(d_buf_va, chars, s_buf_va, chars, 0);
++    BRIDGE_MEM8(d_buf_va + chars) = 0;
++    BRIDGE_MEM16(dst_va + 0) = (uint16_t)chars;
+ }
+ 
+ /* ── NtDuplicateObject (ordinal 197, 3 args)
+@@ -6740,6 +7875,7 @@ static void bridge_RtlAppendStringToString(void)
+     d_buf = BRIDGE_MEM32(dst_va + 4);
+     s_len = BRIDGE_MEM16(src_va + 0);
+     s_buf = BRIDGE_MEM32(src_va + 4);
++    if (!s_len) { g_eax = 0; return; }   /* nothing to add, buffers unused */
+     if (!d_buf || !s_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
+     if ((uint32_t)d_len + s_len > d_max) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
+     memcpy((char *)XBOX_TO_NATIVE(d_buf) + d_len, XBOX_TO_NATIVE(s_buf), s_len);
+@@ -6747,6 +7883,16 @@ static void bridge_RtlAppendStringToString(void)
+     g_eax = 0;   /* STATUS_SUCCESS */
+ }
+ 
++/* NT ends the Buffer of a UNICODE_STRING it appended or copied to with a NUL
++ * when there is room, and titles do read Buffer as a plain C string. */
++static void bridge_unicode_terminate(uint32_t str_va)
++{
++    uint32_t len = BRIDGE_MEM16(str_va + 0), buf = BRIDGE_MEM32(str_va + 4);
++
++    if (buf && len + 2 <= BRIDGE_MEM16(str_va + 2))
++        BRIDGE_MEM16(buf + len) = 0;
++}
++
+ /* 262: NTSTATUS RtlAppendUnicodeStringToString(PXBOX_UNICODE_STRING, PXBOX_UNICODE_STRING) */
+ static void bridge_RtlAppendUnicodeStringToString(void)
+ {
+@@ -6761,10 +7907,12 @@ static void bridge_RtlAppendUnicodeStringToString(void)
+     d_buf = BRIDGE_MEM32(dst_va + 4);
+     s_len = BRIDGE_MEM16(src_va + 0);
+     s_buf = BRIDGE_MEM32(src_va + 4);
++    if (!s_len) { g_eax = 0; return; }   /* nothing to add, buffers unused */
+     if (!d_buf || !s_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
+     if ((uint32_t)d_len + s_len > d_max) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
+     memcpy((char *)XBOX_TO_NATIVE(d_buf) + d_len, XBOX_TO_NATIVE(s_buf), s_len);
+     BRIDGE_MEM16(dst_va + 0) = (uint16_t)(d_len + s_len);
++    bridge_unicode_terminate(dst_va);
+     g_eax = 0;   /* STATUS_SUCCESS */
+ }
+ 
+@@ -6785,12 +7933,15 @@ static void bridge_RtlAppendUnicodeToString(void)
+     if ((uint32_t)d_len + add_bytes > d_max) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
+     memcpy((char *)XBOX_TO_NATIVE(d_buf) + d_len, XBOX_TO_NATIVE(src_va), add_bytes);
+     BRIDGE_MEM16(dst_va + 0) = (uint16_t)(d_len + add_bytes);
++    bridge_unicode_terminate(dst_va);
+     g_eax = 0;   /* STATUS_SUCCESS */
+ }
+ 
+ /* ── Rtl Compare (ordinals 270, 271, 280) ───────────────────
+  * <0 / 0 / >0 against the string bodies (not just the prefix), matching the
+- * NT RtlCompare* contract: compare up to the common length, then lengths. */
++ * NT RtlCompare* contract: compare up to the common length, then lengths.
++ * Ignoring case means upcasing, which decides the order: '_' sorts after 'Z'
++ * but before 'a', and a sorted table was sorted by that rule. */
+ 
+ /* 270: LONG RtlCompareString(PXBOX_ANSI_STRING, PXBOX_ANSI_STRING, BOOLEAN) */
+ static void bridge_RtlCompareString(void)
+@@ -6807,13 +7958,14 @@ static void bridge_RtlCompareString(void)
+     l2 = BRIDGE_MEM16(s2_va + 0);
+     p1 = (const uint8_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s1_va + 4));
+     p2 = (const uint8_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s2_va + 4));
+-    if (!p1 || !p2) { g_eax = 0; return; }
++    if (!p1) l1 = 0;   /* no buffer is an empty string, not an equal one */
++    if (!p2) l2 = 0;
+ 
+     common = l1 < l2 ? l1 : l2;
+     diff = 0;
+     for (i = 0; i < common; i++) {
+         int a = p1[i], b = p2[i];
+-        if (nocase) { a = tolower(a); b = tolower(b); }
++        if (nocase) { a = toupper(a); b = toupper(b); }
+         if (a != b) { diff = a - b; break; }
+     }
+     if (!diff)
+@@ -6836,13 +7988,14 @@ static void bridge_RtlCompareUnicodeString(void)
+     b2 = BRIDGE_MEM16(s2_va + 0);
+     p1 = (const uint16_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s1_va + 4));
+     p2 = (const uint16_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s2_va + 4));
+-    if (!p1 || !p2) { g_eax = 0; return; }
++    if (!p1) b1 = 0;   /* no buffer is an empty string, not an equal one */
++    if (!p2) b2 = 0;
+ 
+     common = b1 < b2 ? b1 : b2;
+     diff = 0;
+     for (i = 0; i < common / 2; i++) {
+         int a = p1[i], b = p2[i];
+-        if (nocase) { a = towlower((wint_t)a); b = towlower((wint_t)b); }
++        if (nocase) { a = towupper((wint_t)a); b = towupper((wint_t)b); }
+         if (a != b) { diff = a - b; break; }
+     }
+     if (!diff)
+@@ -6917,6 +8070,7 @@ static void bridge_RtlCopyUnicodeString(void)
+     if (copy && d_buf && s_buf)
+         memcpy(XBOX_TO_NATIVE(d_buf), XBOX_TO_NATIVE(s_buf), copy);
+     BRIDGE_MEM16(dst_va + 0) = (uint16_t)copy;
++    bridge_unicode_terminate(dst_va);
+     g_eax = 0;
+ }
+ 
+@@ -7045,7 +8199,7 @@ static void bridge_RtlDowncaseUnicodeString(void)
+     } else {
+         d_max = BRIDGE_MEM16(dst_va + 2);
+         d_buf = BRIDGE_MEM32(dst_va + 4);
+-        if (d_max < s_len) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
++        if (d_max < s_len) { g_eax = (uint32_t)STATUS_BUFFER_OVERFLOW; return; }
+         if (s_len && !d_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
+     }
+ 
+@@ -7053,7 +8207,8 @@ static void bridge_RtlDowncaseUnicodeString(void)
+     dp = (uint16_t *)XBOX_TO_NATIVE(d_buf);
+     for (i = 0; i < (uint32_t)(s_len / 2); i++)
+         dp[i] = (uint16_t)towlower((wint_t)sp[i]);
+-    dp[(uint32_t)(s_len / 2)] = 0;
++    if (do_alloc || d_max >= s_len + 2u)   /* never past the caller's buffer */
++        dp[(uint32_t)(s_len / 2)] = 0;
+     BRIDGE_MEM16(dst_va + 0) = s_len;
+     g_eax = 0;   /* STATUS_SUCCESS */
+ }
+@@ -7082,7 +8237,7 @@ static void bridge_RtlUpcaseUnicodeString(void)
+     } else {
+         d_max = BRIDGE_MEM16(dst_va + 2);
+         d_buf = BRIDGE_MEM32(dst_va + 4);
+-        if (d_max < s_len) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
++        if (d_max < s_len) { g_eax = (uint32_t)STATUS_BUFFER_OVERFLOW; return; }
+         if (s_len && !d_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
+     }
+ 
+@@ -7090,105 +8245,75 @@ static void bridge_RtlUpcaseUnicodeString(void)
+     dp = (uint16_t *)XBOX_TO_NATIVE(d_buf);
+     for (i = 0; i < (uint32_t)(s_len / 2); i++)
+         dp[i] = (uint16_t)towupper((wint_t)sp[i]);
+-    dp[(uint32_t)(s_len / 2)] = 0;
++    if (do_alloc || d_max >= s_len + 2u)   /* never past the caller's buffer */
++        dp[(uint32_t)(s_len / 2)] = 0;
+     BRIDGE_MEM16(dst_va + 0) = s_len;
+     g_eax = 0;   /* STATUS_SUCCESS */
+ }
+ 
+ /* ── Rtl Integer conversion (ordinals 292, 293) ─────────────
+- * NT pads RtlIntegerToChar's output to Length with leading zeros and expects
+- * Length+1 bytes of buffer (the NUL goes at [Length]). */
++ * The value is unsigned and the base is 2, 8, 10 or 16, with 0 for 10. The
++ * terminator is written only when the buffer has room for it. */
+ 
+-/* 292: NTSTATUS RtlIntegerToChar(ULONG Value, ULONG Base, ULONG Length, PCHAR String) */
+-static void bridge_RtlIntegerToChar(void)
++/* The digits of value, right-aligned in out. Returns how many, 0 for a base
++ * NT does not take. */
++static uint32_t bridge_int_digits(uint32_t value, uint32_t base, char out[32])
+ {
+-    static const char digs[] = "0123456789ABCDEF";
+-    uint32_t value = STACK_ARG(0);
+-    uint32_t base  = STACK_ARG(1);
+-    uint32_t len   = STACK_ARG(2);
+-    uint32_t str_va = STACK_ARG(3);
+-    char tmp[40];
+-    uint32_t i, n;
++    uint32_t n = 0;
+ 
+-    if (!str_va) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
+-    if (base < 2 || base > 16) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
+-
+-    n = 0;
+-    {
+-        uint32_t v = value;
+-        if (v == 0)
+-            tmp[n++] = '0';
+-        while (v) {
+-            tmp[n++] = digs[v % base];
+-            v /= base;
+-        }
+-        for (i = 0; i < n / 2; i++) {
+-            char t = tmp[i];
+-            tmp[i] = tmp[n - 1 - i];
+-            tmp[n - 1 - i] = t;
+-        }
+-    }
+-    if (n > len) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
++    if (base == 0)
++        base = 10;
++    if (base != 2 && base != 8 && base != 10 && base != 16)
++        return 0;
++    do {
++        out[31 - n++] = "0123456789ABCDEF"[value % base];
++        value /= base;
++    } while (value);
++    return n;
++}
+ 
+-    for (i = 0; i < len - n; i++)
+-        BRIDGE_MEM8(str_va + i) = (uint8_t)'0';
+-    for (i = 0; i < n; i++)
+-        BRIDGE_MEM8(str_va + (len - n + i)) = (uint8_t)tmp[i];
+-    BRIDGE_MEM8(str_va + len) = 0;
++/* 292: NTSTATUS RtlIntegerToChar(ULONG Value, ULONG Base, LONG Length, PCHAR String)
++ * A negative Length asks for that many digits, filled up with zeros. */
++static void bridge_RtlIntegerToChar(void)
++{
++    int32_t  len    = (int32_t)STACK_ARG(2);
++    uint32_t str_va = STACK_ARG(3);
++    uint32_t room   = len < 0 ? 0u - (uint32_t)len : (uint32_t)len;
++    uint32_t i, n, zeros;
++    char digits[32];
++
++    n = bridge_int_digits(STACK_ARG(0), STACK_ARG(1), digits);
++    if (!n || !str_va) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
++    if (n > room) { g_eax = (uint32_t)STATUS_BUFFER_OVERFLOW; return; }
++
++    zeros = len < 0 ? room - n : 0;
++    for (i = 0; i < zeros; i++)
++        BRIDGE_MEM8(str_va + i) = '0';
++    memcpy(XBOX_TO_NATIVE(str_va + zeros), digits + 32 - n, n);
++    if (zeros + n < room)
++        BRIDGE_MEM8(str_va + n) = 0;
+     g_eax = 0;   /* STATUS_SUCCESS */
+ }
+ 
+ /* 293: NTSTATUS RtlIntegerToUnicodeString(ULONG Value, ULONG Base, PXBOX_UNICODE_STRING String) */
+ static void bridge_RtlIntegerToUnicodeString(void)
+ {
+-    static const uint16_t digs[] = { '0','1','2','3','4','5','6','7','8','9',
+-                                     'A','B','C','D','E','F' };
+-    uint32_t value = STACK_ARG(0);
+-    uint32_t base  = STACK_ARG(1);
+     uint32_t str_va = STACK_ARG(2);
+-    uint16_t body[32], d_max;
+-    uint32_t d_buf, i, n_body = 0, total;
+-    uint32_t v;
+-    int neg = 0;
+-    uint16_t *dst;
++    uint32_t d_max, d_buf, i, n;
++    char digits[32];
+ 
+-    if (!str_va) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
+-    if (base < 2 || base > 16) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
++    n = bridge_int_digits(STACK_ARG(0), STACK_ARG(1), digits);
++    if (!n || !str_va) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
+     d_max = BRIDGE_MEM16(str_va + 2);
+     d_buf = BRIDGE_MEM32(str_va + 4);
+     if (!d_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
++    if (n * 2 > d_max) { g_eax = (uint32_t)STATUS_BUFFER_OVERFLOW; return; }
+ 
+-    if (base == 10 && (LONG)value < 0) {
+-        neg = 1;
+-        v = (uint32_t)(0u - value);
+-    } else {
+-        v = value;
+-    }
+-    if (v == 0)
+-        body[n_body++] = digs[0];
+-    while (v) {
+-        body[n_body++] = digs[v % base];
+-        v /= base;
+-    }
+-    for (i = 0; i < n_body / 2; i++) {
+-        uint16_t t = body[i];
+-        body[i] = body[n_body - 1 - i];
+-        body[n_body - 1 - i] = t;
+-    }
+-
+-    total = n_body + (uint32_t)neg;
+-    if (total * 2 > d_max) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
+-
+-    dst = (uint16_t *)XBOX_TO_NATIVE(d_buf);
+-    {
+-        uint32_t k = 0;
+-        if (neg)
+-            dst[k++] = (uint16_t)L'-';
+-        for (i = 0; i < n_body; i++)
+-            dst[k++] = body[i];
+-        dst[k] = 0;
+-    }
+-    BRIDGE_MEM16(str_va + 0) = (uint16_t)(total * 2);
++    for (i = 0; i < n; i++)
++        BRIDGE_MEM16(d_buf + i * 2) = (uint16_t)digits[32 - n + i];
++    if ((n + 1) * 2 <= d_max)
++        BRIDGE_MEM16(d_buf + n * 2) = 0;
++    BRIDGE_MEM16(str_va + 0) = (uint16_t)(n * 2);
+     g_eax = 0;   /* STATUS_SUCCESS */
+ }
+ 
+@@ -7230,28 +8355,21 @@ static void bridge_RtlZeroMemory(void)
+ }
+ 
+ /* ── Rtl MultiByte <-> Unicode (ordinals 299, 300, 310, 311, 315) ──
+- * All buffers are guest VAs.  MultiByteToWideChar / WideCharToMultiByte are
+- * available on both host platforms.  UNICODE_STRING lengths are byte counts. */
++ * All buffers are guest VAs and all lengths are byte counts. NT has no failure
++ * here: a destination that is too small takes what fits and an empty source
++ * gives an empty result, both with STATUS_SUCCESS. */
+ 
+ /* 299: NTSTATUS RtlMultiByteToUnicodeN(PWCH UnicodeString, ULONG MaxBytesInUnicodeString,
+  *       PULONG BytesInUnicodeString, PCCH MultiByteString, ULONG BytesInMultiByteString) */
+ static void bridge_RtlMultiByteToUnicodeN(void)
+ {
+-    uint32_t uni_va    = STACK_ARG(0);
+-    uint32_t max_bytes = STACK_ARG(1);
+-    uint32_t bytes_va  = STACK_ARG(2);
+-    uint32_t mb_va     = STACK_ARG(3);
+-    uint32_t mb_bytes  = STACK_ARG(4);
+-    int chars, result;
+-
+-    if (!uni_va && max_bytes) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
+-    chars = (int)(max_bytes / sizeof(WCHAR));
+-    result = MultiByteToWideChar(CP_ACP, 0,
+-        (const char *)XBOX_TO_NATIVE(mb_va), (int)mb_bytes,
+-        uni_va ? (WCHAR *)XBOX_TO_NATIVE(uni_va) : NULL, chars);
++    uint32_t bytes_va = STACK_ARG(2);
++    uint32_t n = bridge_widen(STACK_ARG(0), STACK_ARG(1) / sizeof(WCHAR),
++                              STACK_ARG(3), STACK_ARG(4));
++
+     if (bytes_va)
+-        BRIDGE_MEM32(bytes_va) = result > 0 ? (uint32_t)(result * sizeof(WCHAR)) : 0;
+-    g_eax = result > 0 ? 0 : (uint32_t)STATUS_UNSUCCESSFUL;
++        BRIDGE_MEM32(bytes_va) = n * sizeof(WCHAR);
++    g_eax = 0;
+ }
+ 
+ /* 300: NTSTATUS RtlMultiByteToUnicodeSize(PULONG BytesInUnicodeString,
+@@ -7259,97 +8377,44 @@ static void bridge_RtlMultiByteToUnicodeN(void)
+ static void bridge_RtlMultiByteToUnicodeSize(void)
+ {
+     uint32_t bytes_va = STACK_ARG(0);
+-    uint32_t mb_va    = STACK_ARG(1);
+-    uint32_t mb_bytes = STACK_ARG(2);
+-    int result;
+ 
+-    result = MultiByteToWideChar(CP_ACP, 0,
+-        (const char *)XBOX_TO_NATIVE(mb_va), (int)mb_bytes, NULL, 0);
+     if (bytes_va)
+-        BRIDGE_MEM32(bytes_va) = result > 0 ? (uint32_t)(result * sizeof(WCHAR)) : 0;
+-    g_eax = result > 0 ? 0 : (uint32_t)STATUS_UNSUCCESSFUL;
++        BRIDGE_MEM32(bytes_va) = STACK_ARG(2) * sizeof(WCHAR);
++    g_eax = 0;
+ }
+ 
+ /* 310: NTSTATUS RtlUnicodeToMultiByteN(PCHAR MultiByteString, ULONG MaxBytesInMultiByteString,
+- *       PULONG BytesInMultiByteString, PCWCH UnicodeString, ULONG BytesInUnicodeString) */
+-static void bridge_RtlUnicodeToMultiByteN(void)
++ *       PULONG BytesInMultiByteString, PCWCH UnicodeString, ULONG BytesInUnicodeString)
++ * 315: RtlUpcaseUnicodeToMultiByteN, the same with the text upcased. */
++static void bridge_unicode_to_multibyte(int upcase)
+ {
+-    uint32_t mb_va    = STACK_ARG(0);
+-    uint32_t max_bytes = STACK_ARG(1);
+     uint32_t bytes_va = STACK_ARG(2);
+-    uint32_t uni_va   = STACK_ARG(3);
+-    uint32_t uni_bytes = STACK_ARG(4);
+-    int result;
+-
+-    if (!mb_va && max_bytes) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
+-    result = WideCharToMultiByte(CP_ACP, 0,
+-        (const WCHAR *)XBOX_TO_NATIVE(uni_va), (int)(uni_bytes / sizeof(WCHAR)),
+-        mb_va ? (char *)XBOX_TO_NATIVE(mb_va) : NULL, (int)max_bytes,
+-        NULL, NULL);
++    uint32_t n = bridge_narrow(STACK_ARG(0), STACK_ARG(1), STACK_ARG(3),
++                               STACK_ARG(4) / sizeof(WCHAR), upcase);
++
+     if (bytes_va)
+-        BRIDGE_MEM32(bytes_va) = result > 0 ? (uint32_t)result : 0;
+-    g_eax = result > 0 ? 0 : (uint32_t)STATUS_UNSUCCESSFUL;
++        BRIDGE_MEM32(bytes_va) = n;
++    g_eax = 0;
+ }
++static void bridge_RtlUnicodeToMultiByteN(void)       { bridge_unicode_to_multibyte(0); }
++static void bridge_RtlUpcaseUnicodeToMultiByteN(void) { bridge_unicode_to_multibyte(1); }
+ 
+ /* 311: NTSTATUS RtlUnicodeToMultiByteSize(PULONG BytesInMultiByteString,
+  *       PCWCH UnicodeString, ULONG BytesInUnicodeString) */
+ static void bridge_RtlUnicodeToMultiByteSize(void)
+ {
+     uint32_t bytes_va = STACK_ARG(0);
+-    uint32_t uni_va   = STACK_ARG(1);
+-    uint32_t uni_bytes = STACK_ARG(2);
+-    int result;
+ 
+-    result = WideCharToMultiByte(CP_ACP, 0,
+-        (const WCHAR *)XBOX_TO_NATIVE(uni_va), (int)(uni_bytes / sizeof(WCHAR)),
+-        NULL, 0, NULL, NULL);
+-    if (bytes_va)
+-        BRIDGE_MEM32(bytes_va) = result > 0 ? (uint32_t)result : 0;
+-    g_eax = result > 0 ? 0 : (uint32_t)STATUS_UNSUCCESSFUL;
+-}
+-
+-/* 315: NTSTATUS RtlUpcaseUnicodeToMultiByteN(PCHAR MultiByteString,
+- *       ULONG MaxBytesInUnicodeString, PULONG BytesInMultiByteString,
+- *       PCWCH UnicodeString, ULONG BytesInUnicodeString)
+- * WideCharToMultiByte has no case flag, so the source is upcased into a
+- * temporary host buffer first. */
+-static void bridge_RtlUpcaseUnicodeToMultiByteN(void)
+-{
+-    uint32_t mb_va     = STACK_ARG(0);
+-    uint32_t max_bytes = STACK_ARG(1);
+-    uint32_t bytes_va  = STACK_ARG(2);
+-    uint32_t uni_va    = STACK_ARG(3);
+-    uint32_t uni_bytes = STACK_ARG(4);
+-    uint32_t wc = uni_bytes / sizeof(WCHAR);
+-    uint16_t *tmp = NULL;
+-    int result;
+-    uint32_t i;
+-
+-    if (!mb_va && max_bytes) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
+-    if (wc) {
+-        tmp = (uint16_t *)malloc(((size_t)wc + 1) * sizeof(uint16_t));
+-        if (!tmp) { g_eax = (uint32_t)STATUS_NO_MEMORY; return; }
+-        {
+-            const uint16_t *sp = (const uint16_t *)XBOX_TO_NATIVE(uni_va);
+-            for (i = 0; i < wc; i++)
+-                tmp[i] = (uint16_t)towupper((wint_t)sp[i]);
+-            tmp[wc] = 0;
+-        }
+-    }
+-    result = WideCharToMultiByte(CP_ACP, 0,
+-        tmp, (int)wc,
+-        mb_va ? (char *)XBOX_TO_NATIVE(mb_va) : NULL, (int)max_bytes,
+-        NULL, NULL);
+-    free(tmp);
+     if (bytes_va)
+-        BRIDGE_MEM32(bytes_va) = result > 0 ? (uint32_t)result : 0;
+-    g_eax = result > 0 ? 0 : (uint32_t)STATUS_UNSUCCESSFUL;
++        BRIDGE_MEM32(bytes_va) = STACK_ARG(2) / sizeof(WCHAR);
++    g_eax = 0;
+ }
+ 
+ /* ── Rtl String -> Integer (ordinals 267, 309) ────────────── */
+ 
+ /* 267: NTSTATUS RtlCharToInteger(PCSTR Str, ULONG Base, PULONG Value)
+- * Base 0 autodetects (0x -> 16, 0 -> 8, else 10), mirroring strtoul. */
++ * Base 0 autodetects by NT's rule, not strtoul's: 0x -> 16, 0o -> 8, 0b -> 2,
++ * else 10, so "010" is ten. */
+ static void bridge_RtlCharToInteger(void)
+ {
+     uint32_t str_va = STACK_ARG(0);
+@@ -7373,9 +8438,11 @@ static void bridge_RtlCharToInteger(void)
+     else if (*p == '+') p++;
+ 
+     if (base_ == 0) {
+-        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) { base_ = 16; p += 2; }
+-        else if (p[0] == '0') { base_ = 8; }
+-        else base_ = 10;
++        base_ = 10;
++        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) base_ = 16;
++        else if (p[0] == '0' && p[1] == 'o') base_ = 8;
++        else if (p[0] == '0' && p[1] == 'b') base_ = 2;
++        if (base_ != 10) p += 2;
+     }
+ 
+     for (; *p; p++) {
+@@ -7429,15 +8496,10 @@ static void bridge_RtlUnicodeStringToInteger(void)
+     else if (i < nch && wp[i] == (uint16_t)'+') i++;
+ 
+     if (base_ == 0) {
+-        if (i + 1 < nch && wp[i] == (uint16_t)'0' &&
+-            (wp[i + 1] == (uint16_t)'x' || wp[i + 1] == (uint16_t)'X')) {
+-            base_ = 16;
++        uint16_t c = i + 1 < nch && wp[i] == '0' ? wp[i + 1] : 0;
++        base_ = c == 'x' || c == 'X' ? 16 : c == 'o' ? 8 : c == 'b' ? 2 : 10;
++        if (base_ != 10)
+             i += 2;
+-        } else if (i < nch && wp[i] == (uint16_t)'0') {
+-            base_ = 8;
+-        } else {
+-            base_ = 10;
+-        }
+     }
+ 
+     for (; i < nch; i++) {
+@@ -8539,6 +9601,8 @@ static void bridge_KePulseEvent(void)
          }
      }
      h = ke_shadow_lookup(guest_va);
@@ -5755,7 +6609,7 @@ index 2c61727..21dd0ad 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -8607,6 +9717,14 @@ static void bridge_KeResetEvent(void)
+@@ -8607,6 +9671,14 @@ static void bridge_KeResetEvent(void)
          }
      }
      h = ke_shadow_lookup(guest_va);
@@ -5770,7 +6624,7 @@ index 2c61727..21dd0ad 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -8622,9 +9740,11 @@ static void bridge_KeResumeThread(void)
+@@ -8622,9 +9694,11 @@ static void bridge_KeResumeThread(void)
      if (!hThread)
          hThread = XBOX_TO_NATIVE(STACK_ARG(0));
  
@@ -5785,7 +6639,7 @@ index 2c61727..21dd0ad 100644
          g_eax = 0;
  }
  
-@@ -8635,9 +9755,11 @@ static void bridge_KeSuspendThread(void)
+@@ -8635,9 +9709,11 @@ static void bridge_KeSuspendThread(void)
      if (!hThread)
          hThread = XBOX_TO_NATIVE(STACK_ARG(0));
  
@@ -5800,7 +6654,7 @@ index 2c61727..21dd0ad 100644
          g_eax = 0;
  }
  
-@@ -8839,6 +9961,16 @@ static void bridge_KeSetEventBoostPriority(void)
+@@ -8839,6 +9915,16 @@ static void bridge_KeSetEventBoostPriority(void)
      (void)increment;
  
      h = ke_shadow_lookup(guest_va);
@@ -5817,7 +6671,7 @@ index 2c61727..21dd0ad 100644
      if (!h)
          h = XBOX_TO_NATIVE(guest_va);
      if (h)
-@@ -8856,11 +9988,11 @@ static void bridge_KeSetPriorityProcess(void)
+@@ -8856,11 +9942,11 @@ static void bridge_KeSetPriorityProcess(void)
  }
  
  /* --- KeSetPriorityThread (ordinal 148, 2 args = 8 bytes) --- */
@@ -5832,7 +6686,7 @@ index 2c61727..21dd0ad 100644
  }
  
  /* --- KeTestAlertThread (ordinal 155, 1 arg = 4 bytes) --- */
-@@ -9334,6 +10466,7 @@ static void bridge_PsCreateSystemThread(void)
+@@ -9334,6 +10420,7 @@ static void bridge_PsCreateSystemThread(void)
      /* Fake handle until the worker path can write a real one. */
      if (xbox_handle_ptr)
          BRIDGE_MEM32(xbox_handle_ptr) = 0xBEEF0002;
@@ -5840,7 +6694,275 @@ index 2c61727..21dd0ad 100644
  
      if (start_routine) {
          recomp_func_t fn = recomp_lookup(start_routine);
-@@ -10969,6 +12102,8 @@ static void kernel_thunk_dispatch_body(void)
+@@ -9543,8 +10630,8 @@ static void bridge_RtlRaiseStatus(void)
+  * read the wrong fixed arguments for the two non-counted variants: RtlSprintf's
+  * "count" was the format pointer, and the vararg list started one slot early.
+  * This walks the format itself and formats each conversion with the host CRT,
+- * reading 32-bit argument slots from guest memory (64-bit args 8-aligned, as
+- * on x86).
++ * reading 32-bit argument slots from guest memory (a 64-bit argument is two
++ * slots with no alignment, as x86 pushes them).
+  */
+ 
+ /* Guest cursor over the variadic argument slots. */
+@@ -9557,23 +10644,20 @@ static uint32_t bridge_va_next32(uint32_t *pos)
+ 
+ static uint64_t bridge_va_next64(uint32_t *pos)
+ {
+-    uint32_t p = (*pos + 7) & ~7u;
+-    uint32_t lo = BRIDGE_MEM32(p);
+-    uint32_t hi = BRIDGE_MEM32(p + 4);
+-    *pos = p + 8;
++    uint32_t lo = bridge_va_next32(pos);
++    uint32_t hi = bridge_va_next32(pos);
+     return (uint64_t)lo | ((uint64_t)hi << 32);
+ }
+ 
+ /* Format fmt, pulling varargs from guest memory at `pos`, into out (at most
+- * cap-1 chars, NUL-terminated). Returns the number of characters written. */
+-static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+-                                uint32_t pos)
++ * cap-1 chars, NUL-terminated; cap is not 0). Returns the number of characters
++ * written and sets *cut when the text did not fit. */
++static size_t bridge_format_printf(char *out, size_t cap, const char *fmt,
++                                   uint32_t pos, int *cut)
+ {
+     size_t used = 0;
+     size_t i = 0;
+-
+-    if (!out || cap == 0)
+-        return 0;
++    int n = 0;   /* length of the last conversion */
+ 
+     while (fmt[i] && used + 1 < cap) {
+         if (fmt[i] != '%') {
+@@ -9590,14 +10674,12 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+         {
+             char flags[8];
+             int  nflags = 0;
+-            char conv[32];
++            char conv[48];         /* longest: 36 with two 11 digit counts */
+             char *cp = conv;
+             int  width = 0, have_width = 0, width_star = 0;
+             int  prec  = 0, have_prec  = 0, prec_star  = 0;
+             char len = 0;          /* 0 none, 1 h, 2 hh, 3 l, 4 ll */
+             char spec;
+-            char tmp[512];
+-            size_t tlen;
+ 
+             while (fmt[i] && strchr("-+ 0#", fmt[i]) && nflags < 7)
+                 flags[nflags++] = fmt[i++];
+@@ -9665,11 +10747,11 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+                 if (len == 4) {
+                     long long v = (long long)bridge_va_next64(&pos);
+                     *cp++ = 'd'; *cp = 0;
+-                    snprintf(tmp, sizeof tmp, conv, v);
++                    n = snprintf(out + used, cap - used, conv, v);
+                 } else {
+                     int v = (int)(int32_t)bridge_va_next32(&pos);
+                     *cp++ = 'd'; *cp = 0;
+-                    snprintf(tmp, sizeof tmp, conv, v);
++                    n = snprintf(out + used, cap - used, conv, v);
+                 }
+                 break;
+             }
+@@ -9677,11 +10759,11 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+                 if (len == 4) {
+                     unsigned long long v = bridge_va_next64(&pos);
+                     *cp++ = 'u'; *cp = 0;
+-                    snprintf(tmp, sizeof tmp, conv, v);
++                    n = snprintf(out + used, cap - used, conv, v);
+                 } else {
+                     unsigned int v = bridge_va_next32(&pos);
+                     *cp++ = 'u'; *cp = 0;
+-                    snprintf(tmp, sizeof tmp, conv, v);
++                    n = snprintf(out + used, cap - used, conv, v);
+                 }
+                 break;
+             }
+@@ -9689,18 +10771,18 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+                 if (len == 4) {
+                     unsigned long long v = bridge_va_next64(&pos);
+                     *cp++ = spec; *cp = 0;
+-                    snprintf(tmp, sizeof tmp, conv, v);
++                    n = snprintf(out + used, cap - used, conv, v);
+                 } else {
+                     unsigned int v = bridge_va_next32(&pos);
+                     *cp++ = spec; *cp = 0;
+-                    snprintf(tmp, sizeof tmp, conv, v);
++                    n = snprintf(out + used, cap - used, conv, v);
+                 }
+                 break;
+             }
+             case 'c': {
+                 int v = (int)bridge_va_next32(&pos);
+                 *cp++ = 'c'; *cp = 0;
+-                snprintf(tmp, sizeof tmp, conv, v);
++                n = snprintf(out + used, cap - used, conv, v);
+                 break;
+             }
+             case 's': {
+@@ -9708,107 +10790,98 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
+                 const char *gs = sva ? (const char *)XBOX_TO_NATIVE(sva)
+                                      : "(null)";
+                 *cp++ = 's'; *cp = 0;
+-                snprintf(tmp, sizeof tmp, conv, gs);
++                n = snprintf(out + used, cap - used, conv, gs);
+                 break;
+             }
+             case 'p': {
+-                /* 32-bit pointer as padded lower-case hex, like the x86 CRT */
++                /* 32-bit pointer as eight upper-case digits, like the x86 CRT */
+                 unsigned int v = bridge_va_next32(&pos);
+-                const char *pfx = strchr(flags, '#') ? "%#08x" : "%08x";
+-                snprintf(tmp, sizeof tmp, pfx, v);
++                const char *pfx = strchr(flags, '#') ? "0X%08X" : "%08X";
++                n = snprintf(out + used, cap - used, pfx, v);
+                 break;
+             }
+             case 'n': {
+                 uint32_t tva = bridge_va_next32(&pos);
+                 if (tva)
+                     BRIDGE_MEM32(tva) = (uint32_t)used;   /* int written */
+-                tlen = 0;
++                n = 0;
+                 break;
+             }
+             case 'f': case 'e': case 'g': case 'E': case 'G': {
+-                double v = (double)bridge_va_next64(&pos);
++                uint64_t bits = bridge_va_next64(&pos);
++                double v;
++                memcpy(&v, &bits, sizeof v);
+                 *cp++ = spec; *cp = 0;
+-                snprintf(tmp, sizeof tmp, conv, v);
++                n = snprintf(out + used, cap - used, conv, v);
+                 break;
+             }
+             default:
+                 /* Unsupported conversion: keep '%' and the specifier */
+-                out[used++] = '%';
+-                out[used++] = spec;
+-                continue;
++                n = snprintf(out + used, cap - used, "%%%c", spec);
++                break;
+             }
+ 
+-            tlen = (spec == 'n') ? 0 : strlen(tmp);
+-            {
+-                size_t k;
+-                for (k = 0; k < tlen && used + 1 < cap; k++)
+-                    out[used++] = tmp[k];
++            if (n < 0 || (size_t)n >= cap - used) {
++                *cut = 1;
++                if (n > 0)
++                    used = cap - 1;
++                break;
+             }
++            used += (size_t)n;
+         }
+     }
+ 
+-    if (used + 1 >= cap)
+-        used = cap - 1;
++    if (fmt[i])
++        *cut = 1;
+     out[used] = 0;
+-    return (int)used;
++    return used;
+ }
+ 
+-/* --- RtlSnprintf (ordinal 361, __cdecl, caller cleans) --- */
+-static void bridge_RtlSnprintf(void)
++/* The four exports, all __cdecl: the caller cleans. The text is built in host
++ * memory first, because an argument may be the destination itself, as in
++ * sprintf(buf, "%s!", buf). A text that did not fit is cut, terminated and
++ * answered with -1, as _snprintf does. */
++static void bridge_printf(uint32_t dst_va, uint32_t count, uint32_t fmt_va,
++                          uint32_t args)
+ {
+-    char     *dst  = (char *)XBOX_TO_NATIVE(STACK_ARG(0));
+-    uint32_t  count = STACK_ARG(1);
+-    const char *fmt = (const char *)XBOX_TO_NATIVE(STACK_ARG(2));
++    /* sprintf has no count: a wide cap prevents a wild write. */
++    const size_t cap = count < 65536 ? count : 65536;
++    size_t used;
++    int cut = 0;
++    char *text;
+ 
+-    if (!dst || !fmt) {
+-        g_eax = 0;
++    g_eax = 0;
++    if (!dst_va || !fmt_va || !args)
+         return;
+-    }
+-    /* Varargs start after buffer/count/format on the guest stack. */
+-    g_eax = bridge_format_printf(dst, count, fmt, g_esp + 12);
++    g_eax = (uint32_t)-1;
++    if (!cap || !(text = (char *)malloc(cap)))
++        return;
++    used = bridge_format_printf(text, cap, (const char *)XBOX_TO_NATIVE(fmt_va),
++                                args, &cut);
++    memcpy(XBOX_TO_NATIVE(dst_va), text, used + 1);
++    free(text);
++    if (!cut)
++        g_eax = (uint32_t)used;
+ }
+ 
+-/* --- RtlSprintf (ordinal 362, __cdecl, caller cleans) --- */
++/* 361 (buffer, count, format, ...), 362 (buffer, format, ...),
++ * 363 (buffer, count, format, va_list), 364 (buffer, format, va_list).
++ * An x86 va_list is a guest pointer to the arguments. */
++static void bridge_RtlSnprintf(void)
++{
++    bridge_printf(STACK_ARG(0), STACK_ARG(1), STACK_ARG(2), g_esp + 12);
++}
+ static void bridge_RtlSprintf(void)
+ {
+-    char     *dst  = (char *)XBOX_TO_NATIVE(STACK_ARG(0));
+-    const char *fmt = (const char *)XBOX_TO_NATIVE(STACK_ARG(1));
+-
+-    if (!dst || !fmt) {
+-        g_eax = 0;
+-        return;
+-    }
+-    /* Unbounded like the CRT's vsprintf; a wide cap prevents a wild write. */
+-    g_eax = bridge_format_printf(dst, 65536, fmt, g_esp + 8);
++    bridge_printf(STACK_ARG(0), UINT32_MAX, STACK_ARG(1), g_esp + 8);
+ }
+-
+-/* --- RtlVsnprintf (ordinal 363, __cdecl, caller cleans) --- */
+ static void bridge_RtlVsnprintf(void)
+ {
+-    char     *dst  = (char *)XBOX_TO_NATIVE(STACK_ARG(0));
+-    uint32_t  count = STACK_ARG(1);
+-    const char *fmt = (const char *)XBOX_TO_NATIVE(STACK_ARG(2));
+-    uint32_t  list = STACK_ARG(3);   /* x86 va_list = guest pointer to args */
+-
+-    if (!dst || !fmt || !list) {
+-        g_eax = 0;
+-        return;
+-    }
+-    g_eax = bridge_format_printf(dst, count, fmt, list);
++    bridge_printf(STACK_ARG(0), STACK_ARG(1), STACK_ARG(2), STACK_ARG(3));
+ }
+-
+-/* --- RtlVsprintf (ordinal 364, __cdecl, caller cleans) --- */
+ static void bridge_RtlVsprintf(void)
+ {
+-    char     *dst  = (char *)XBOX_TO_NATIVE(STACK_ARG(0));
+-    const char *fmt = (const char *)XBOX_TO_NATIVE(STACK_ARG(1));
+-    uint32_t  list = STACK_ARG(2);   /* x86 va_list = guest pointer to args */
+-
+-    if (!dst || !fmt || !list) {
+-        g_eax = 0;
+-        return;
+-    }
+-    g_eax = bridge_format_printf(dst, 65536, fmt, list);
++    bridge_printf(STACK_ARG(0), UINT32_MAX, STACK_ARG(1), STACK_ARG(2));
+ }
+ 
+ /* ═══════════════════════════════════════════════════════════════════════════
+@@ -10969,6 +12042,8 @@ static void kernel_thunk_dispatch_body(void)
          DWORD now = GetTickCount();
          if (last_summary_tick == 0) last_summary_tick = now;
          if (now - last_summary_tick >= 2000 && g_kernel_call_count > 200) {
@@ -5849,7 +6971,7 @@ index 2c61727..21dd0ad 100644
              fprintf(stderr, "  [KERNEL] summary: %lld total calls, latest ordinal %u (slot %d) esp=0x%08X\n",
                      g_kernel_call_count, ordinal, slot, g_esp);
              /* And which ones, ranked. "Latest" names whatever the sample
-@@ -11175,6 +12310,151 @@ void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count)
+@@ -11175,6 +12250,151 @@ void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count)
      g_ordinal_remap_count = count;
  }
  
@@ -6001,7 +7123,7 @@ index 2c61727..21dd0ad 100644
  void xbox_kernel_bridge_init(void)
  {
      int i;
-@@ -11188,6 +12468,8 @@ void xbox_kernel_bridge_init(void)
+@@ -11188,6 +12408,8 @@ void xbox_kernel_bridge_init(void)
       * other thread. */
      xbox_DpcMarkGuestThread();
      guest_cpu_join();
@@ -6010,7 +7132,7 @@ index 2c61727..21dd0ad 100644
      fprintf(stderr, "  Kernel thunk bridge: resolving %d entries at 0x%08X\n",
              g_thunk_table_count, g_thunk_table_base);
  
-@@ -11321,3 +12603,17 @@ void xbox_kernel_bridge_init(void)
+@@ -11321,3 +12543,17 @@ void xbox_kernel_bridge_init(void)
              KERNEL_VA_BASE, KERNEL_VA_BASE + (resolved - 1) * 4);
  
  }
@@ -7643,9 +8765,18 @@ index b23dcb9..ecd7dae 100644
          return TRUE;
      }
 diff --git a/src/kernel/kernel_rtl.c b/src/kernel/kernel_rtl.c
-index 79a2715..3e5099c 100644
+index 79a2715..4eeb047 100644
 --- a/src/kernel/kernel_rtl.c
 +++ b/src/kernel/kernel_rtl.c
+@@ -78,7 +78,7 @@ NTSTATUS __stdcall xbox_RtlAnsiStringToUnicodeString(
+         SourceString->Buffer, SourceString->Length,
+         DestinationString->Buffer, DestinationString->MaximumLength / sizeof(WCHAR));
+ 
+-    if (result > 0) {
++    if (result > 0 || !SourceString->Length) {   /* 0 also means empty */
+         DestinationString->Length = (USHORT)(result * sizeof(WCHAR));
+         DestinationString->Buffer[result] = L'\0';
+         return STATUS_SUCCESS;
 @@ -220,6 +220,20 @@ static XBOX_CS_SLOT* xbox_cs_slot_of(CRITICAL_SECTION* cs)
  static SRWLOCK      g_cs_table_lock = SRWLOCK_INIT;
  static int          g_cs_table_full;
@@ -7926,10 +9057,10 @@ index 0000000..69f2a53
 +#endif
 diff --git a/src/kernel/nv2a_gpu_d3d11.cpp b/src/kernel/nv2a_gpu_d3d11.cpp
 new file mode 100644
-index 0000000..b5ecac9
+index 0000000..83f8349
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu_d3d11.cpp
-@@ -0,0 +1,5144 @@
+@@ -0,0 +1,5148 @@
 +#include "nv2a_gpu.h"
 +#include <d3d11.h>
 +#include <d3d11_1.h>
@@ -8886,7 +10017,7 @@ index 0000000..b5ecac9
 +    for (uint32_t attribute = 0; attribute < 16; attribute++) {
 +        elements[attribute].SemanticName = "TEXCOORD"; elements[attribute].SemanticIndex = attribute;
 +        elements[attribute].Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-+        elements[attribute].AlignedByteOffset = (UINT)offsetof(Nv2aGpuVertex, attributes) + attribute * 16;
++        elements[attribute].AlignedByteOffset = attribute * 16;   /* [vb1] attributes only */
 +        elements[attribute].InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
 +    }
 +    if (FAILED(device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &interpreter_vertex)) ||
@@ -8971,7 +10102,7 @@ index 0000000..b5ecac9
 +    for (uint32_t attribute = 0; attribute < 16; attribute++) {
 +        elements[attribute].SemanticName = "TEXCOORD"; elements[attribute].SemanticIndex = attribute;
 +        elements[attribute].Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-+        elements[attribute].AlignedByteOffset = (UINT)offsetof(Nv2aGpuVertex, attributes) + attribute * 16;
++        elements[attribute].AlignedByteOffset = attribute * 16;   /* [vb1] attributes only */
 +        elements[attribute].InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
 +    }
 +    if (FAILED(device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &variant.shader)) ||
@@ -9143,7 +10274,7 @@ index 0000000..b5ecac9
 +                    for (uint32_t attribute = 0; attribute < 16; attribute++) {
 +                        elements[attribute].SemanticName = "TEXCOORD"; elements[attribute].SemanticIndex = attribute;
 +                        elements[attribute].Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-+                        elements[attribute].AlignedByteOffset = (UINT)offsetof(Nv2aGpuVertex, attributes) + attribute * 16;
++                        elements[attribute].AlignedByteOffset = attribute * 16;   /* [vb1] attributes only */
 +                        elements[attribute].InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
 +                    }
 +                    ComPtr<ID3D11VertexShader> shader; ComPtr<ID3D11InputLayout> layout;
@@ -12852,7 +13983,10 @@ index 0000000..b5ecac9
 +        }
 +    }
 +    phase_timer.next_phase(gpu_timing.draw_streams);
-+    UINT vertex_stride = state->vertex_program ? sizeof(Nv2aGpuVertex) : sizeof(Nv2aGpuVertex) - sizeof(vertices[0].attributes);
++    /* [vb1] A vertex program reads the 16 attributes and nothing else, so
++     * only those go up (256 of the 404 bytes): the copy into the mapped
++     * buffer was a third of the walk thread in big scenes. */
++    UINT vertex_stride = state->vertex_program ? sizeof(vertices[0].attributes) : sizeof(Nv2aGpuVertex) - sizeof(vertices[0].attributes);
 +    auto &vertex_stream = vertex_streams[state->vertex_program ? 1 : 0];
 +    UINT vertex_bytes = count * vertex_stride;
 +    UINT index_bytes = state->indices ? state->index_count * sizeof(uint32_t) : 0;
@@ -12863,7 +13997,8 @@ index 0000000..b5ecac9
 +                    D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER, "geometry", vertex_offset))
 +        return 0;
 +    uint8_t *vertex_destination = (uint8_t *)vertex_stream.mapped.pData + vertex_offset;
-+    if (state->vertex_program) std::memcpy(vertex_destination, vertices, vertex_bytes);
++    if (state->vertex_program) for (uint32_t vertex = 0; vertex < count; vertex++)
++        std::memcpy(vertex_destination + vertex * vertex_stride, vertices[vertex].attributes, vertex_stride);
 +    else for (uint32_t vertex = 0; vertex < count; vertex++)
 +        std::memcpy(vertex_destination + vertex * vertex_stride, &vertices[vertex], offsetof(Nv2aGpuVertex, attributes));
 +    UINT index_offset = 0;
@@ -13648,7 +14783,7 @@ index 0000000..546518c
 +#endif
 \ No newline at end of file
 diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
-index fa82d87..0a99f74 100644
+index fa82d87..a6fbfe3 100644
 --- a/src/kernel/nv2a_pb_exec.c
 +++ b/src/kernel/nv2a_pb_exec.c
 @@ -32,12 +32,6 @@
@@ -18824,7 +19959,20 @@ index fa82d87..0a99f74 100644
  static void draw_primitive(void)
  {
      float v[4];
-@@ -3937,11 +6242,55 @@ static void draw_primitive(void)
+@@ -3914,7 +6219,11 @@ static void draw_primitive(void)
+     if (!s_gpu.prim || !s_gpu.idx_count)
+         return;
+     s_gpu.draws++;
+-    if ((s_gpu.draws % 200) == 0)
++    /* [sv13] only when asked: stderr is unbuffered, on the executor's thread */
++    static int say_draws = -1;
++    if (say_draws < 0)
++        say_draws = getenv("RECOMP_PB_EXEC_VERBOSE") != NULL;
++    if (say_draws && (s_gpu.draws % 200) == 0)
+         fprintf(stderr, "  [GPU] draw #%u\n", s_gpu.draws);
+     s_gpu.verts += s_gpu.idx_count;
+ 
+@@ -3937,11 +6246,55 @@ static void draw_primitive(void)
      {
          uint32_t t0 = s_gpu.tris_drawn;
          uint64_t p0 = s_gpu.pixels;
@@ -18882,7 +20030,7 @@ index fa82d87..0a99f74 100644
                      (s_gpu.xf_mode & 3) == 2 ? "PRG" : "FIX", s_gpu.prim,
                      s_gpu.idx_count, s_gpu.color_offset, s_gpu.clip_w,
                      s_gpu.clip_h, s_gpu.clip_x, s_gpu.clip_y, s_gpu.pitch,
-@@ -3951,7 +6300,157 @@ static void draw_primitive(void)
+@@ -3951,7 +6304,157 @@ static void draw_primitive(void)
                      s_gpu.blend_dfactor, s_gpu.blend_equation,
                      s_gpu.depth_test, s_gpu.depth_func, s_gpu.depth_mask,
                      s_gpu.tris_drawn - t0,
@@ -19041,7 +20189,7 @@ index fa82d87..0a99f74 100644
              if ((s_gpu.xf_mode & 3) == 2 && s_xf)
                  fprintf(stderr, "[FTRACE]     v0 %g %g %g %g  v1 %g %g  v2 %g %g%c",
                          s_xf[0].pos[0], s_xf[0].pos[1], s_xf[0].pos[2],
-@@ -3986,7 +6485,9 @@ static void draw_primitive(void)
+@@ -3986,7 +6489,9 @@ static void draw_primitive(void)
          }
      }
  
@@ -19052,7 +20200,7 @@ index fa82d87..0a99f74 100644
          static int shown;
          if (shown++ < 6) {
              fprintf(stderr, "  [GPU] prim %u, %u indices, pos attr:"
-@@ -4296,6 +6797,65 @@ static int imm_vertex_method(uint32_t method, uint32_t param)
+@@ -4296,6 +6801,65 @@ static int imm_vertex_method(uint32_t method, uint32_t param)
      }
      return 0;
  }
@@ -19118,7 +20266,7 @@ index fa82d87..0a99f74 100644
  /* The texture stage registers, all four stages. Stage i's registers are
   * 0x1B00 + 0x40*i onwards; only stage 0 used to be decoded, which was
   * enough for menus drawn one texture at a time and not for a 3D frame that
-@@ -4315,7 +6875,6 @@ static void tex_stage_method(uint32_t method, uint32_t param)
+@@ -4315,7 +6879,6 @@ static void tex_stage_method(uint32_t method, uint32_t param)
      case NV097_SET_TEXTURE_FORMAT:
          t->color = (param >> 8) & 0xFF;
          t->cube = (param >> 2) & 1;
@@ -19126,7 +20274,7 @@ index fa82d87..0a99f74 100644
          t->levels = (param >> 16) & 0xF;
          /* A swizzled texture carries its own dimensions here, as log2 in
           * BASE_SIZE_U/V. It has to: IMAGE_RECT describes a linear image, and
-@@ -4324,14 +6883,16 @@ static void tex_stage_method(uint32_t method, uint32_t param)
+@@ -4324,14 +6887,16 @@ static void tex_stage_method(uint32_t method, uint32_t param)
              t->width  = 1u << ((param >> 20) & 0xF);
              t->height = 1u << ((param >> 24) & 0xF);
          }
@@ -19145,7 +20293,7 @@ index fa82d87..0a99f74 100644
          t->addr_u =  param        & 0xF;
          t->addr_v = (param >>  8) & 0xF;
          break;
-@@ -4345,186 +6906,55 @@ static void tex_stage_method(uint32_t method, uint32_t param)
+@@ -4345,186 +6910,55 @@ static void tex_stage_method(uint32_t method, uint32_t param)
      case 0x1B14:                                  /* SET_TEXTURE_FILTER */
          t->filter = param;
          break;
@@ -19365,7 +20513,7 @@ index fa82d87..0a99f74 100644
          s_gpu.aa_sx = s_gpu.aa_sy = 1.0f;
          /* Stencil state as the hardware resets it: GL_ALWAYS, masks 0xFF,
           * GL_KEEP, until the title says otherwise. */
-@@ -4540,12 +6970,26 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4540,12 +6974,26 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          s_gpu.min_x = s_gpu.min_y = 1e30f;
          s_gpu.max_x = s_gpu.max_y = -1e30f;
      }
@@ -19394,7 +20542,7 @@ index fa82d87..0a99f74 100644
          static int shown[8];
          int slot = -1;
          switch (method) {
-@@ -4563,6 +7007,15 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4563,6 +7011,15 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                      subch, method, param);
      }
  
@@ -19410,7 +20558,7 @@ index fa82d87..0a99f74 100644
      if (s_ftrace == 2) {
          /* RECOMP_FRAME_TRACE_METHODS: every method of the traced frame,
           * less the bulk (vertex data, program and constant uploads). */
-@@ -4607,7 +7060,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4607,7 +7064,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
  
          if (!r)
              return;
@@ -19419,7 +20567,7 @@ index fa82d87..0a99f74 100644
              uint32_t va = xbox_Nv2aFenceWordVa();
  
              if (va) {
-@@ -4619,6 +7072,17 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4619,6 +7076,17 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          *r = param;
          return;
      }
@@ -19437,7 +20585,7 @@ index fa82d87..0a99f74 100644
      if (subch != 0) {                      /* 3D class lives on subchannel 0 */
          note_unhandled(method, param);
          return;
-@@ -4634,29 +7098,47 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4634,29 +7102,47 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          break;
      case NV097_SET_SURFACE_FORMAT:
          s_gpu.format = param;
@@ -19493,7 +20641,7 @@ index fa82d87..0a99f74 100644
          break;
      case NV097_SET_BLEND_EQUATION:
          s_gpu.blend_equation = param;
-@@ -4688,6 +7170,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4688,6 +7174,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      case 0x09C4: memcpy(&s_gpu.fog_param[1], &param, 4); break;
      case 0x17C8:                                  /* CLEAR_REPORT_VALUE */
          s_gpu.zpass_count = 0;
@@ -19501,7 +20649,7 @@ index fa82d87..0a99f74 100644
          break;
      case 0x17CC:                                  /* SET_ZPASS_PIXEL_COUNT_ENABLE */
          s_gpu.zpass_enable = param;
-@@ -4703,9 +7186,41 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4703,9 +7190,41 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
          uint32_t at = dma_resolve(param & 0x00FFFFFFu);
          uint64_t stamp = (uint64_t)s_gpu.reports++ * 1000u;
@@ -19546,7 +20694,7 @@ index fa82d87..0a99f74 100644
          break;
      }
      case NV097_SET_BLEND_COLOR:
-@@ -4718,11 +7233,42 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4718,11 +7237,42 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          s_gpu.blend_dfactor = param;
          break;
      case NV097_CLEAR_SURFACE:
@@ -19589,7 +20737,7 @@ index fa82d87..0a99f74 100644
          if (param & 0x01)                         /* Z */
              zbuf_clear();
          break;
-@@ -4737,6 +7283,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4737,6 +7287,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              /* Three ways a batch can have arrived, and only one is in use at
               * a time: vertices completed by SET_VERTEX4F, a payload written
               * with INLINE_ARRAY, or indices into the title's own arrays. */
@@ -19597,7 +20745,7 @@ index fa82d87..0a99f74 100644
              if (s_gpu.imm_count)
                  draw_immediate();
              else if (s_gpu.inline_count)
-@@ -4778,6 +7325,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4778,6 +7329,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
  
      case NV097_ARRAY_ELEMENT16:
          /* Two 16-bit indices per parameter word. */
@@ -19609,7 +20757,7 @@ index fa82d87..0a99f74 100644
          if (s_gpu.prim && s_gpu.idx_count + 2 <= NV_MAX_INDICES) {
              s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(param & 0xFFFF);
              s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(param >> 16);
-@@ -4788,25 +7340,6 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4788,25 +7344,6 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          if (s_gpu.prim && s_gpu.idx_count < NV_MAX_INDICES)
              s_gpu.idx[s_gpu.idx_count++] = param;
          break;
@@ -19635,7 +20783,7 @@ index fa82d87..0a99f74 100644
  
      case NV097_SET_FLIP_READ:
          if (s_ftrace == 2)
-@@ -4829,31 +7362,43 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4829,31 +7366,43 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                           ? (s_gpu.flip_write + 1) % s_gpu.flip_modulo
                           : s_gpu.flip_write + 1;
          s_gpu.flips++;
@@ -19695,7 +20843,7 @@ index fa82d87..0a99f74 100644
          /* Hand the window a copy of the frame just finished.
           *
           * The buffer the title has finished is the one the last batch drew
-@@ -4875,6 +7420,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4875,6 +7424,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              uint32_t pitch = s_gpu.drawn_offset ? s_gpu.drawn_pitch
                                                  : s_gpu.pitch;
              if (done) {
@@ -19704,7 +20852,7 @@ index fa82d87..0a99f74 100644
                  xbox_FramebufferWindowSet(dma_resolve(done), pitch);
                  xbox_FramebufferWindowSetAA(s_gpu.aa_sy > 1.5f ? 2 : 1);
                  xbox_FramebufferWindowPresent(dma_resolve(done), pitch);
-@@ -4897,15 +7444,26 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4897,15 +7448,26 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                      if (f) { fclose(f); on = 1; }
                  }
                  s_flip_dumping = on;
@@ -19733,7 +20881,7 @@ index fa82d87..0a99f74 100644
              static unsigned n;
              if (n++ < 8) {
                  fprintf(stderr, "  [GPU] flip %u: read=%u write=%u\n",
-@@ -4913,21 +7471,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4913,21 +7475,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                  fflush(stderr);
              }
          }
@@ -19756,7 +20904,7 @@ index fa82d87..0a99f74 100644
  
      /* Vertex programs and their constants: forwarded as they arrive. */
      case 0x1E94:                                  /* TRANSFORM_EXECUTION_MODE */
-@@ -4961,15 +7506,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -4961,15 +7510,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      case 0x0354: s_gpu.depth_func = param; break; /* DEPTH_FUNC */
      case 0x035C: s_gpu.depth_mask = param; break; /* DEPTH_MASK */
      case 0x0214: s_gpu.zeta_offset = param; break;/* SURFACE_ZETA_OFFSET */
@@ -19774,7 +20922,7 @@ index fa82d87..0a99f74 100644
  
      default:
          if (method >= 0x0260 && method < 0x0280) {         /* ALPHA_ICW(i) */
-@@ -5001,25 +7541,60 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+@@ -5001,25 +7545,60 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
           * them -- so they are constants that happen to arrive by method.
           * Dropped, every vertex program put its whole batch at the origin:
           * no 3D anywhere, and a black car on the garage screen. */
@@ -19848,7 +20996,7 @@ index fa82d87..0a99f74 100644
              break;
          }
          if (method >= 0x0B00 && method < 0x0B80) {    /* TRANSFORM_PROGRAM(i) */
-@@ -5236,7 +7811,7 @@ void nv2a_pb_exec_report(void)
+@@ -5236,7 +7815,7 @@ void nv2a_pb_exec_report(void)
          last_flips = s_gpu.flips;
          last_ms = now;
      }
@@ -19857,7 +21005,7 @@ index fa82d87..0a99f74 100644
      fprintf(stderr, "[GPU] surface 0x%08X pitch %u clip %ux%u+%u+%u"
                      " clears %u | %u unhandled methods (%d distinct)\n",
              s_gpu.color_offset, s_gpu.pitch, s_gpu.clip_w, s_gpu.clip_h,
-@@ -5352,3 +7927,64 @@ void nv2a_pb_exec_report(void)
+@@ -5352,3 +7931,64 @@ void nv2a_pb_exec_report(void)
          s_unhandled_slot[(s_unhandled[i].method & 0x1FFC) / 4] = (uint16_t)(i + 1);
      fflush(stderr);
  }
@@ -25925,7 +27073,7 @@ index 0000000..272bdfe
 +#endif
 diff --git a/src/kernel/vk/vk_dyn.h b/src/kernel/vk/vk_dyn.h
 new file mode 100644
-index 0000000..7b03807
+index 0000000..f60266e
 --- /dev/null
 +++ b/src/kernel/vk/vk_dyn.h
 @@ -0,0 +1,356 @@
@@ -26286,7 +27434,7 @@ index 0000000..7b03807
 +#endif /* XR_VK_DYNAMIC */
 +#endif /* RECOMP_VK_DYN_H */
 diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
-index 36739a1..0182942 100644
+index 36739a1..a6ffb36 100644
 --- a/src/kernel/xbox_memory_layout.c
 +++ b/src/kernel/xbox_memory_layout.c
 @@ -74,6 +74,17 @@ static HANDLE g_mapping_handle = NULL;
@@ -27371,7 +28519,50 @@ index 36739a1..0182942 100644
      return on;
  }
  
-@@ -4442,6 +4954,194 @@ static void contig_take(uint32_t first, uint32_t n)
+@@ -4145,6 +4657,42 @@ static int heap_insert_free(int at, uint32_t addr, uint32_t size)
+     return 1;
+ }
+ 
++/* [sv10] Free block `at` has joined its neighbour: take its slot out of the
++ * table (upstream PR #515). Left behind empty, the slots of merged blocks
++ * filled the table over a long session, and every search walked them; once it
++ * was full, new blocks had no entry and freeing them did nothing. Without
++ * RECOMP_HEAP_RECLAIM the slot stays, because it decides which later frees
++ * merge and so which addresses a title gets. */
++static void heap_drop_slot(int at)
++{
++    if (!xbox_HeapReclaimEnabled()) {
++        g_heap_blocks[at].size = 0;
++        return;
++    }
++    g_heap_block_count--;
++    memmove(&g_heap_blocks[at], &g_heap_blocks[at + 1],
++            (size_t)(g_heap_block_count - at) * sizeof g_heap_blocks[0]);
++}
++
++/* [sv10] The block holding `va`, live or free, or -1. The table is in address
++ * order: find the last slot at or below `va`, then step back over empty ones
++ * and over any that start above it (PR #483). Caller holds g_heap_lock. */
++static int heap_slot_of(uint32_t va)
++{
++    int lo = 0, hi = g_heap_block_count - 1, at = -1;
++    while (lo <= hi) {
++        int mid = lo + (hi - lo) / 2;
++        if (g_heap_blocks[mid].addr <= va) { at = mid; lo = mid + 1; }
++        else hi = mid - 1;
++    }
++    for (; at >= 0; at--) {
++        if (!g_heap_blocks[at].size || g_heap_blocks[at].addr > va)
++            continue;
++        return va - g_heap_blocks[at].addr < g_heap_blocks[at].size ? at : -1;
++    }
++    return -1;
++}
++
+ /* Take exactly `size` bytes, aligned, out of free block `i`; what is left in
+  * front of and behind the piece stays free. Returns 0 when the block has no
+  * room for them. Caller holds g_heap_lock. */
+@@ -4442,6 +4990,194 @@ static void contig_take(uint32_t first, uint32_t n)
          g_contig_first_free++;
  }
  
@@ -27566,7 +28757,7 @@ index 36739a1..0182942 100644
  /* Whether page q may start or extend a new block.
   *
   * The first pass also keeps out of the loaded image's physical range. Here
-@@ -4497,6 +5197,8 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4497,6 +5233,8 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      if (limit > CONTIG_USABLE) limit = CONTIG_USABLE;
  
      contig_lock();
@@ -27575,7 +28766,7 @@ index 36739a1..0182942 100644
      if (lo_page < g_contig_first_free) lo_page = g_contig_first_free;
      for (pass = contig_avoid_image() ? 0 : 1; pass < 2 && !result; pass++) {
          int avoid = pass == 0;
-@@ -4523,6 +5225,15 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4523,6 +5261,15 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      if (result) {
          g_contig_allocs++;
          contig_report("alloc", result, n);
@@ -27591,7 +28782,7 @@ index 36739a1..0182942 100644
      } else {
          uint32_t best = 0, run = 0;
          for (q = 0; q < CONTIG_USABLE; q++) {
-@@ -4539,12 +5250,18 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4539,12 +5286,18 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      }
      contig_unlock();
  
@@ -27612,7 +28803,7 @@ index 36739a1..0182942 100644
          memset((void *)((uintptr_t)result + g_memory_offset), 0,
                 (size_t)n * CONTIG_PAGE);
      }
-@@ -4613,13 +5330,19 @@ int xbox_ContiguousFree(uint32_t va)
+@@ -4613,13 +5366,19 @@ int xbox_ContiguousFree(uint32_t va)
          }
          return 0;
      }
@@ -27637,7 +28828,7 @@ index 36739a1..0182942 100644
      contig_unlock();
      return 1;
  }
-@@ -4672,190 +5395,52 @@ uint32_t xbox_ContiguousInUseBytes(void)
+@@ -4672,190 +5431,52 @@ uint32_t xbox_ContiguousInUseBytes(void)
      return g_contig_pages_in_use * CONTIG_PAGE;
  }
  
@@ -27693,7 +28884,11 @@ index 36739a1..0182942 100644
 - * search finds the last slot starting at or below `va` and steps back over
 - * empty ones. Caller holds g_heap_lock (shared is enough). */
 -static int heap_block_at(uint32_t va)
--{
++ * Capped at 128 MB of RAM so every number stays below 0x10000000: the device
++ * models and the pushbuffer walker mask physical addresses with 0x0FFFFFFF.
++ * RAM above the cap keeps the identity, as before. */
++static uint32_t ram_phys_span(void)
+ {
 -    int lo = 0, hi = g_heap_block_count - 1, at = -1;
 -    while (lo <= hi) {
 -        int mid = lo + (hi - lo) / 2;
@@ -27710,11 +28905,6 @@ index 36739a1..0182942 100644
 -        return (uint64_t)va < (uint64_t)g_heap_blocks[at].addr + g_heap_blocks[at].size ? at : -1;
 -    }
 -    return -1;
-+ * Capped at 128 MB of RAM so every number stays below 0x10000000: the device
-+ * models and the pushbuffer walker mask physical addresses with 0x0FFFFFFF.
-+ * RAM above the cap keeps the identity, as before. */
-+static uint32_t ram_phys_span(void)
-+{
 +    return g_memory_size < XBOX_RAM_PHYS_MAX ? (uint32_t)g_memory_size
 +                                             : XBOX_RAM_PHYS_MAX;
  }
@@ -27862,7 +29052,39 @@ index 36739a1..0182942 100644
  }
  
  
-@@ -5063,7 +5648,7 @@ void xbox_HeapFree(uint32_t xbox_va)
+@@ -5015,15 +5636,9 @@ uint32_t xbox_HeapBlockSize(uint32_t xbox_va)
+     if (!xbox_va)
+         return 0;
+     AcquireSRWLockShared(&g_heap_lock);
+-    for (i = 0; i < g_heap_block_count; i++) {
+-        if (g_heap_blocks[i].free)
+-            continue;
+-        if (xbox_va >= g_heap_blocks[i].addr &&
+-            xbox_va <  g_heap_blocks[i].addr + g_heap_blocks[i].size) {
+-            r = g_heap_blocks[i].size - (xbox_va - g_heap_blocks[i].addr);
+-            break;
+-        }
+-    }
++    i = heap_slot_of(xbox_va);
++    if (i >= 0 && !g_heap_blocks[i].free)
++        r = g_heap_blocks[i].size - (xbox_va - g_heap_blocks[i].addr);
+     ReleaseSRWLockShared(&g_heap_lock);
+     return r;
+ }
+@@ -5042,10 +5657,8 @@ void xbox_HeapFree(uint32_t xbox_va)
+                 frees, xbox_va, g_heap_block_count);
+         fflush(stderr);
+     }
+-    for (int i = 0; i < g_heap_block_count; i++) {
+-        if (g_heap_blocks[i].addr != xbox_va || g_heap_blocks[i].free) {
+-            continue;
+-        }
++    int i = heap_slot_of(xbox_va);
++    if (i >= 0 && g_heap_blocks[i].addr == xbox_va && !g_heap_blocks[i].free) {
+         g_heap_blocks[i].free = 1; g_heap_blocks[i].named = 0;
+         if (++matched % 512 == 0) {
+             fprintf(stderr, "  [HEAP] frees=%d matched=%d blocks=%d\n",
+@@ -5063,7 +5676,7 @@ void xbox_HeapFree(uint32_t xbox_va)
           * An emptied slot keeps its address: heap_block_at binary-searches
           * the table by address. */
          {
@@ -27871,11 +29093,19 @@ index 36739a1..0182942 100644
              if (xbox_HeapReclaimEnabled()) {
                  while (n < g_heap_block_count && g_heap_blocks[n].size == 0) n++;
                  while (p >= 0 && g_heap_blocks[p].size == 0) p--;
-@@ -5077,12 +5662,7 @@ void xbox_HeapFree(uint32_t xbox_va)
+@@ -5071,18 +5684,13 @@ void xbox_HeapFree(uint32_t xbox_va)
+             if (n < g_heap_block_count && g_heap_blocks[n].free &&
+                 g_heap_blocks[i].addr + g_heap_blocks[i].size == g_heap_blocks[n].addr) {
+                 g_heap_blocks[i].size += g_heap_blocks[n].size;
+-                g_heap_blocks[n].size = 0;
++                heap_drop_slot(n);
+             }
+             if (p >= 0 && g_heap_blocks[p].free &&
                  g_heap_blocks[p].addr + g_heap_blocks[p].size == g_heap_blocks[i].addr) {
                  g_heap_blocks[p].size += g_heap_blocks[i].size;
-                 g_heap_blocks[i].size = 0;
+-                g_heap_blocks[i].size = 0;
 -                m = p;
++                heap_drop_slot(i);
              }
 -            /* After the merge, so a page this block shared with a neighbour
 -             * that is free too is forgotten. Under the lock, so a block
