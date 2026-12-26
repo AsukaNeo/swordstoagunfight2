@@ -801,7 +801,7 @@ def bake_light(lv, verts, scale=1.0):
     # BSP is lit by lightmaps in UC1, and comes out about three times as
     # bright as the same light on a mesh (Molten's floor, against UC1)
     bsp = np.array([len(v) > 3 and v[3] == 'bsp' for v in verts])
-    acc[bsp] *= float(os.environ.get('UC1_BSP_SCALE', '3.0'))
+    acc[bsp] *= float(os.environ.get('UC1_BSP_SCALE', '1.75'))
     if has.any():
         acc[has] = np.array([v[3] for v, h in zip(verts, has) if h], np.float32) * bs
     c = np.clip(acc * scale * 255, 0, 255).astype(np.uint8)

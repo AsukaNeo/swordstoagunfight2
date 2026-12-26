@@ -41,8 +41,11 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   over an ambient of 0.03 (`UC1_AMBIENT`; it was 0.12, which washed out
   every dark corner) or the zone's ambient light. Suns (Sunlight actors)
   have no falloff: facing times 1.25 x the colour (`UC1_SUN`). BSP comes
-  out 3 x as bright as the same light on a mesh (`UC1_BSP_SCALE`, from
-  Molten's floor in UC1), and its polygons are split to 256 units
+  out 1.75 x as bright as the same light on a mesh (`UC1_BSP_SCALE`):
+  UC1 draws a mesh at 2 x texture x light and BSP at about 3.5 x,
+  measured by tracing its frames' pixels back to the dump (3 x, from
+  Molten's floor by eye, left Gael's walls white),
+  and its polygons are split to 256 units
   (`UC1_EDGE`): whole, a floor's few corners stood in the walls' shadow
   and all of it drew black. The bake casts shadows: a light hidden
   from a corner by any of the level's triangles adds nothing
@@ -151,12 +154,20 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   lifts, with their LiftCenter and LiftExits, so bots use them; a fourth
   goes on a spinner, without bot points.
 - Emitters (`UC1_EMITTERS`): UC1 sprite emitters become SpriteEmitters on
-  the host's 13 Emitter actors. A translucent sprite ignores Opacity, so
-  dimming is in its ColorScale. At most `UC1_FX_MAX` particles each; UC1's
-  on/off pulses are not kept.
+  the host's 13 Emitter actors, matched to UC1 from the same eye points
+  (2026-12-25). A particle's size is times the actor's DrawScale (0.2 on
+  Molten's fires, 0.01 on its drips: without it they were 5 and 100 times
+  too big). UC1 draws a sprite as a diamond, so UC2's square is 0.707 of
+  the size and an eighth of a turn round (`UC1_FX_SIZE`, `UC1_FX_TURN`);
+  flames and water lie slanted otherwise. A particle of mass 1 falls at
+  about 280 (`UC1_FX_GRAVITY`). A translucent sprite ignores Opacity, so
+  its strength is in its ColorScale (`UC1_FX_FLAME`, `UC1_FX_SMOKE`). At
+  most `UC1_FX_MAX` particles each. An emitter that is off longer than on
+  puffs through the actor's AutoReset, if it has the actor to itself; the
+  others run all the time.
 - Offsets that put the whole level in one host leaf of Acid Rain: Molten
   7066,-2642,2132; Gael 6031,43,1175; Antalus -1832,6846,3236.
-- Still open: the lava's glow and surface motion, blended terrain layers,
+- Still open: zones' own fog (UC1 fogs Molten's water cave nearly black), the lava's glow and surface motion, blended terrain layers,
   fighters look dark in Molten and Gael, and the host's ambient sounds
   still play.
 

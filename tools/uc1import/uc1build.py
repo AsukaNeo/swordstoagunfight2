@@ -890,8 +890,9 @@ def place_emitters(p, fx, tex_slot, offset):
     """UC1's xEmitters as UC2 SpriteEmitters on the host's Emitter actors.
     An actor holds several, each at its own StartLocationOffset, so close
     emitters share one when there are more than the host has. The host's own
-    SpriteEmitters are rewritten, then new exports added. UC1's on/off pulses
-    are not kept: a pulsing jet runs all the time at a lower rate."""
+    SpriteEmitters are rewritten, then new exports added. An emitter that is
+    off longer than on, alone on its actor, puffs: it lets its particles out
+    once and the actor resets it. The others run all the time at a lower rate."""
     host = [i + 1 for i, e in enumerate(p.exports) if p.class_of(e) == 'Emitter']
     groups = [[x] for x in fx]
     mid = lambda g: [sum(x[1][k] for x in g) / len(g) for k in range(3)]
@@ -913,7 +914,7 @@ def place_emitters(p, fx, tex_slot, offset):
     fl = lambda v: struct.pack('<f', v)
     rng = lambda a, b: uc2props.write(b'', tags([('Min', 4, fl(min(a, b)), None), ('Max', 4, fl(max(a, b)), None)]))
     vrng = lambda r: uc2props.write(b'', tags([(c, 10, rng(*r[k]), 'Range') for k, c in enumerate('XYZ')]))
-    most = float(os.environ.get('UC1_FX_MAX', '24'))
+    most = float(os.environ.get('UC1_FX_MAX', '100'))
     n = 0
     for g, i in zip(groups, host):
         loc = [mid(g)[k] + offset[k] for k in range(3)]
@@ -922,15 +923,19 @@ def place_emitters(p, fx, tex_slot, offset):
             life = sorted(pr['mLifeRange'])
             on, off = sum(pr['mRegenOnTime']) / 2, sum(pr['mRegenOffTime']) / 2
             duty = on / (on + off) if on and off else 1.0
-            rate = sum(pr['mRegenRange']) / 2 * max(duty, 0.5)
+            puff = len(g) == 1 and duty < 0.5
+            rate = sum(pr['mRegenRange']) / 2 * (1.0 if puff else max(duty, 0.5))
             # as many as are alive at once, at most UC1_FX_MAX an emitter
-            count = max(2, min(most, rate * life[1]))
+            count = max(2, min(most, pr.get('mMaxParticles') or most, rate * sum(life) / 2))
+            if puff:
+                count = max(2, min(most, rate * on))
             speed = sorted(pr['mSpeedRange'])
             dev = vec3(pr.get('mDirDev'))
             vel = [sorted((rot[0][k] * speed[0], rot[0][k] * speed[1])) for k in range(3)]
             vel = [(v[0] - dev[k] * speed[1], v[1] + dev[k] * speed[1]) for k, v in enumerate(vel)]
             pos = vec3(pr.get('mPosDev'))
-            size = [s * SPRITE for s in sorted(pr['mSizeRange'])]
+            # UC1 draws a particle at its size times the actor's DrawScale
+            size = [s * SPRITE * pr.get('DrawScale', 1.0) for s in sorted(pr['mSizeRange'])]
             ms = sum(pr['mSizeRange']) / 2
             grow = max(0.05, (ms + pr.get('mGrowthRate', 0) * sum(life) / 2) / ms)
             alpha = pr.get('Style') == 'STY_Alpha'
@@ -947,7 +952,7 @@ def place_emitters(p, fx, tex_slot, offset):
                 ('UseColorScale', 3, True, None), ('FadeOut', 3, True, None), ('FadeIn', 3, True, None),
                 ('UniformSize', 3, True, None), ('bIsInstanced', 3, True, None),
                 ('UseSizeScale', 3, True, None), ('UseRegularSizeScale', 3, False, None),
-                ('Acceleration', 10, struct.pack('<3f', 0, 0, -950.0 * sum(pr['mMassRange']) / 2), 'Vector'),
+                ('Acceleration', 10, struct.pack('<3f', 0, 0, -FX_GRAVITY * sum(pr['mMassRange']) / 2), 'Vector'),
                 ('ColorScale', 9, struct.pack('<i', 2) + tint(0.0) + tint(1.0), None),
                 ('FadeOutStartTime', 4, fl(mean * 0.5), None),
                 ('FadeInEndTime', 4, fl(mean * max(0.1, pr.get('mAttenKa') or 0.2)), None),
@@ -964,14 +969,21 @@ def place_emitters(p, fx, tex_slot, offset):
                 ('StartVelocityRange', 10, vrng(vel), 'RangeVector'),
                 ('VelocityLossRange', 10, vrng([(drag, drag)] * 3), 'RangeVector'),
             ]
-            if pr.get('mRandOrient'):
-                items += [('SpinParticles', 3, True, None),
-                          ('StartSpinRange', 10, vrng([(0, 1), (0, 0), (0, 0)]), 'RangeVector')]
+            # UC1 draws a sprite as a diamond: an eighth of a turn from UC2's
+            turn = (0, 1) if pr.get('mRandOrient') else (FX_TURN, FX_TURN)
+            items += [('SpinParticles', 3, True, None),
+                      ('StartSpinRange', 10, vrng([turn, (0, 0), (0, 0)]), 'RangeVector')]
             cols, rows = pr.get('mNumTileColumns') or 1, pr.get('mNumTileRows') or 1
             if cols * rows > 1:
                 items += [('TextureUSubdivisions', 2, struct.pack('<i', cols), None),
                           ('TextureVSubdivisions', 2, struct.pack('<i', rows), None),
                           ('UseRandomSubdivision', 3, True, None)]
+            if puff:
+                items += [('RespawnDeadParticles', 3, False, None),
+                          ('AutomaticInitialSpawning', 3, False, None),
+                          ('InitialParticlesPerSecond', 4, fl(rate), None)]
+                cycle = (min(pr['mRegenOnTime']) + min(pr['mRegenOffTime']),
+                         max(pr['mRegenOnTime']) + max(pr['mRegenOffTime']))
             data = uc2props.write(b'', tags(items))
             if n < len(subs):
                 k = subs[n]
@@ -987,6 +999,9 @@ def place_emitters(p, fx, tex_slot, offset):
         f, t, r = uc2props.read(p, e['data'])
         drop_tags(p, t, ('Rotation', 'DrawScale3D', 'DetailLevel', 'AutoDestroy', 'AutoReset',
                          'TimeTillResetRange', 'bDirectional'))
+        if puff:                        # the group's one emitter
+            set_tag(p, t, 'AutoReset', 3, True)
+            set_tag(p, t, 'TimeTillResetRange', 10, rng(*cycle), 'Range')
         set_tag(p, t, 'Emitters', 9, struct.pack('<i%di' % len(mine), len(mine), *mine))
         set_tag(p, t, 'Location', 10, struct.pack('<3f', *loc), 'Vector')
         (zone, leaf), = bsp_leaves(p, [loc])
@@ -1011,10 +1026,14 @@ def vec3(d):
     return uc1level.vec(d)
 
 
-# UC2 sprites drawn at an xEmitter's own size and full strength came out
-# smaller and much brighter than UC1's steam (Gael, 2026-12-25).
-SPRITE = float(os.environ.get('UC1_FX_SIZE', '1.0'))
-FX_SMOKE = float(os.environ.get('UC1_FX_SMOKE', '0.15'))
+# UC1's size is a sprite's middle to its corner, UC2's middle to edge. The
+# strengths are matched by eye to UC1 from the same places (2026-12-25).
+SPRITE = float(os.environ.get('UC1_FX_SIZE', '0.707'))
+# a particle of mass 1 falls at this: fitted to how far the dump's oldest
+# particles had fallen (Molten's drips, Gael's water and steam)
+FX_GRAVITY = float(os.environ.get('UC1_FX_GRAVITY', '280'))
+FX_TURN = float(os.environ.get('UC1_FX_TURN', '-0.125'))
+FX_SMOKE = float(os.environ.get('UC1_FX_SMOKE', '0.5'))
 FX_FLAME = float(os.environ.get('UC1_FX_FLAME', '0.5'))
 
 
