@@ -42,6 +42,7 @@ typedef void (*recomp_func_t)(void);
 recomp_func_t recomp_lookup(uint32_t xbox_va);
 
 #define GNATIVES_VA   0x0041CF78u
+#define GNAMES_VA     0x00440560u
 #define DATA_LO       0x003FF8A0u
 #define DATA_HI       0x0046D9A0u
 
@@ -76,8 +77,12 @@ static uint32_t find_gnames(void)
 {
     static int tries;
     uint32_t a, off, best = 0, bestn = 0, besto = 12;
+    int scan = 0;
     if (tries++ > 3) return 0;
-    for (a = DATA_LO; a + 12 <= DATA_HI; a += 4) {
+    /* where every run so far had it, first: the scan's wrong guesses each
+     * fault once (handled, but some 600 crash reports in the log) */
+    for (a = GNAMES_VA; a + 12 <= DATA_HI; a = a == GNAMES_VA && !scan ? (scan = 1, DATA_LO) : a + 4) {
+        if (best == GNAMES_VA && bestn > 1000) break;
         uint32_t data = MEM32(a), num = MEM32(a + 4), max = MEM32(a + 8), e;
         int hit = -1;
         if (!ok_ptr(data))
