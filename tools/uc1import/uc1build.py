@@ -20,6 +20,7 @@ import os
 import shutil
 import struct
 
+import bcn
 import uc1level
 import uc1nav
 import uc2mesh
@@ -175,6 +176,11 @@ def build(game, host, dump, m1, out, offset=None):
             refs(p, e['data'], keep)
     texslots = [i + 1 for i, e in enumerate(p.exports) if p.class_of(e) == 'Texture'
                 and i + 1 not in keep and p.name(e['name']) in tex_xpr.res]
+    # the host's own water keeps its shader, reflection and opacity texture
+    fluid = host_fluid(p) if lv.sheet else None
+    if fluid:
+        keep.update(fluid.values())
+        texslots = [i for i in texslots if i not in keep]
     fx = lv.emitters() if os.environ.get('UC1_EMITTERS', '1') == '1' else []
     ntex = len({c[0] for c in chunks} | {l['tex'] for l in lifts} | {x[4] for x in fx})
     assert len(texslots) >= ntex, '%d textures, %d texture slots' % (ntex, len(texslots))
@@ -190,6 +196,7 @@ def build(game, host, dump, m1, out, offset=None):
     # meshes are hidden, get the texture as Diffuse and Opacity
     shaders = [i + 1 for i, e in enumerate(p.exports) if p.class_of(e) == 'Shader' and i + 1 not in keep]
     material = {}
+    wet = {}
     vcol = 0
     for tex, ti in tex_slot.items():
         t = lv.texs[tex]
@@ -200,6 +207,12 @@ def build(game, host, dump, m1, out, offset=None):
             f, q, r = uc2props.read(p, e['data'], 0)
             e['cls'] = import_class(p, 'Engine', 'VertexColor')
             e['data'] = uc2props.write(f, [x for x in q if isinstance(x, tuple)], r)
+        for cls, settings in reversed(t.get('move') or ()):
+            if cls == 'WetTexture':
+                wet[tex] = ti
+            elif any(c[0] == tex for c in chunks):
+                ti = mover_material(p, shaders.pop(0), ti, cls, settings)
+                print('%s: %s %s' % (tex, cls, settings))
         material[tex] = ti
         if t.get('blend') and any(c[0] == tex for c in chunks):
             material[tex] = blend_shader(p, shaders.pop(), ti, t['blend'], t.get('two'), vcol)
@@ -421,6 +434,21 @@ def build(game, host, dump, m1, out, offset=None):
             w, h, mips, xfmt, ufmt, data = uc2tex.read_dds(lv.dds(tex, cache, OPAQUE))
             write_texture(p, tex_xpr, tex_slot[tex], w, h, mips, xfmt, ufmt, data)
     place_emitters(p, fx, tex_slot, offset)
+    # a WetTexture's loop: more texture slots, each the next one's AnimNext
+    spare_tex = texslots[len(tex_slot):]
+    for tex, ti in wet.items():
+        n = min(int(os.environ.get('UC1_WET_FRAMES', '20')), len(spare_tex) // len(wet) + 1)
+        ids = [ti] + [spare_tex.pop(0) for _ in range(n - 1)]
+        for i, path in enumerate(lv.wet_frames(tex, n, cache)):
+            write_texture(p, tex_xpr, ids[i], *uc2tex.read_dds(path))
+            f, t, r = uc2props.read(p, p.exports[ids[i] - 1]['data'], 0)
+            if i + 1 < n:
+                set_tag(p, t, 'AnimNext', 5, struct.pack('<i', ids[i + 1]))
+            rate = float(os.environ.get('UC1_WET_RATE', '20'))
+            set_tag(p, t, 'MinFrameRate', 4, struct.pack('<f', rate))
+            set_tag(p, t, 'MaxFrameRate', 4, struct.pack('<f', rate))
+            p.exports[ids[i] - 1]['data'] = uc2props.write(f, t, r)
+        print('%s: %d frames' % (tex, n))
 
     # the rest of the host's meshes draw nothing
     hidden = 0
@@ -478,6 +506,8 @@ def build(game, host, dump, m1, out, offset=None):
     if os.environ.get('UC1_NAV', '1') == '1':
         uc1nav.build(p, dump, m1, chunks, offset, set_tag,
                      float(os.environ.get('UC1_START_LIFT', '40')) if COLLIDE else 0.0, lifts)
+    if fluid:
+        place_fluid(p, lv, fluid, tex_xpr, cache, offset, main_leaf)
     # its terrain: every quad a hole
     for e in p.exports:
         if p.class_of(e) == 'TerrainInfo' and os.environ.get('UC1_KEEP_TERRAIN') != '1':
@@ -887,9 +917,122 @@ def lava_volumes(p, chunks, offset):
     print('lava: %d patches, %d %ss, %s' % (len(boxes), n, lc[1], '.'.join(dt)))
 
 
+def mover_material(p, i, ti, cls, settings):
+    """Shader export i becomes a TexPanner or TexOscillator over material ti."""
+    e = p.exports[i - 1]
+    f, t, r = uc2props.read(p, e['data'], 0)
+    t[:] = [x for x in t if isinstance(x, tuple)]
+    e['cls'] = import_class(p, 'Engine', cls)
+    for k, v in settings:
+        if isinstance(v, tuple):
+            set_tag(p, t, k, 10, struct.pack('<3i', *(int(x) for x in v)), 'Rotator')
+        else:
+            set_tag(p, t, k, 4, struct.pack('<f', v))
+    set_tag(p, t, 'Material', 5, struct.pack('<i', ti))
+    e['data'] = uc2props.write(f, t, r)
+    return i
+
+
+def host_fluid(p):
+    """The host's FluidSurfaceInfo and what draws it (export numbers): its
+    skin, a Shader whose Diffuse leads to a TexEnvMap over a Cubemap, and
+    whose Opacity is a texture; None if it has no such water."""
+    def prop(i, name):
+        f, t, r = uc2props.read(p, p.exports[i - 1]['data'],
+                                None if p.class_of(p.exports[i - 1]) == 'FluidSurfaceInfo' else 0)
+        v = uc2props.get(p, t, name)
+        return struct.unpack('<i', bytes(v.value)[-4:])[0] if v is not None else 0
+    for i, e in enumerate(p.exports):
+        if p.class_of(e) != 'FluidSurfaceInfo':
+            continue
+        skin = prop(i + 1, 'Skins')
+        if skin <= 0 or p.class_of(p.exports[skin - 1]) != 'Shader':
+            continue
+        env, opacity = prop(skin, 'Diffuse'), prop(skin, 'Opacity')
+        if env > 0 and p.class_of(p.exports[env - 1]) == 'Combiner':
+            env = prop(env, 'Material1')
+        cube = prop(env, 'Material') if env > 0 and p.class_of(p.exports[env - 1]) == 'TexEnvMap' else 0
+        if cube > 0 and opacity > 0:
+            return dict(info=i + 1, skin=skin, env=env, cube=cube, opacity=opacity)
+    return None
+
+
+def place_fluid(p, lv, fluid, tex_xpr, cache, offset, leaf):
+    """The UC1 water sheet on the host's FluidSurfaceInfo: UC1's grid, speed,
+    damping and noise, its opacity texture, and its cubemap's faces in the
+    host's (one cube resource: six faces, each with its mips, 128-aligned)."""
+    from PIL import Image
+    s = lv.sheet
+    name = p.name(p.exports[fluid['cube'] - 1]['name'])
+    com, off, lock, fmt, sz = tex_xpr.get(name, 5)
+    size, mips = 1 << (fmt >> 20 & 15), fmt >> 16 & 15
+    alpha = (fmt >> 8 & 0xFF) == 0x0F
+    data = b''
+    for face in s['faces']:
+        im = Image.open(os.path.join(lv.out, face)).convert('RGBA' if alpha else 'RGB')
+        for k in range(mips):
+            n = max(1, size >> k)
+            data += bcn.encode(im.resize((n, n), Image.BICUBIC if n >= im.size[0] else Image.BOX))
+        data += bytes(-len(data) % 128)
+    tex_xpr.set(name, [com, tex_xpr.append(data, 128), lock, fmt, sz])
+    w, h, m, xfmt, ufmt, data = uc2tex.read_dds(lv.dds(s['opacity'], cache))
+    write_texture(p, tex_xpr, fluid['opacity'], w, h, m, xfmt, ufmt, data)
+    e = p.exports[fluid['skin'] - 1]
+    f, t, r = uc2props.read(p, e['data'], 0)
+    set_tag(p, t, 'Diffuse', 5, struct.pack('<i', fluid['env']))
+    e['data'] = uc2props.write(f, t, r)
+
+    e = p.exports[fluid['info'] - 1]
+    f, t, r = uc2props.read(p, e['data'])
+    pr = s['props']
+    loc = [s['loc'][k] + offset[k] for k in range(3)]
+    grid = float(os.environ.get('UC1_FLUID_GRID', '1'))       # coarser: 2 is twice the spacing
+    sp = pr.get('FluidGridSpacing', 24.0) * grid
+    nx, ny = (int((pr.get(k, 2) - 1) / grid + 0.5) + 1 for k in ('FluidXSize', 'FluidYSize'))
+    drop_tags(p, t, ('Rotation', 'AmbientGlow', 'DetailLevel', 'ShootEffect', 'TouchEffect'))
+    set_tag(p, t, 'FluidGridType', 1, bytes([0 if pr.get('FluidGridType') == 'FGT_Square' else 1]))
+    set_tag(p, t, 'FluidGridSpacing', 4, struct.pack('<f', sp))
+    set_tag(p, t, 'FluidXSize', 2, struct.pack('<i', nx))
+    set_tag(p, t, 'FluidYSize', 2, struct.pack('<i', ny))
+    for k in ('FluidHeightScale', 'FluidSpeed', 'FluidDamping', 'FluidNoiseFrequency', 'UTiles', 'VTiles',
+              'UOffset', 'VOffset', 'AlphaCurveScale', 'AlphaHeightScale', 'RippleVelocityFactor',
+              'WarmUpTime', 'UpdateRate', 'CullDistance'):
+        if pr.get(k) is not None:
+            set_tag(p, t, k, 4, struct.pack('<f', pr[k]))
+    if pr.get('AlphaMax') is not None:
+        set_tag(p, t, 'AlphaMax', 1, bytes([pr['AlphaMax']]))
+    color = int(os.environ.get('UC1_FLUID_COLOR', '0xFFFFFFFF'), 16)
+    set_tag(p, t, 'FluidColor', 10, struct.pack('<I', color), 'Color')
+    ns = uc2props.get(p, t, 'FluidNoiseStrength')
+    lo, hi = (pr['FluidNoiseStrength'][k] * float(os.environ.get('UC1_FLUID_NOISE', '1.3'))
+              for k in ('Min', 'Max'))
+    v = bytearray(ns.value)                  # a Range as tags: name, info, float, ...
+    struct.pack_into('<f', v, 6, lo)
+    struct.pack_into('<f', v, 16, hi)
+    ns.value = bytes(v)
+    set_tag(p, t, 'Location', 10, struct.pack('<3f', *loc), 'Vector')
+    z = leaf or bsp_leaves(p, [loc])[0]
+    g = uc2props.get(p, t, 'Region')
+    v = bytearray(g.value)
+    struct.pack_into('<i', v, 6, bsp_zone_refs(p)[z[0]])
+    struct.pack_into('<i', v, 16, z[1])
+    v[26] = z[0]
+    g.value = bytes(v)
+    e['data'] = uc2props.write(f, t, r)
+    # the host's ripple maker is somewhere else on the map
+    for e in p.exports:
+        if p.class_of(e) == 'FluidSurfaceOscillator':
+            f, t, r = uc2props.read(p, e['data'])
+            set_tag(p, t, 'Strength', 4, struct.pack('<f', 0.0))
+            e['data'] = uc2props.write(f, t, r)
+    print('water %s: %d x %d points %.0f apart at %s, on %s' % (
+        s['name'], nx, ny, sp, ','.join('%.0f' % x for x in loc), p.obj_name(fluid['info'])))
+
+
 def blend_shader(p, i, ti, blend, two, vcol=0):
     """Shader export i draws texture export ti see-through: by its alpha
-    (Opacity), or added to what is behind it (OutputBlending Translucent)."""
+    (Opacity), or added to what is behind it (OutputBlending Translucent) or
+    multiplied with it (Modulate)."""
     e = p.exports[i - 1]
     f, t, r = uc2props.read(p, e['data'], 0)
     t[:] = [x for x in t if isinstance(x, tuple)]
@@ -899,7 +1042,7 @@ def blend_shader(p, i, ti, blend, two, vcol=0):
     elif blend == 'vcol':
         set_tag(p, t, 'Opacity', 5, struct.pack('<i', vcol))
     else:
-        set_tag(p, t, 'OutputBlending', 1, bytes([3]))
+        set_tag(p, t, 'OutputBlending', 1, bytes([2 if blend == 'mod' else 3]))
     if two:
         set_tag(p, t, 'TwoSided', 3, True)
     e['data'] = uc2props.write(f, t, r)

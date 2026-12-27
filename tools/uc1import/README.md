@@ -41,11 +41,11 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   facing, about 1.5 x the light's colour (`UC1_LIGHT_FIT`, `UC1_FALLOFF`),
   over an ambient of 0.03 (`UC1_AMBIENT`; it was 0.12, which washed out
   every dark corner) or the zone's ambient light. Suns (Sunlight actors)
-  have no falloff: facing times 1.25 x the colour (`UC1_SUN`). BSP comes
-  out 1.75 x as bright as the same light on a mesh (`UC1_BSP_SCALE`):
-  UC1 draws a mesh at 2 x texture x light and BSP at about 3.5 x,
-  measured by tracing its frames' pixels back to the dump (3 x, from
-  Molten's floor by eye, left Gael's walls white),
+  have no falloff: facing times 1.25 x the colour on meshes (`UC1_SUN`),
+  0.95 on BSP (`UC1_BSP_SUN`). BSP comes out 1.2 x as bright as the same
+  light on a mesh (`UC1_BSP_SCALE`), plus 0.015: traced from 6,100 pixels
+  of UC1's frames on four maps (it was 1.75, which made sunlit
+  DM-Osiris2 glare),
   and its polygons are split to 256 units
   (`UC1_EDGE`): whole, a floor's few corners stood in the walls' shadow
   and all of it drew black. The bake casts shadows: a light hidden
@@ -137,8 +137,15 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   one each for UC1 materials that blend: alpha (Diffuse and Opacity) or
   additive (OutputBlending 3), two-sided where UC1's are (`UC1_BLEND=0`
   turns it off).
-- Water (UC1 FluidSurfaceInfo, `UC1_WATER`): a flat grid the sheet's size,
-  with the water shader's softened environment map, see-through.
+- Water (UC1 FluidSurfaceInfo): the map's biggest sheet whose shader is an
+  environment map over a cubemap goes on the host's own FluidSurfaceInfo
+  (`UC1_FLUID`), so it ripples and reflects: UC1's grid, speed, damping and
+  noise (x `UC1_FLUID_NOISE`), opacity picture and cubemap faces. Other
+  sheets are flat, see-through grids (`UC1_WATER`).
+- Moving textures (`UC1_MOTION`): a TexPanner or TexOscillator is made from
+  a spare host Shader. A WetTexture (lava), which UC1 bends every frame,
+  becomes a loop of `UC1_WET_FRAMES` pictures in spare texture slots, each
+  the next one's AnimNext, and draws at the most light, as in UC1.
 - The host actor's `Skins` and the host texture's `Detail` must go. Skins
   drew over the new material (orange ground on Antalus, wrong textures on
   some slots elsewhere), and Detail names another slot, with another
@@ -165,7 +172,9 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   of DM-Osiris2's, and is 0.4 to 23 dB worse on Molten's.
 - Sky: UC1's sky zone (`UC1_SKY`) goes round the host's SkyZoneInfo, at
   full brightness, and the host's own sky draws nothing. Backdrop surfaces
-  (PF_FakeBackdrop) only block. Cloud layers don't move.
+  (PF_FakeBackdrop) only block. A loose sheet (PF_NotSolid) whose picture is
+  mostly transparent (Antalus's clouds) draws by its alpha there. Which
+  polygons are sky is settled before the big ones are split.
 - The host's zones take the UC1 zone's distance fog and ambient light
   (`UC1_FOG`).
 - Lifts (`UC1_LIFTS`): UC1 Movers go on the host's three StandOpenTimed
@@ -185,11 +194,10 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   others run all the time.
 - Offsets that put the whole level in one host leaf of Acid Rain: Molten
   7066,-2642,2132; Gael 6031,43,1175; Antalus -1832,6846,3236;
-  Curse3 8518,10355,2066. DM-Osiris2 builds at 6500,5645,3119, but its sun
-  is too strong outside, misses the halls, and its sky is black.
+  Curse3 8518,10355,2066; Osiris2 6500,5645,3119.
 - Still open: zones' own fog (UC1 fogs Molten's water cave nearly black),
-  the lava's glow and surface motion, fighters look dark in Gael, and the
-  host's ambient sounds still play.
+  fighters look dark in Gael, Antalus's water is still flat, and the host's
+  ambient sounds still play.
 
 ## How a `.lin` works
 

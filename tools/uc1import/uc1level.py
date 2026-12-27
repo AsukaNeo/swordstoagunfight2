@@ -75,6 +75,9 @@ class Level:
         self.spots = [(vec(a['Location']), self.ambient[zone(a)]) for a in acts
                       if a['cls'] == 'StaticMeshActor' and zone(a) in infos and a.get('Location')]
 
+    sheet = None            # the water sheet for the host's own fluid surface
+    sheets = ()                # the materials of BSP's loose sheets
+
     def texture(self, mat):
         """The texture a material draws with: itself, or its base_texture."""
         seen = set()
@@ -91,7 +94,7 @@ class Level:
         return None
 
     def look(self, mat):
-        """How a material blends: (None, 'alpha' or 'add', two-sided, lit by
+        """How a material blends: (None, 'alpha', 'add' or 'mod', two-sided, lit by
         itself), from its FinalBlend and Shader. Plain textures draw solid,
         as UC1 draws them."""
         blend, two, glow, seen = None, False, False, set()
@@ -102,6 +105,8 @@ class Level:
             fb, ob = pr.get('FrameBufferBlending'), pr.get('OutputBlending')
             if fb in ('FB_Translucent', 'FB_Brighten') or ob in ('OB_Translucent', 'OB_Brighten'):
                 blend = blend or 'add'
+            elif ob == 'OB_Modulate':
+                blend = blend or 'mod'
             elif fb in ('FB_AlphaBlend', 'FB_AlphaModulate_MightNotFogCorrectly') or pr.get('Opacity') \
                     or pr.get('AlphaTest'):
                 blend = blend or 'alpha'
@@ -110,6 +115,80 @@ class Level:
                 glow = True
             mat = pr.get('Material') or di
         return blend, two, glow
+
+    def alpha_mean(self, tex):
+        """The mean alpha of a picture, 0 to 1 (1: none, or no picture)."""
+        from PIL import Image
+        import numpy as np
+        png = self.texs[tex].get('png') if tex else None
+        im = Image.open(os.path.join(self.out, png)) if png else None
+        return np.asarray(im)[..., 3].mean() / 255 if im is not None and im.mode == 'RGBA' else 1.0
+
+    def motion(self, mat):
+        """The modifiers that move a material's texture (TexPanner,
+        TexOscillator, a TexRotator that turns), outermost first: [(class,
+        its settings)], along the way texture() takes to the picture."""
+        out, seen = [], set()
+        while mat in self.mats and mat not in seen and len(out) < 2:
+            seen.add(mat)
+            pr = self.mats[mat]['props']
+            cls = self.mats[mat].get('cls')
+            if cls == 'TexPanner' and pr.get('PanRate'):
+                d = pr.get('PanDirection') or {}
+                out.append((cls, (('PanRate', pr['PanRate']),
+                                  ('PanDirection', tuple(d.get(k, 0) for k in ('Pitch', 'Yaw', 'Roll'))))))
+            elif cls == 'TexOscillator':
+                out.append((cls, tuple((k, pr[k]) for k in (
+                    'UOscillationRate', 'VOscillationRate', 'UOscillationAmplitude',
+                    'VOscillationAmplitude') if pr.get(k) is not None)))
+            if cls == 'WetTexture':
+                out.append((cls, ()))
+            mat = pr.get('Material') or pr.get('Diffuse') or pr.get('Material1')
+        return tuple(out)
+
+    def wet_frames(self, tex, n, cache):
+        """A UC1 WetTexture as n pictures that loop: UC1 bends its source
+        picture by simulated waves every frame; here a sum of waves that
+        tile and come round after n frames. DDS paths."""
+        import numpy as np
+        from PIL import Image
+        src = Image.open(os.path.join(self.out, self.texs[tex]['png'])).convert('RGB')
+        a = np.asarray(src, np.float32)
+        h, w = a.shape[:2]
+        y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+        rng = np.random.RandomState(5)
+        amp = float(os.environ.get('UC1_WET_AMP', '1.2')) * w / 256
+        waves = []
+        for _ in range(24):
+            k = rng.uniform(3, 11)
+            t = rng.uniform(0, 2 * np.pi)
+            waves.append((round(k * np.cos(t)), round(k * np.sin(t)), rng.choice([-2, -1, 1, 2]),
+                          rng.uniform(0, 2 * np.pi), rng.uniform(0, 2 * np.pi)))
+        out = []
+        os.makedirs(cache, exist_ok=True)
+        for i in range(n):
+            dx = dy = 0
+            for kx, ky, s, p1, p2 in waves:
+                q = 2 * np.pi * (kx * x / w + ky * y / h + s * i / n)
+                dx, dy = dx + np.sin(q + p1), dy + np.sin(q + p2)
+            c = amp / np.sqrt(len(waves) / 2)
+            u, v = (x + dx * c) % w, (y + dy * c) % h
+            x0, y0 = u.astype(int) % w, v.astype(int) % h
+            fx, fy = (u - np.floor(u))[..., None], (v - np.floor(v))[..., None]
+            x1, y1 = (x0 + 1) % w, (y0 + 1) % h
+            im = (a[y0, x0] * (1 - fx) + a[y0, x1] * fx) * (1 - fy) + (a[y1, x0] * (1 - fx) + a[y1, x1] * fx) * fy
+            im = Image.fromarray(np.clip(im + 0.5, 0, 255).astype(np.uint8))
+            data, m = b'', 0
+            while True:
+                data += bcn.encode(im)
+                m += 1
+                if min(im.size) <= 4:
+                    break
+                im = im.resize((im.size[0] // 2, im.size[1] // 2), Image.LANCZOS)
+            path = os.path.join(cache, '%s.wet%d.dds' % (tex, i))
+            open(path, 'wb').write(bcn.dds_header(w, h, m, False) + data)
+            out.append(path)
+        return out
 
     def add(self, mat, tris, sky=False, weight=False):
         """tris: [((pos, uv, normal) * 3)] in world space. The sky's go under
@@ -121,6 +200,8 @@ class Level:
             tex += '@vcol'
         elif tex and os.environ.get('UC1_BLEND', '1') == '1':
             blend, two, glow = self.look(mat)
+            if sky and not blend and mat in self.sheets and self.alpha_mean(tex) < 0.25:
+                blend = 'alpha'
             if glow or sky:
                 # full bright: the plain texture (the game doubles the
                 # vertex light)
@@ -129,7 +210,24 @@ class Level:
             if blend and not self.texs[tex].get('blend'):
                 name = '%s@%s%s' % (tex, blend, '2' if two else '')
                 self.texs.setdefault(name, dict(self.texs[tex], blend=blend, two=two))
+                if blend == 'mod':
+                    # (its Opacity weakens it: here by that picture's mean)
+                    self.texs[name]['strength'] = self.alpha_mean(self.texture(
+                        self.mats[mat]['props'].get('Opacity')))
                 tex = name
+        move = self.motion(mat) if tex and os.environ.get('UC1_MOTION', '1') == '1' else ()
+        if move:
+            # (one picture that moves two ways has a name for each)
+            base, k = tex + '@move', 1
+            while self.texs.get(base, {}).get('move', move) != move:
+                k += 1
+                base = '%s@move%d' % (tex, k)
+            self.texs.setdefault(base, dict(self.texs[tex], move=move))
+            tex = base
+            if any(c == 'WetTexture' for c, _ in move):
+                # lava: UC1 draws it at the most light, twice its picture
+                g = 1.0 / float(os.environ.get('UC1_BAKED_SCALE', '1.0'))
+                tris = [tuple(tuple(v[:3]) + ((g, g, g),) + tuple(v[4:]) for v in t) for t in tris]
         if tex and sky:
             self.texs.setdefault(tex + '@sky', self.texs[tex])
             tex += '@sky'
@@ -313,8 +411,23 @@ class Level:
                 d = json.loads(line)
                 props[d['name']] = d['props']
         acts = json.load(open(os.path.join(self.out, 'level', self.m, 'actors.json')))
+        # The biggest sheet with a reflection of its own goes on the host's
+        # one real FluidSurfaceInfo (uc1build.place_fluid)
+        area = lambda a: props[a['name']].get('FluidXSize', 0) * props[a['name']].get('FluidYSize', 0) \
+            * (props[a['name']].get('FluidGridSpacing') or 24.0) ** 2
+        for a in sorted((a for a in acts if a['cls'] == 'FluidSurfaceInfo' and not a.get('bHidden')
+                         and a['name'] in props), key=area, reverse=True):
+            m = self.mats.get((a.get('Skins') or [None])[0] or '', {}).get('props', {})
+            cube = self.mats.get(m.get('Diffuse') or '', {}).get('props', {}).get('Material')
+            faces = self.texs.get(cube or '', {}).get('faces')
+            if faces and self.texture(m.get('Opacity')) and os.environ.get('UC1_FLUID', '1') == '1':
+                self.sheet = dict(name=a['name'], loc=vec(a.get('Location')), props=props[a['name']],
+                                  faces=faces, opacity=self.texture(m['Opacity']))
+                break
         for a in acts:
             if a['cls'] != 'FluidSurfaceInfo' or a.get('bHidden') or a['name'] not in props:
+                continue
+            if self.sheet and a['name'] == self.sheet['name']:
                 continue
             pr = props[a['name']]
             skin = (a.get('Skins') or [None])[0]
@@ -435,6 +548,11 @@ class Level:
         # material: one only such surfaces use is left out, and of one that
         # others use too (DM-Curse3's plain black), the triangles whose
         # corners are all one such polygon's.
+        # (PF_NotSolid 0x8: loose sheets. In the sky, such as DM-Antalus's
+        # clouds, they draw by their picture's alpha; a wall's alpha can mean
+        # something else, as in DM-Curse3)
+        self.sheets = {s['material'] for s in surfs} - {
+            s['material'] for s in surfs if not s.get('poly_flags', 0) & 0x8}
         hide = {}
         gone = {}
         for k, g in enumerate(model.get('polys', [])):
@@ -466,12 +584,13 @@ class Level:
                         for t in tris]
             # BSP polygons are large: split them so vertex light has points
             # to land on
+            if sky:
+                # (before the split: its new corners are not the polygons')
+                self.add(mat, [t for t in tris if all(at(v[0]) in sky for v in t)], True)
+                tris = [t for t in tris if not all(at(v[0]) in sky for v in t)]
             out = []
             for t in tris:
                 subdivide(t, self.edge, out)
-            if sky:
-                self.add(mat, [t for t in out if all(at(v[0]) in sky for v in t)], True)
-                out = [t for t in out if not all(at(v[0]) in sky for v in t)]
             if out:
                 self.add(mat, [tuple(tuple(v[:3]) + ('bsp',) for v in t) for t in out])
 
@@ -662,12 +781,15 @@ class Level:
         alpha = t.get('blend') == 'alpha' and opaque is not None
         if alpha:
             opaque = False
-        if t.get('dds') and (t.get('format') == 'DXT1' or not opaque):
+        mod = t.get('strength', 1.0)
+        if mod == 1.0 and t.get('dds') and (t.get('format') == 'DXT1' or not opaque):
             return os.path.join(self.out, t['dds'])
         from PIL import Image
         os.makedirs(cache, exist_ok=True)
         path = os.path.join(cache, tex + '.dds')
         im = Image.open(os.path.join(self.out, t['png'])).convert('RGBA' if alpha else 'RGB')
+        if mod != 1.0:                  # half grey changes nothing
+            im = Image.blend(Image.new(im.mode, im.size, (128,) * len(im.mode)), im, mod)
         size, data, n = im.size, b'', 0
         while True:
             data += bcn.encode(im)
@@ -833,6 +955,7 @@ def bake_light(lv, verts, scale=1.0):
     # corners with UC1's baked light keep it (times UC1_BAKED_SCALE); the
     # rest (BSP, terrain) get the Light actors below
     has = np.array([len(v) > 3 and v[3] is not None and v[3] != 'bsp' for v in verts])
+    bsp = np.array([len(v) > 3 and v[3] == 'bsp' for v in verts])
     shadows = os.environ.get('UC1_SHADOWS', '1') == '1'
     T = _casters(lv) if shadows else None
 
@@ -865,13 +988,16 @@ def bake_light(lv, verts, scale=1.0):
         idx = np.nonzero((f > 0) & ~has)[0]
         if shadows and len(idx):
             f[idx[~_sunlit(lv, P[idx] + N[idx] * 2.0, d)]] = 0
-        acc += float(os.environ.get('UC1_SUN', '1.25')) * f[:, None] * np.array(light_colour(
+        # (BSP, lit by lightmaps, takes less of it)
+        f = f * np.where(bsp, float(os.environ.get('UC1_BSP_SUN', '0.95')),
+                         float(os.environ.get('UC1_SUN', '1.25')))
+        acc += f[:, None] * np.array(light_colour(
             a.get('LightHue', 0), a.get('LightSaturation', 255), a.get('LightBrightness', 64)), np.float32)
     acc *= bs
-    # BSP is lit by lightmaps in UC1, and comes out about three times as
-    # bright as the same light on a mesh (Molten's floor, against UC1)
-    bsp = np.array([len(v) > 3 and v[3] == 'bsp' for v in verts])
-    acc[bsp] *= float(os.environ.get('UC1_BSP_SCALE', '1.75'))
+    # BSP is lit by lightmaps in UC1. Its pixels over its texture, on four
+    # maps (6100 of them, 2026-12-27), come to 0.1 + 2.4 x this light and
+    # 2.3 x the sun's; UC2 draws twice the byte.
+    acc[bsp] = acc[bsp] * float(os.environ.get('UC1_BSP_SCALE', '1.2')) + 0.015
     if has.any():
         acc[has] = np.array([v[3] for v, h in zip(verts, has) if h], np.float32) * bs
     c = np.clip(acc * scale * 255, 0, 255).astype(np.uint8)
