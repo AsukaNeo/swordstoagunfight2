@@ -140,7 +140,10 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
 - Water (UC1 FluidSurfaceInfo): the map's biggest sheet whose shader is an
   environment map over a cubemap goes on the host's own FluidSurfaceInfo
   (`UC1_FLUID`), so it ripples and reflects: UC1's grid, speed, damping and
-  noise (x `UC1_FLUID_NOISE`), opacity picture and cubemap faces. Other
+  noise (x `UC1_FLUID_NOISE`), opacity picture and cubemap faces. A
+  new TexScaler needs its matrix M saved, or every point takes the
+  picture's corner. Antalus's moss layer is left out: a Combiner with a
+  mask made the sheet invisible. Other
   sheets are flat, see-through grids (`UC1_WATER`).
 - Moving textures (`UC1_MOTION`): a TexPanner or TexOscillator is made from
   a spare host Shader. A WetTexture (lava), which UC1 bends every frame,
@@ -165,9 +168,9 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
 - UC1's zone portals are hidden polygon by polygon: DM-Curse3 uses the
   same plain black texture on portals and on real surfaces.
 - Fighters: UC1 draws them at ScaleGlow 2, so the lights that reach them
-  are doubled (`UC1_PAWN_LIGHT`). In Gael they stay dark: there neither the
-  lights (x 6) nor the zone's ambient (0.4) changed a pawn in a running
-  match, only its own AmbientGlow (10 in UC2; 128 lights it well).
+  are doubled (`UC1_PAWN_LIGHT`). A pawn in the host's solid space (leaf -1), or
+  one of many small leaves, stays black whatever the lights: put the whole
+  map in one open leaf (Gael at 6031,43,1175 was in nine).
 - `bcn.py` compresses the textures: Pillow's encoder crashes Python on one
   of DM-Osiris2's, and is 0.4 to 23 dB worse on Molten's.
 - Sky: UC1's sky zone (`UC1_SKY`) goes round the host's SkyZoneInfo, at
@@ -193,11 +196,10 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   puffs through the actor's AutoReset, if it has the actor to itself; the
   others run all the time.
 - Offsets that put the whole level in one host leaf of Acid Rain: Molten
-  7066,-2642,2132; Gael 6031,43,1175; Antalus -1832,6846,3236;
+  7066,-2642,2132; Gael 6500,5645,3119; Antalus -1832,6846,3236;
   Curse3 8518,10355,2066; Osiris2 6500,5645,3119.
 - Still open: zones' own fog (UC1 fogs Molten's water cave nearly black),
-  fighters look dark in Gael, Antalus's water is still flat, and the host's
-  ambient sounds still play.
+  and the host's ambient sounds still play.
 
 ## How a `.lin` works
 

@@ -507,7 +507,7 @@ def build(game, host, dump, m1, out, offset=None):
         uc1nav.build(p, dump, m1, chunks, offset, set_tag,
                      float(os.environ.get('UC1_START_LIFT', '40')) if COLLIDE else 0.0, lifts)
     if fluid:
-        place_fluid(p, lv, fluid, tex_xpr, cache, offset, main_leaf)
+        place_fluid(p, lv, fluid, tex_xpr, cache, offset, main_leaf, shaders)
     # its terrain: every quad a hole
     for e in p.exports:
         if p.class_of(e) == 'TerrainInfo' and os.environ.get('UC1_KEEP_TERRAIN') != '1':
@@ -933,6 +933,27 @@ def mover_material(p, i, ti, cls, settings):
     return i
 
 
+def scaler_material(p, i, ti, settings, size, template):
+    """Shader export i becomes a TexScaler over texture ti (size pixels). The
+    game does not work its matrix out: it draws with the saved M (left out,
+    every point takes the picture's corner). template: a stock TexScaler's
+    M, four planes of W, X, Y, Z as tagged floats."""
+    mover_material(p, i, ti, 'TexScaler', settings)
+    k = dict(settings)
+    row = [[1 / (k.get('UScale') or 1), 0, 0, 0], [0, 1 / (k.get('VScale') or 1), 0, 0],
+           [k.get('UOffset', 0) / size[0], k.get('VOffset', 0) / size[1], 1, 0], [0, 0, 0, 1]]
+    assert template and len(template) == 4 * 56 + 5
+    m = bytearray(template)
+    for a in range(4):
+        for b, axis in enumerate((3, 0, 1, 2)):
+            struct.pack_into('<f', m, 56 * a + 11 + 10 * b + 6, row[a][axis])
+    e = p.exports[i - 1]
+    f, t, r = uc2props.read(p, e['data'], 0)
+    set_tag(p, t, 'M', 10, bytes(m), 'Matrix')
+    e['data'] = uc2props.write(f, t, r)
+    return i
+
+
 def host_fluid(p):
     """The host's FluidSurfaceInfo and what draws it (export numbers): its
     skin, a Shader whose Diffuse leads to a TexEnvMap over a Cubemap, and
@@ -957,10 +978,11 @@ def host_fluid(p):
     return None
 
 
-def place_fluid(p, lv, fluid, tex_xpr, cache, offset, leaf):
+def place_fluid(p, lv, fluid, tex_xpr, cache, offset, leaf, shaders):
     """The UC1 water sheet on the host's FluidSurfaceInfo: UC1's grid, speed,
     damping and noise, its opacity texture, and its cubemap's faces in the
-    host's (one cube resource: six faces, each with its mips, 128-aligned)."""
+    host's (one cube resource: six faces, each with its mips, 128-aligned).
+    A scaled opacity goes through a TexScaler, made from a spare Shader."""
     from PIL import Image
     s = lv.sheet
     name = p.name(p.exports[fluid['cube'] - 1]['name'])
@@ -979,7 +1001,16 @@ def place_fluid(p, lv, fluid, tex_xpr, cache, offset, leaf):
     write_texture(p, tex_xpr, fluid['opacity'], w, h, m, xfmt, ufmt, data)
     e = p.exports[fluid['skin'] - 1]
     f, t, r = uc2props.read(p, e['data'], 0)
+    opacity = fluid['opacity']
+    matrix = None
+    for x in p.exports:
+        if p.class_of(x) == 'TexScaler' and not matrix:
+            v = uc2props.get(p, uc2props.read(p, x['data'], 0)[1], 'M')
+            matrix = v and bytes(v.value)
+    if s.get('scale'):
+        opacity = scaler_material(p, shaders.pop(), opacity, s['scale'], (w, h), matrix)
     set_tag(p, t, 'Diffuse', 5, struct.pack('<i', fluid['env']))
+    set_tag(p, t, 'Opacity', 5, struct.pack('<i', opacity))
     e['data'] = uc2props.write(f, t, r)
 
     e = p.exports[fluid['info'] - 1]

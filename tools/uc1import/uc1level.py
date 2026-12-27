@@ -116,6 +116,14 @@ class Level:
             mat = pr.get('Material') or di
         return blend, two, glow
 
+    def scaler(self, mat):
+        """The settings of a material that is a TexScaler, or None."""
+        m = self.mats.get(mat, {})
+        if m.get('cls') != 'TexScaler':
+            return None
+        return tuple((k, m['props'].get(k, 0.0)) for k in ('UScale', 'VScale', 'UOffset', 'VOffset')
+                     if m['props'].get(k) is not None)
+
     def alpha_mean(self, tex):
         """The mean alpha of a picture, 0 to 1 (1: none, or no picture)."""
         from PIL import Image
@@ -418,11 +426,18 @@ class Level:
         for a in sorted((a for a in acts if a['cls'] == 'FluidSurfaceInfo' and not a.get('bHidden')
                          and a['name'] in props), key=area, reverse=True):
             m = self.mats.get((a.get('Skins') or [None])[0] or '', {}).get('props', {})
-            cube = self.mats.get(m.get('Diffuse') or '', {}).get('props', {}).get('Material')
+            env = m.get('Diffuse') or ''
+            c = self.mats.get(env, {})
+            if c.get('cls') == 'Combiner' and c['props'].get('CombineOperation') == 'CO_AlphaBlend_With_Mask':
+                # a picture over the reflection (DM-Antalus's moss): left out,
+                # as such a Combiner made the sheet invisible in UC2
+                env = c['props'].get('Material1') or ''
+            cube = self.mats.get(env, {}).get('props', {}).get('Material')
             faces = self.texs.get(cube or '', {}).get('faces')
             if faces and self.texture(m.get('Opacity')) and os.environ.get('UC1_FLUID', '1') == '1':
                 self.sheet = dict(name=a['name'], loc=vec(a.get('Location')), props=props[a['name']],
-                                  faces=faces, opacity=self.texture(m['Opacity']))
+                                  faces=faces, opacity=self.texture(m['Opacity']),
+                                  scale=self.scaler(m['Opacity']))
                 break
         for a in acts:
             if a['cls'] != 'FluidSurfaceInfo' or a.get('bHidden') or a['name'] not in props:
