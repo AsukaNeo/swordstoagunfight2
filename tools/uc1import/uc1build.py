@@ -190,11 +190,19 @@ def build(game, host, dump, m1, out, offset=None):
     # meshes are hidden, get the texture as Diffuse and Opacity
     shaders = [i + 1 for i, e in enumerate(p.exports) if p.class_of(e) == 'Shader' and i + 1 not in keep]
     material = {}
+    vcol = 0
     for tex, ti in tex_slot.items():
         t = lv.texs[tex]
+        if t.get('blend') == 'vcol' and not vcol:
+            # opacity from the corners: a spare Shader becomes a VertexColor
+            vcol = shaders.pop()
+            e = p.exports[vcol - 1]
+            f, q, r = uc2props.read(p, e['data'], 0)
+            e['cls'] = import_class(p, 'Engine', 'VertexColor')
+            e['data'] = uc2props.write(f, [x for x in q if isinstance(x, tuple)], r)
         material[tex] = ti
         if t.get('blend') and any(c[0] == tex for c in chunks):
-            material[tex] = blend_shader(p, shaders.pop(), ti, t['blend'], t.get('two'))
+            material[tex] = blend_shader(p, shaders.pop(), ti, t['blend'], t.get('two'), vcol)
             print('%s: %s, shader %s' % (tex, t['blend'], p.obj_name(material[tex])))
 
     used = set()
@@ -296,7 +304,7 @@ def build(game, host, dump, m1, out, offset=None):
         print('slot %s: zone %d leaf %d' % (mesh, region[26], struct.unpack_from('<i', region, 16)[0]))
         # level coordinates, moved by offset, less the actor's location
         if MOVE_ACTORS:
-            lverts = [(tuple(v[0][k] + offset[k] - loc[k] for k in range(3)), v[1], v[2])
+            lverts = [(tuple(v[0][k] + offset[k] - loc[k] for k in range(3)),) + tuple(v[1:])
                       for v in verts]
         else:
             lverts, mirror = to_local(p, t0, loc, verts, offset)
@@ -354,8 +362,12 @@ def build(game, host, dump, m1, out, offset=None):
                 elif name + '_CS' in uma.res:
                     uma.set(name + '_CS', [n, white])
                 if a is group[0]:
-                    # the host's Skins would draw over the mesh's material
-                    drop_tags(p, ta, ('Skins',))
+                    # the host's Skins would draw over the mesh's material;
+                    # its glow (128 on cla169, the slot of the biggest
+                    # chunk) lit the piece twice too bright, its
+                    # CullDistance hid it from afar
+                    drop_tags(p, ta, ('Skins', 'AmbientGlow', 'bUnlit', 'bSpecialLit', 'MaxLights',
+                                      'CullDistance', 'ForcedVisibilityZoneTag', 'DetailLevel'))
                     a['data'] = uc2props.write(fa, ta, ra)
                 if a is group[0] and COLLIDE:
                     # (bBlockCamera: else the camera behind the pawn goes
@@ -593,7 +605,10 @@ LIGHT_EFFECTS = ('LE_None', 'LE_TorchWaver', 'LE_FireWaver', 'LE_WateryShimmer',
 
 def zone_look(p, z):
     """The host's zones take the UC1 zone's distance fog and ambient light
-    (pawns take the ambient), its sky no fog."""
+    (pawns take the ambient), its sky no fog. The ambient is at least
+    UC1_PAWN_AMBIENT, what the stock map has: its fighters count on it. The
+    map's own meshes are unlit, so only actors that move show it."""
+    floor = float(os.environ.get('UC1_PAWN_AMBIENT', '0.045'))
     h, s, b = (z.get(k) or 0 for k in ('AmbientHue', 'AmbientSaturation', 'AmbientBrightness'))
     c = z.get('DistanceFogColor') or {}
     for e in p.exports:
@@ -606,7 +621,8 @@ def zone_look(p, z):
             set_tag(p, t, 'DistanceFogColor', 10, bytes(int(c.get(k, 0)) & 255 for k in 'BGRA'), 'Color')
             set_tag(p, t, 'DistanceFogStart', 4, struct.pack('<f', z.get('DistanceFogStart') or 0.0))
             set_tag(p, t, 'DistanceFogEnd', 4, struct.pack('<f', z.get('DistanceFogEnd') or 0.0))
-            set_tag(p, t, 'AmbientVector', 10, struct.pack('<3f', *uc1level.light_colour(h, s, b)), 'Vector')
+            set_tag(p, t, 'AmbientVector', 10, struct.pack('<3f', *(max(floor, x) for x in uc1level.light_colour(h, s, b))),
+                    'Vector')
             set_tag(p, t, 'AmbientBrightness', 1, bytes([int(b) & 255]))
             set_tag(p, t, 'AmbientHue', 1, bytes([int(h) & 255]))
             set_tag(p, t, 'AmbientSaturation', 1, bytes([int(s) & 255]))
@@ -628,7 +644,9 @@ def pawn_lights(p, dump, m1, chunks, offset):
     host = [i + 1 for i, e in enumerate(p.exports) if p.class_of(e) == 'Light']
     host.sort(key=lambda i: 'bDirectional' in [p.names[t.name] for t in uc2props.read(p, p.exports[i - 1]['data'])[1]
                                               if hasattr(t, 'name') and isinstance(t.name, int)])
-    scale = float(os.environ.get('UC1_PAWN_LIGHT', '1.0'))
+    # UC1 draws a fighter at ScaleGlow 2, twice its lights; UC2 has no such
+    # property
+    scale = float(os.environ.get('UC1_PAWN_LIGHT', '2.0'))
     used = []
     for a, i in zip(lights, host):
         e = p.exports[i - 1]
@@ -869,7 +887,7 @@ def lava_volumes(p, chunks, offset):
     print('lava: %d patches, %d %ss, %s' % (len(boxes), n, lc[1], '.'.join(dt)))
 
 
-def blend_shader(p, i, ti, blend, two):
+def blend_shader(p, i, ti, blend, two, vcol=0):
     """Shader export i draws texture export ti see-through: by its alpha
     (Opacity), or added to what is behind it (OutputBlending Translucent)."""
     e = p.exports[i - 1]
@@ -878,6 +896,8 @@ def blend_shader(p, i, ti, blend, two):
     set_tag(p, t, 'Diffuse', 5, struct.pack('<i', ti))
     if blend == 'alpha':
         set_tag(p, t, 'Opacity', 5, struct.pack('<i', ti))
+    elif blend == 'vcol':
+        set_tag(p, t, 'Opacity', 5, struct.pack('<i', vcol))
     else:
         set_tag(p, t, 'OutputBlending', 1, bytes([3]))
     if two:
@@ -1376,11 +1396,11 @@ def to_local(p, tags, loc, verts, offset):
     rot = uc1level.rotation({'Pitch': pitch, 'Yaw': yaw, 'Roll': roll})
     sc = [ds * x for x in d3]
     out = []
-    for pos, uv, nrm in (v[:3] for v in verts):
+    for pos, uv, nrm, *more in verts:
         w = [pos[k] + offset[k] - loc[k] for k in range(3)]
         lp = tuple(sum(w[j] * rot[i][j] for j in range(3)) / sc[i] + pp[i] for i in range(3))
         ln = tuple(sum(nrm[j] * rot[i][j] for j in range(3)) * sc[i] for i in range(3))
-        out.append((lp, uv, ln))
+        out.append((lp, uv, ln, *more))
     return out, sc[0] * sc[1] * sc[2] < 0
 
 

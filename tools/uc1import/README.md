@@ -14,6 +14,7 @@ out of git.
 | `props119.py` | Tagged properties, UE2 package version 119 / licensee 30 |
 | `linwalk.py <out.bin> [out.pkl]` | Places the map's objects in the stream by matching whole blocks |
 | `uc1level.py <dump out> <map>` | A UC1 map (from the UC1 recomp's dump) as triangles grouped by texture: BSP plus every StaticMeshActor, with UC1's baked mesh light, Light actors baked into the BSP |
+| `bcn.py` | DXT1/DXT5 encoder in numpy, used by the builder |
 | `uc1build.py <game> <host .unr> <dump out> <map> <mod dir> [--offset x,y,z]` | Builds that level into a UC2 map as static meshes, one per texture, in the host's own mesh slots; hides the host's meshes and BSP |
 
 ### Building a UC1 level into a UC2 map (first pass)
@@ -143,8 +144,25 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   some slots elsewhere), and Detail names another slot, with another
   picture in it now (moss on bare rock).
 - Terrain: a layer's TerrainMatrix maps world to texture repeats. Each
-  square takes the last layer whose weight map covers it by half, so
-  layers meet at hard edges where UC1 blends them.
+  square draws solid with the last layer that covers it wholly; layers
+  above that go over it as sheets blended by their weight at each corner:
+  a Shader whose Opacity is a VertexColor, the weight in the mesh's alpha
+  streams (`UC1_TERRAIN_BLEND=0`: whole squares, hard edges). A new
+  object's property list needs its closing None, or the game reads on into
+  the next object and crashes. Squares off in QuadVisibilityBitmap are
+  left out.
+- A host actor's own settings stay with its slot: cla169, which always
+  gets the biggest chunk, has AmbientGlow 128 (Antalus's rocks were
+  twice too bright); cla129 has a CullDistance. They are dropped, and
+  UC1's own AmbientGlow goes into the vertex light.
+- UC1's zone portals are hidden polygon by polygon: DM-Curse3 uses the
+  same plain black texture on portals and on real surfaces.
+- Fighters: UC1 draws them at ScaleGlow 2, so the lights that reach them
+  are doubled (`UC1_PAWN_LIGHT`). In Gael they stay dark: there neither the
+  lights (x 6) nor the zone's ambient (0.4) changed a pawn in a running
+  match, only its own AmbientGlow (10 in UC2; 128 lights it well).
+- `bcn.py` compresses the textures: Pillow's encoder crashes Python on one
+  of DM-Osiris2's, and is 0.4 to 23 dB worse on Molten's.
 - Sky: UC1's sky zone (`UC1_SKY`) goes round the host's SkyZoneInfo, at
   full brightness, and the host's own sky draws nothing. Backdrop surfaces
   (PF_FakeBackdrop) only block. Cloud layers don't move.
@@ -166,10 +184,12 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   puffs through the actor's AutoReset, if it has the actor to itself; the
   others run all the time.
 - Offsets that put the whole level in one host leaf of Acid Rain: Molten
-  7066,-2642,2132; Gael 6031,43,1175; Antalus -1832,6846,3236.
-- Still open: zones' own fog (UC1 fogs Molten's water cave nearly black), the lava's glow and surface motion, blended terrain layers,
-  fighters look dark in Molten and Gael, and the host's ambient sounds
-  still play.
+  7066,-2642,2132; Gael 6031,43,1175; Antalus -1832,6846,3236;
+  Curse3 8518,10355,2066. DM-Osiris2 builds at 6500,5645,3119, but its sun
+  is too strong outside, misses the halls, and its sky is black.
+- Still open: zones' own fog (UC1 fogs Molten's water cave nearly black),
+  the lava's glow and surface motion, fighters look dark in Gael, and the
+  host's ambient sounds still play.
 
 ## How a `.lin` works
 

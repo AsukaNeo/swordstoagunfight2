@@ -146,7 +146,9 @@ def streams(verts, c, e):
         vs += struct.pack('<3hI', *q, pack_normal(n))
     white = b'\xff' * 4 * len(verts)
     uv = b''.join(struct.pack('<2f', *v[1]) for v in verts)
-    return bytes(vs), white, white, uv
+    # the alpha stream: a terrain layer's weight at each corner
+    alpha = b''.join(b'\xff\xff\xff' + bytes([int(255 * v[5] + 0.5) if len(v) > 5 else 255]) for v in verts)
+    return bytes(vs), alpha, alpha, uv
 
 
 def pushbuffer(tris):
