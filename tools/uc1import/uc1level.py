@@ -623,11 +623,13 @@ class Level:
             for r in (json.load(open(fn)) if os.path.exists(fn) else []):
                 if r.get('colors') and not r.get('all_black'):
                     baked[r['actor']] = np.load(os.path.join(self.out, r['colors']))
-        glows = {}
+        glows, painted = {}, {}
         for line in open(os.path.join(self.out, 'properties.jsonl')):
             if '"StaticMeshActor"' in line and '"AmbientGlow"' in line:
                 d = json.loads(line)
                 glows[d['name']] = d['props'].get('AmbientGlow') or 0
+                if d['props'].get('UV2Texture') and os.environ.get('UC1_UV2', '1') == '1':
+                    painted[d['name']] = d['props']['UV2Texture']
         # Movers (lifts) are kept apart: each becomes a UC2 Mover with its own
         # mesh (uc1build.lifts), so it is no part of the level's chunks
         self.movers = []
@@ -671,6 +673,7 @@ class Level:
                     return (w, v[1], wn)
                 return (w, v[1], wn, c) + (() if solid else (True,))
 
+            shade = Shade(self, painted[a['name']], a['StaticMesh']) if a.get('name') in painted else None
             for gi, tris in g.items():
                 i = int(gi.replace('section', ''))
                 mat = (skins[i] if i < len(skins) and skins[i] else None) or \
@@ -681,8 +684,12 @@ class Level:
                     mat = next((m for m in skins if self.texture(m)), mat)
                 out = []
                 for t in tris:
-                    t = tuple(xf(v) for v in t)
-                    out.append((t[0], t[2], t[1]) if mirror else t)
+                    w = tuple(xf(v) for v in t)
+                    if shade and all(len(v) > 3 and v[3] for v in w):
+                        w = [tuple(c[:3]) + (shade.colour(c),) + (() if solid else (True,))
+                             for c in shade.split(w, [v[3] for v in t])]
+                    for k in range(0, len(w), 3):
+                        out.append((w[k], w[k + 2], w[k + 1]) if mirror else tuple(w[k:k + 3]))
                 self.add(mat, out, sky)
             if a['cls'] == 'Mover' and self.groups:
                 self.movers.append((a, self.groups))
@@ -1037,6 +1044,75 @@ def subdivide(t, edge, out):
              tuple((a[1][k] + b[1][k]) / 2 for k in range(2)), a[2])
         stack.append((a, m, c))
         stack.append((m, b, c))
+
+
+class Shade:
+    """A mesh actor's UV2Texture: shadows painted for the whole mesh, laid
+    over it by its second texture coordinates. UC1 draws the mesh times twice
+    this picture (fitted to 986 of its pixels in Molten's water cave). UC2's
+    meshes have no room for it, so it goes into the corners' light, with the
+    triangles split where its shapes would be lost: at edges over
+    UC1_UV2_EDGE units along which it strays from a straight blend of the
+    ends by more than UC1_UV2_TOL (splitting every edge cost 1 to 2 ms a
+    frame)."""
+    def __init__(self, lv, tex, mesh):
+        import numpy as np
+        from PIL import Image
+        self.edge = float(os.environ.get('UC1_UV2_EDGE', '64'))
+        self.tol = float(os.environ.get('UC1_UV2_TOL', '0.04'))
+        self.uv = np.load(os.path.join(lv.out, 'staticmeshes', mesh + '.uv.npy'))[1].tolist()
+        self.im = np.asarray(Image.open(os.path.join(lv.out, lv.texs[tex]['png'])).convert('RGB'), np.float32) / 127.5
+        self.size, self.im, self.seen = self.im.shape[:2], self.im.tolist(), {}
+
+    def split(self, w, ix):
+        """Corners (pos, uv, normal, light, second uv), three a triangle.
+        An edge of the mesh is judged by itself alone, so neighbours split
+        alike and no crack opens; a new edge inside the triangle splits only
+        as its triangle's longest, or slivers would split without end."""
+        out, stack = [], [([tuple(v[:4]) + (tuple(self.uv[i]),) for v, i in zip(w, ix)], (True,) * 3)]
+        while stack:
+            t, rim = stack.pop()
+            n = [math.dist(t[i][0], t[(i + 1) % 3][0]) for i in range(3)]
+            ls = [self.strays(t[i], t[(i + 1) % 3]) if rim[i] or n[i] >= max(n) else 0 for i in range(3)]
+            i = max(range(3), key=ls.__getitem__)
+            if not ls[i]:
+                out += t
+                continue
+            if len(stack) + len(out) > 30000:
+                raise RuntimeError('UV2 split ran away')
+            a, b, c = t[i], t[(i + 1) % 3], t[(i + 2) % 3]
+            m = tuple(tuple((x + y) / 2 for x, y in zip(p, q)) for p, q in zip(a, b))
+            stack += [([a, m, c], (rim[i], False, rim[(i + 2) % 3])), ([m, b, c], (rim[i], rim[(i + 1) % 3], False))]
+        return out
+
+    def strays(self, a, b):
+        """The length of an edge that needs a corner in the middle, or 0."""
+        n = math.dist(a[0], b[0])
+        if n <= self.edge:
+            return 0
+        key = (a[0], b[0], a[4], b[4]) if a[0] < b[0] else (b[0], a[0], b[4], a[4])
+        if key not in self.seen:
+            self.seen[key] = n if self.bent(a, b) else 0
+        return self.seen[key]
+
+    def bent(self, a, b):
+        mix = lambda k: tuple(tuple(x + (y - x) * k for x, y in zip(p, q)) for p, q in zip(a, b))
+        ca, cb = self.colour(a), self.colour(b)
+        for k in (0.5, 0.25, 0.75):
+            if max(abs(c - x - (y - x) * k) for c, x, y in zip(self.colour(mix(k)), ca, cb)) > self.tol:
+                return True
+        return False
+
+    def colour(self, c):
+        """The corner's light times twice the picture there (bilinear)."""
+        h, w = self.size
+        x, y = c[4][0] * w - 0.5, c[4][1] * h - 0.5
+        x0, y0 = math.floor(x), math.floor(y)
+        fx, fy = x - x0, y - y0
+        p, q = self.im[y0 % h], self.im[(y0 + 1) % h]
+        p0, p1, q0, q1 = p[x0 % w], p[(x0 + 1) % w], q[x0 % w], q[(x0 + 1) % w]
+        return tuple(c[3][k] * ((p0[k] * (1 - fx) + p1[k] * fx) * (1 - fy) + (q0[k] * (1 - fx) + q1[k] * fx) * fy)
+                     for k in range(3))
 
 
 def fix_normals(t):

@@ -198,7 +198,13 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
 - Offsets that put the whole level in one host leaf of Acid Rain: Molten
   7066,-2642,2132; Gael 6500,5645,3119; Antalus -1832,6846,3236;
   Curse3 8518,10355,2066; Osiris2 6500,5645,3119.
-- Still open: zones' own fog (UC1 fogs Molten's water cave nearly black),
+- A mesh actor's `UV2Texture` is shadows painted for the whole mesh, laid
+  over it by its second coordinates; UC1 draws the mesh times twice that
+  picture. It goes into the corners' light, the triangles split at edges
+  over 64 units (`UC1_UV2_EDGE`) where the shadow bends (`UC1_UV2_TOL`):
+  splitting them all cost 1 to 2 ms a frame. `UC1_UV2=0` leaves it out. Molten's tunnels have it, and
+  one rock in Antalus.
+- Still open: Antalus's cave floor is brighter than UC1's under the rock,
   and the host's ambient sounds still play.
 
 ## How a `.lin` works
