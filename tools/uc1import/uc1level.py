@@ -76,6 +76,7 @@ class Level:
                       if a['cls'] == 'StaticMeshActor' and zone(a) in infos and a.get('Location')]
 
     sheet = None            # the water sheet for the host's own fluid surface
+    special = ()               # polygons only special lights reach
     sheets = ()                # the materials of BSP's loose sheets
 
     def texture(self, mat):
@@ -574,6 +575,9 @@ class Level:
             if 0 <= g['surf'] < len(surfs) and surfs[g['surf']].get('poly_flags', 0) & 0x4000001:
                 for q in g['points']:
                     gone.setdefault((surfs[g['surf']]['material'], at(q)), set()).add(k)
+        # PF_SpecialLit (0x100000): these take only the lights with bSpecialLit
+        self.special = [g['points'] for g in model.get('polys', []) if 0 <= g['surf'] < len(surfs)
+                        and surfs[g['surf']].get('poly_flags', 0) & 0x100000]
         unseen = lambda mat, t: bool(set.intersection(*(gone.get((mat, at(v[0])), set()) for v in t)))
         for s in surfs:
             inv = bool(s.get('poly_flags', 0) & 0x4000001)
@@ -612,6 +616,13 @@ class Level:
     def actors(self):
         acts = json.load(open(os.path.join(self.out, 'level', self.m, 'actors.json')))
         lit = [a for a in acts if a.get('LightType') not in (None, 'LT_None') and a.get('Location')]
+        # (the actor list has no cone or special flag)
+        for line in open(os.path.join(self.out, 'properties.jsonl')):
+            if '"LightCone"' in line:
+                d = json.loads(line)
+                for a in lit:
+                    if a.get('name') == d['name']:
+                        a.update({k: d['props'].get(k) for k in ('LightCone', 'bSpecialLit')})
         self.lights = [a for a in lit if a.get('LightEffect') != 'LE_Sunlight']
         self.suns = [a for a in lit if a.get('LightEffect') == 'LE_Sunlight']
         # UC1's own light for each placed mesh: the StaticMeshInstance colour
@@ -949,35 +960,39 @@ def _sunlit(lv, P, d):
 
 
 def bake_light(lv, verts, scale=1.0):
-    """Vertex light from the map's Light actors: falloff over UE2's world
-    radius, 25 * (LightRadius + 1), times the facing, and shadows: a light
-    hidden from a corner by any of the level's triangles adds nothing
-    (UC1_SHADOWS=0 turns them off). Without them the lava's and the rooms'
-    bright orange lights reached through the rock, and stone that UC1 draws
-    dark grey drew salmon. Bytes B, G, R, A a vertex."""
+    """Vertex light from the map's Light actors, by the engine's own rule,
+    checked on UC1's baked mesh corners (2026-12-28; five maps, one factor of
+    1.97 to 1.99 for lamps and sun alike): the light's colour, straight by its
+    brightness, times 2, times the facing, times 2x^3 - 3x^2 + 1 at x of its
+    world radius, 25 * (LightRadius + 1). A spotlight fades to nothing at its
+    cone's edge. A light hidden from a corner by any of the level's triangles
+    adds nothing (UC1_SHADOWS=0 turns that off). Bytes B, G, R, A a vertex."""
     import numpy as np
     P = np.array([v[0] for v in verts], np.float32)
     N = np.array([v[2] for v in verts], np.float32)
     N /= np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-6)
-    # In UC1's baked units (the meshes' colour streams), fitted to them on
-    # Gael and Molten (2026-12-24): falloff (1 - d/r) squared times the
-    # facing beats the linear falloff, at about 1.5 x the light's colour,
-    # over an ambient of about 0.03. The whole bake then takes the baked
-    # meshes' scale (UC1_BAKED_SCALE), so BSP and meshes agree.
+    # The whole bake takes the baked meshes' scale (UC1_BAKED_SCALE), so BSP
+    # and meshes agree.
     bs = float(os.environ.get('UC1_BAKED_SCALE', '1.0'))
-    gain = float(os.environ.get('UC1_LIGHT_FIT', '1.5'))
-    power = float(os.environ.get('UC1_FALLOFF', '2'))
-    acc = np.full((len(verts), 3), float(os.environ.get('UC1_AMBIENT', '0.03')), np.float32)
+    gain = float(os.environ.get('UC1_LIGHT_FIT', '1.98'))
+    acc = np.zeros((len(verts), 3), np.float32)
     # the ambient light of the zone each corner is in: its nearest mesh's
     if any(max(c) > 0 for _, c in lv.spots):
         S = np.array([s for s, _ in lv.spots], np.float32)
         near = np.concatenate([((P[k:k + 4096, None] - S[None]) ** 2).sum(2).argmin(1)
                                for k in range(0, len(P), 4096)])
-        acc = np.maximum(acc, np.array([c for _, c in lv.spots], np.float32)[near])
+        acc += np.array([c for _, c in lv.spots], np.float32)[near]
     # corners with UC1's baked light keep it (times UC1_BAKED_SCALE); the
     # rest (BSP, terrain) get the Light actors below
     has = np.array([len(v) > 3 and v[3] is not None and v[3] != 'bsp' for v in verts])
     bsp = np.array([len(v) > 3 and v[3] == 'bsp' for v in verts])
+    special = np.zeros(len(verts), bool)
+    for q in lv.special:
+        q = np.array(q, np.float32)
+        n = np.cross(q[1] - q[0], q[2] - q[0])
+        n /= max(np.linalg.norm(n), 1e-6)
+        special |= (bsp & (P >= q.min(0) - 1).all(1) & (P <= q.max(0) + 1).all(1)
+                    & (np.abs((P - q[0]) @ n) < 1) & (np.abs(N @ n) > 0.99))
     shadows = os.environ.get('UC1_SHADOWS', '1') == '1'
     T = _casters(lv) if shadows else None
 
@@ -985,8 +1000,17 @@ def bake_light(lv, verts, scale=1.0):
         L = np.array(vec(a['Location']), np.float32)
         r = 25.0 * (a.get('LightRadius', 0) + 1)
         d = L - P
-        dist = np.linalg.norm(d, axis=1)
-        f = np.clip(1 - dist / r, 0, 1) ** power * np.clip((d * N).sum(1) / np.maximum(dist, 1e-3), 0, 1)
+        dist = np.maximum(np.linalg.norm(d, axis=1), 1e-3)
+        x = np.clip(dist / r, 0, 1)
+        f = 2 * x ** 3 - 3 * x ** 2 + 1
+        fx = a.get('LightEffect')
+        if fx != 'LE_NonIncidence':
+            f = f * np.clip((d * N).sum(1) / dist, 0, 1)
+        if fx in ('LE_Spotlight', 'LE_StaticSpot'):
+            axis = np.array(rotation(a.get('Rotation') or {})[0], np.float32)
+            edge = 1 - (a.get('LightCone') or 128) / 256.0
+            f = f * np.clip((-(d @ axis) / dist - edge) / (1 - edge), 0, 1) ** 2
+        f = np.where(special == bool(a.get('bSpecialLit')), f, 0)
         if shadows:
             idx = np.nonzero((f > 0) & ~has)[0]
             if len(idx):
@@ -996,30 +1020,27 @@ def bake_light(lv, verts, scale=1.0):
                 # shadow itself
                 f[idx[~_lit(P[idx] + N[idx] * 2.0, L, T[near])]] = 0
         return f
+
+    def colour(a):
+        full = light_colour(a.get('LightHue', 0), a.get('LightSaturation', 255), 255)
+        return np.array(full, np.float32) * (a.get('LightBrightness', 64) / 255.0) * gain
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(int(os.environ.get('UC1_THREADS', '6'))) as pool:
         for a, f in zip(lv.lights, pool.map(one, lv.lights)):
-            acc += gain * f[:, None] * np.array(light_colour(a.get('LightHue', 0),
-                                                             a.get('LightSaturation', 255),
-                                                             a.get('LightBrightness', 64)), np.float32)
-    # suns: no falloff. On Antalus's baked meshes, faces turned to the sun
-    # come out at about 1.25 x its colour.
+            acc += f[:, None] * colour(a)
     for a in lv.suns:
+        # no falloff
         d = np.array(rotation(a.get('Rotation') or {})[0])
         f = np.clip(-(N @ d), 0, 1)
         idx = np.nonzero((f > 0) & ~has)[0]
         if shadows and len(idx):
             f[idx[~_sunlit(lv, P[idx] + N[idx] * 2.0, d)]] = 0
-        # (BSP, lit by lightmaps, takes less of it)
-        f = f * np.where(bsp, float(os.environ.get('UC1_BSP_SUN', '0.95')),
-                         float(os.environ.get('UC1_SUN', '1.25')))
-        acc += f[:, None] * np.array(light_colour(
-            a.get('LightHue', 0), a.get('LightSaturation', 255), a.get('LightBrightness', 64)), np.float32)
+        acc += f[:, None] * colour(a)
     acc *= bs
-    # BSP is lit by lightmaps in UC1. Its pixels over its texture, on four
-    # maps (6100 of them, 2026-12-27), come to 0.1 + 2.4 x this light and
-    # 2.3 x the sun's; UC2 draws twice the byte.
-    acc[bsp] = acc[bsp] * float(os.environ.get('UC1_BSP_SCALE', '1.2')) + 0.015
+    # BSP is lit by lightmaps in UC1: its pixels over its texture, on five
+    # maps (6300 of them, fog taken off), come out a little under the meshes'
+    # light, over a small floor.
+    acc[bsp] = acc[bsp] * float(os.environ.get('UC1_BSP_SCALE', '0.86')) + float(os.environ.get('UC1_BSP_FLOOR', '0.03'))
     if has.any():
         acc[has] = np.array([v[3] for v, h in zip(verts, has) if h], np.float32) * bs
     c = np.clip(acc * scale * 255, 0, 255).astype(np.uint8)

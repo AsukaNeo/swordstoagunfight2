@@ -36,23 +36,17 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   The UC1 map stands in host leaves whose lights are far off, so spare host
   Lights move to the UC1 lights and join those leaves' lists
   (`UC1_PAWN_LIGHTS=0` turns it off).
-- The Light actors' bake (BSP, terrain) is fitted to UC1's own baked mesh
-  light (Gael and Molten, 2026-12-24): falloff (1 - d/r) squared times the
-  facing, about 1.5 x the light's colour (`UC1_LIGHT_FIT`, `UC1_FALLOFF`),
-  over an ambient of 0.03 (`UC1_AMBIENT`; it was 0.12, which washed out
-  every dark corner) or the zone's ambient light. Suns (Sunlight actors)
-  have no falloff: facing times 1.25 x the colour on meshes (`UC1_SUN`),
-  0.95 on BSP (`UC1_BSP_SUN`). BSP comes out 1.2 x as bright as the same
-  light on a mesh (`UC1_BSP_SCALE`), plus 0.015: traced from 6,100 pixels
-  of UC1's frames on four maps (it was 1.75, which made sunlit
-  DM-Osiris2 glare),
-  and its polygons are split to 256 units
-  (`UC1_EDGE`): whole, a floor's few corners stood in the walls' shadow
-  and all of it drew black. The bake casts shadows: a light hidden
-  from a corner by any of the level's triangles adds nothing
-  (`UC1_SHADOWS=0` turns it off; about a minute more per build). Without
-  them Molten's bright orange lights reached through the rock and its
-  grey stone drew salmon.
+- Meshes keep the light UC1 baked into them; BSP and terrain get it from the
+  Light actors by the engine's own rule, checked on UC1's baked corners on
+  five maps (2026-12-28): the light's colour, straight by its brightness,
+  times 1.98 (`UC1_LIGHT_FIT`; suns alike), the facing, and 2x^3 - 3x^2 + 1
+  at x of its radius of 25 * (LightRadius + 1). A spotlight (LightCone)
+  fades to nothing at its cone's edge, and a bSpecialLit light reaches only
+  surfaces marked for it. Lights hidden by the level's triangles add nothing
+  (`UC1_SHADOWS`). BSP, light-mapped in UC1, takes 0.86 of that
+  (`UC1_BSP_SCALE`) plus 0.03 (`UC1_BSP_FLOOR`). Its polygons are split to
+  256 units (`UC1_EDGE`): whole, a floor's few corners stood in the walls'
+  shadow and all of it drew black.
 - Every chunk's actor gets the one leaf most of the level is in
   (`UC1_SLOT_ONE_LEAF=0` gives each the leaf at its middle). A static
   actor draws only while its saved leaf is in view, and a big chunk in a
@@ -204,8 +198,7 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   over 64 units (`UC1_UV2_EDGE`) where the shadow bends (`UC1_UV2_TOL`):
   splitting them all cost 1 to 2 ms a frame. `UC1_UV2=0` leaves it out. Molten's tunnels have it, and
   one rock in Antalus.
-- Still open: Antalus's cave floor is brighter than UC1's under the rock,
-  and the host's ambient sounds still play.
+- Still open: the host's ambient sounds still play.
 
 ## How a `.lin` works
 
