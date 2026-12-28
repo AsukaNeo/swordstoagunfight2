@@ -29988,10 +29988,10 @@ index 3fafbe7..a81050f 100644
  endif()
 diff --git a/src/video/fb_about.c b/src/video/fb_about.c
 new file mode 100644
-index 0000000..7e77134
+index 0000000..7433e98
 --- /dev/null
 +++ b/src/video/fb_about.c
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,204 @@
 +/* fb_about.c - the settings menu's About tab (fb_present.c).
 + *
 + * The tab lists the other ports by the same author and where to report a
@@ -30051,14 +30051,18 @@ index 0000000..7e77134
 +    return NULL;
 +}
 +
-+/* Row k as one of K_, with *port set for a port row. Rows: the version, the
-+ * other ports, All ports, Ko-fi, then this game's page and bug reports. */
++/* Row k as one of K_, with *port set for a port row. Rows: the version, this
++ * game's page and bug reports, Ko-fi, then the other ports and All ports, so
++ * a longer list of ports never pushes the rest off the end. */
 +static int row_kind(int k, const struct port **port)
 +{
 +    const struct port *me = self();
 +    int i, n = 0;
 +    if (k == n++)
 +        return K_VERSION;
++    if (me && k == n++) return K_PAGE;
++    if (me && k == n++) return K_BUG;
++    if (k == n++) return K_KOFI;
 +    for (i = 0; i < NPORTS; i++) {
 +        if (&s_ports[i] == me)
 +            continue;
@@ -30068,9 +30072,6 @@ index 0000000..7e77134
 +        }
 +    }
 +    if (k == n++) return K_ALL;
-+    if (k == n++) return K_KOFI;
-+    if (me && k == n++) return K_PAGE;
-+    if (me && k == n++) return K_BUG;
 +    return K_NONE;
 +}
 +
@@ -30091,9 +30092,7 @@ index 0000000..7e77134
 +    const struct port *p = NULL;
 +    switch (row_kind(k, &p)) {
 +    case K_PORT: case K_ALL: return "More ports";
-+    case K_KOFI:             return "Support";
-+    case K_PAGE: case K_BUG: return "This game";
-+    default:                 return NULL;
++    default:                 return "This game";
 +    }
 +}
 +
@@ -30174,6 +30173,16 @@ index 0000000..7e77134
 +    return label;
 +}
 +
++int fb_about_all(void)
++{
++    const struct port *p = NULL;
++    int k, n = fb_about_count();
++    for (k = 0; k < n; k++)
++        if (row_kind(k, &p) == K_ALL)
++            return k;
++    return -1;
++}
++
 +int fb_about_open(int k)
 +{
 +    char url[96], full[112];
@@ -30189,10 +30198,10 @@ index 0000000..7e77134
 +}
 diff --git a/src/video/fb_about.h b/src/video/fb_about.h
 new file mode 100644
-index 0000000..ed7195a
+index 0000000..ec52d5b
 --- /dev/null
 +++ b/src/video/fb_about.h
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,41 @@
 +/* fb_about.h - the settings menu's About tab: this game's version and
 + * project page, the other ports by the same author, and the support link.
 + * Nothing here runs unless the player opens the tab and picks a row. */
@@ -30201,7 +30210,7 @@ index 0000000..ed7195a
 +
 +#include <stddef.h>
 +
-+#define FB_ABOUT_MAX_ROWS 10
++#define FB_ABOUT_MAX_ROWS 20      /* the ports and five rows more; OV_MAX_ROWS holds them all */
 +
 +#ifdef __cplusplus
 +extern "C" {
@@ -30227,13 +30236,15 @@ index 0000000..ed7195a
 +/* Opens row k's page in the default browser. Returns 1 if it opened one,
 + * 0 for a row with no link (the version). */
 +int fb_about_open(int k);
++/* The row of the author's page, which lists every port, or -1. */
++int fb_about_all(void);
 +
 +#ifdef __cplusplus
 +}
 +#endif
 +#endif
 diff --git a/src/video/fb_present.c b/src/video/fb_present.c
-index cee70c0..496c4bd 100644
+index cee70c0..958f19a 100644
 --- a/src/video/fb_present.c
 +++ b/src/video/fb_present.c
 @@ -7,28 +7,92 @@
@@ -30526,7 +30537,7 @@ index cee70c0..496c4bd 100644
          memcpy(dst, s_present[s_present_idx],
                 (size_t)s_fb_width * s_fb_height * 4);
          copied = 1;
-@@ -241,76 +318,541 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
+@@ -241,76 +318,563 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
      InterlockedExchange(&s_frame_draws, (LONG)draws);
  }
  
@@ -30982,7 +30993,22 @@ index cee70c0..496c4bd 100644
 +static volatile LONG s_resized;       /* the client area changed size */
 +static volatile LONG s_want_fullscreen_toggle, s_want_screenshot;
 +static volatile LONG s_ov_open;       /* the settings overlay is up */
-+static volatile LONG s_ov_key;        /* a key for the overlay, or 0 */
++/* Keys for the overlay, in order. Several can arrive between two frames, and
++ * one lost Down would put Enter on the wrong row. Only the window thread
++ * touches these (fb_wndproc and its loop). */
++static int           s_ov_keys[16], s_ov_nkeys;
++/* The title card has been on screen. Until then no key or button counts: the
++ * Enter or A that started the program is often still held, and would press
++ * Play before the launcher is seen. */
++static int           s_card_shown;
++static volatile LONG s_launcher;            /* below */
++static void ov_key_push(int vk)
++{
++    if (s_launcher && !s_card_shown)
++        return;
++    if (s_ov_nkeys < (int)(sizeof s_ov_keys / sizeof s_ov_keys[0]))
++        s_ov_keys[s_ov_nkeys++] = vk;
++}
 +static int           s_is_fullscreen;
 +
 +/* The launcher (xbox_LauncherRun): the window's first screen, before the
@@ -30996,6 +31022,10 @@ index cee70c0..496c4bd 100644
 +static char          s_about_version[32];   /* the About list\'s Version row */
 +
 +static void ov_mouse(HWND hwnd, int x, int y, int button);
++/* Where the pointer was. Windows sends a move when a window opens under a
++ * resting pointer; that one must not pick a row. */
++static POINT s_mouse_at;
++static int   s_mouse_seen;
 +
 +/* Borderless fullscreen on the window's monitor, and back to the window it
 + * was. Not exclusive fullscreen: Alt+Tab and a second monitor keep working,
@@ -31097,7 +31127,7 @@ index cee70c0..496c4bd 100644
 +         * be Start. Key repeat is ignored so a held key toggles once. */
 +        if (w == VK_F10) {                 /* F10 is a system key: Alt menu */
 +            if (!(l & (1 << 30)))
-+                InterlockedExchange(&s_ov_key, VK_F10);
++                ov_key_push(VK_F10);
 +            return 0;
 +        }
 +        if ((w == VK_RETURN && m == WM_SYSKEYDOWN && (l & (1 << 29)))
@@ -31110,17 +31140,20 @@ index cee70c0..496c4bd 100644
 +            if (!(l & (1 << 30)))
 +                InterlockedExchange(&s_want_screenshot, 1);
 +            return 0;
-         }
-+        if ((s_ov_open || s_launcher) && m == WM_KEYDOWN) {
-+            /* The overlay (or the launcher) has the keyboard; arrows repeat. */
-+            InterlockedExchange(&s_ov_key, (LONG)w);
-+            return 0;
 +        }
++        if ((s_ov_open || s_launcher) && m == WM_KEYDOWN) {
++            /* The overlay (or the launcher) has the keyboard; arrows repeat,
++             * a held Enter, Space or Esc does not. */
++            if ((l & (1 << 30)) && (w == VK_RETURN || w == VK_SPACE || w == VK_ESCAPE || w == VK_BACK))
++                return 0;
++            ov_key_push((int)w);
++            return 0;
+         }
 +        xbox_InputKeySet((int)w, 1);
          /* RECOMP_KEY_TRACE: each key as it arrives, edge-triggered.
           *
           * The obvious diagnostic -- sampling which keys are held, once a
-@@ -332,43 +874,23 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
+@@ -332,43 +896,23 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
      case WM_KEYUP:
      case WM_SYSKEYUP:
          xbox_InputKeySet((int)w, 0);
@@ -31175,7 +31208,7 @@ index cee70c0..496c4bd 100644
      }
      return DefWindowProcA(h, m, w, l);
  }
-@@ -454,190 +976,3809 @@ int xbox_FramebufferDumpBmp(const char *path)
+@@ -454,141 +998,3815 @@ int xbox_FramebufferDumpBmp(const char *path)
      return 0;
  }
  
@@ -31196,7 +31229,7 @@ index cee70c0..496c4bd 100644
 +enum { OV_FULLSCREEN, OV_VSYNC, OV_FILTER, OV_SCALE, OV_GPU, OV_RENDER, OV_WIDE,
 +       OV_ANISO, OV_SHARPEN, OV_FXAA, OV_FRAMEGEN, OV_FPS,
 +       OV_RUMBLE, OV_DEADZONE, OV_SQUARE, OV_PSPADS, OV_VOLUME, OV_SKIPINTRO, OV_SCREENSHOT, OV_SAVE, OV_RESTART, OV_EXIT, OV_CLOSE,
-+       OV_PLAY, OV_SETTINGS, OV_BACK, OV_UISCALE, OV_BRIGHT, OV_UPDATE, OV_UPDATES, OV_ABOUT, OV_ABOUTBACK, OV_ABOUT0, OV_ABOUTLAST = OV_ABOUT0 + FB_ABOUT_MAX_ROWS - 1,
++       OV_PLAY, OV_SETTINGS, OV_BACK, OV_UISCALE, OV_BRIGHT, OV_UPDATE, OV_UPDATES, OV_ABOUT, OV_ABOUTBACK, OV_PORTS, OV_ABOUT0, OV_ABOUTLAST = OV_ABOUT0 + FB_ABOUT_MAX_ROWS - 1,
 +       OV_GAME0, OV_GAMELAST = OV_GAME0 + XBOX_GAME_OPTIONS_MAX - 1, OV_ITEMS };
 +#define OV_MAX_ROWS (28 + XBOX_GAME_OPTIONS_MAX)
 +
@@ -31228,6 +31261,8 @@ index cee70c0..496c4bd 100644
 +    int       sel;               /* a row of ov_rows() */
 +    int       dirty;             /* the image needs drawing again */
 +    int       release_wait;      /* closed: give the pad back once released */
++    int       save_wait;         /* closed: save once any display change is settled */
++    RECT      back_hit;          /* the footer's Back or Close, for the mouse */
 +    HDC       dc;
 +    HBITMAP   bmp, old;
 +    uint32_t *bits;
@@ -31278,6 +31313,8 @@ index cee70c0..496c4bd 100644
 -    }
 -    if ((long long)cw * s_fb_height <= (long long)ch * s_fb_width) {
 -        w = cw; h = (LONG)((long long)cw * s_fb_height / s_fb_width);
++    if (on)
++        s_mouse_seen = GetCursorPos(&s_mouse_at) != 0;
 +    InterlockedExchange(&s_ov_open, on);
 +    if (on) {
 +        xbox_InputKeysClear();
@@ -31289,6 +31326,7 @@ index cee70c0..496c4bd 100644
 +         * title would take it as a press. ov_poll_pad lets go once it is
 +         * up. */
 +        s_ov.release_wait = 1;
++        s_ov.save_wait = 1;
      }
 -    SetStretchBltMode(hdc, HALFTONE);
 -    SetBrushOrgEx(hdc, 0, 0, NULL);     /* HALFTONE wants it after the mode */
@@ -31313,18 +31351,30 @@ index cee70c0..496c4bd 100644
  }
  
 -static DWORD WINAPI fb_thread(LPVOID unused)
-+/* The rows the menu shows now, as OV_ items: the launcher's title card, its
-+ * settings page, or the in-game overlay. */
-+static int ov_rows_all(int *rows)
- {
+-{
 -    HWND hwnd;
 -    HDC hdc;
 -    BITMAPINFO bi;
 -    RECT r;
 -    int fb_pinned;
--
++/* The title card shows its Update row. The check answers from another thread
++ * at any moment, so only card_sync (the window thread, before it reads the
++ * rows) changes this, and moves the selection with its item: Enter pressed
++ * on Settings never lands on Update. */
++static int s_card_update;
+ 
 -    (void)unused;
--
++static void card_sync(void)
++{
++    int on = update_check_newer() != NULL;
++    if (on == s_card_update)
++        return;
++    if (s_launcher == LAUNCHER_CARD && s_ov.sel >= 1)
++        s_ov.sel += on ? 1 : s_ov.sel > 1 ? -1 : 0;
++    s_card_update = on;
++    s_ov.dirty = 1;
++}
+ 
 -    {
 -        WNDCLASSA wc;
 -        memset(&wc, 0, sizeof(wc));
@@ -31333,13 +31383,18 @@ index cee70c0..496c4bd 100644
 -        wc.hCursor       = LoadCursorA(NULL, IDC_ARROW);
 -        wc.lpszClassName = "XboxRecompFramebuffer";
 -        RegisterClassA(&wc);
++/* The rows the menu shows now, as OV_ items: the launcher's title card, its
++ * settings page, or the in-game overlay. */
++static int ov_rows_all(int *rows)
++{
 +    int n = 0, i;
 +    if (s_launcher == LAUNCHER_CARD) {
 +        rows[n++] = OV_PLAY;
-+        rows[n++] = OV_SETTINGS;
-+        rows[n++] = OV_EXIT;
-+        if (update_check_newer())               /* a row of its own, under these */
++        if (s_card_update)
 +            rows[n++] = OV_UPDATE;
++        rows[n++] = OV_SETTINGS;
++        rows[n++] = OV_PORTS;
++        rows[n++] = OV_EXIT;
 +        return n;
 +    }
 +    if (s_ov.page == PG_ABOUT) {
@@ -31392,21 +31447,12 @@ index cee70c0..496c4bd 100644
 +    rows[n++] = OV_UPDATES;
 +    rows[n++] = OV_UISCALE;
 +    rows[n++] = OV_BRIGHT;
-+    if (s_launcher) {
-+        rows[n++] = OV_BACK;
++    if (s_launcher)
 +        return n;
-     }
--    hdc = GetDC(hwnd);
--    {
--        const char *fs = getenv("RECOMP_FULLSCREEN");
--        if (fs && *fs && *fs != '0')
--            fb_toggle_fullscreen(hwnd);
 +    rows[n++] = OV_SCREENSHOT;
-+    rows[n++] = OV_SAVE;
++    rows[n++] = OV_EXIT;
 +    if (restart_pending())
 +        rows[n++] = OV_RESTART;
-+    rows[n++] = OV_EXIT;
-+    rows[n++] = OV_CLOSE;
 +    return n;
 +}
 +
@@ -31428,32 +31474,27 @@ index cee70c0..496c4bd 100644
 +    default:
 +        return PG_SYSTEM;
      }
+-    hdc = GetDC(hwnd);
+-    {
+-        const char *fs = getenv("RECOMP_FULLSCREEN");
+-        if (fs && *fs && *fs != '0')
+-            fb_toggle_fullscreen(hwnd);
 +}
- 
--    memset(&bi, 0, sizeof(bi));
--    bi.bmiHeader.biSize        = sizeof(bi.bmiHeader);
--    bi.bmiHeader.biWidth       = (LONG)s_fb_width;
--    bi.bmiHeader.biHeight      = -(LONG)s_fb_height;   /* top-down */
--    bi.bmiHeader.biPlanes      = 1;
--    bi.bmiHeader.biBitCount    = 32;
--    bi.bmiHeader.biCompression = BI_RGB;
++
 +/* Where a row sits in its category, so each group's rows come together. */
 +static int ov_rank(int i)
 +{
-+    static const int order[] = { OV_FULLSCREEN, OV_VSYNC, OV_SCALE, OV_WIDE, OV_FRAMEGEN, OV_FPS,
-+                                 OV_GPU, OV_RENDER, OV_FILTER, OV_ANISO, OV_UISCALE, OV_SHARPEN, OV_BRIGHT, OV_FXAA,
-+                                 OV_RUMBLE, OV_DEADZONE, OV_SQUARE, OV_PSPADS,
-+                                 OV_VOLUME, OV_SKIPINTRO, OV_UPDATES };
++    static const int order[] = { OV_FULLSCREEN, OV_WIDE, OV_SCALE, OV_FRAMEGEN, OV_VSYNC, OV_FPS,
++                                 OV_GPU, OV_RENDER, OV_FXAA, OV_ANISO, OV_UISCALE, OV_FILTER,
++                                 OV_SHARPEN, OV_BRIGHT, OV_RUMBLE, OV_PSPADS, OV_DEADZONE, OV_SQUARE,
++                                 OV_VOLUME, OV_SKIPINTRO, OV_UPDATES, OV_SCREENSHOT, OV_EXIT, OV_RESTART };
 +    int k;
 +    for (k = 0; k < (int)(sizeof order / sizeof order[0]); k++)
 +        if (order[k] == i)
 +            return k;
 +    return 100 + i;
 +}
- 
--    s_rgb = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height, 4);
--    /* A window pinned to one address shows that memory and nothing else. */
--    fb_pinned = getenv("RECOMP_FB_VA") != NULL;
++
 +static int ov_page_rows(int page, int *rows)
 +{
 +    int all[OV_MAX_ROWS], n, i, m = 0, keep = s_ov.page;
@@ -31471,19 +31512,39 @@ index cee70c0..496c4bd 100644
 +        for (j = m++; j > 0 && ov_rank(rows[j - 1]) > ov_rank(r); j--)
 +            rows[j] = rows[j - 1];
 +        rows[j] = r;
-+    }
+     }
 +    return m;
++}
+ 
+-    memset(&bi, 0, sizeof(bi));
+-    bi.bmiHeader.biSize        = sizeof(bi.bmiHeader);
+-    bi.bmiHeader.biWidth       = (LONG)s_fb_width;
+-    bi.bmiHeader.biHeight      = -(LONG)s_fb_height;   /* top-down */
+-    bi.bmiHeader.biPlanes      = 1;
+-    bi.bmiHeader.biBitCount    = 32;
+-    bi.bmiHeader.biCompression = BI_RGB;
++/* The rows the menu shows now: the title card's, or the open category's. */
++static int ov_rows(int *rows)
++{
++    return ov_page_rows(s_ov.page, rows);
++}
+ 
+-    s_rgb = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height, 4);
+-    /* A window pinned to one address shows that memory and nothing else. */
+-    fb_pinned = getenv("RECOMP_FB_VA") != NULL;
++/* The item under the selection, keeping the selection on the list. */
++static int ov_current(void)
++{
++    int rows[OV_MAX_ROWS], n = ov_rows(rows);
++    if (s_ov.sel >= n) s_ov.sel = n - 1;
++    if (s_ov.sel < 0) s_ov.sel = 0;
++    return rows[s_ov.sel];
 +}
  
 -    fprintf(stderr, "  [FBWIN] framebuffer window open (%ux%u)\n",
 -            s_fb_width, s_fb_height);
 -    if (gpu_present_enabled())
 -        gpu_present_init(hwnd, s_fb_width, s_fb_height);
-+/* The rows the menu shows now: the title card's, or the open category's. */
-+static int ov_rows(int *rows)
-+{
-+    return ov_page_rows(s_ov.page, rows);
-+}
  
 -    while (InterlockedCompareExchange(&s_fb_running, 1, 1)) {
 -        MSG msg;
@@ -31509,25 +31570,6 @@ index cee70c0..496c4bd 100644
 -                fb_overlay();
 -            paced = fb_show(hwnd, hdc, &bi);
 -        }
--        {
--            /* One dump a few seconds in, so the title has had time to render
--             * something rather than catching the first blank frame.
--             *
--             * RECOMP_FB_WINDOW_DUMP_EVERY=<frames> dumps repeatedly instead.
--             * This window follows the address AvSetDisplayMode gave, which is
--             * what the CRTC scans and therefore what a person sees; the
--             * pushbuffer executor's own dump follows its draw surface. With
--             * double buffering those are different buffers, and measuring
-+/* The item under the selection, keeping the selection on the list. */
-+static int ov_current(void)
-+{
-+    int rows[OV_MAX_ROWS], n = ov_rows(rows);
-+    if (s_ov.sel >= n) s_ov.sel = n - 1;
-+    if (s_ov.sel < 0) s_ov.sel = 0;
-+    return rows[s_ov.sel];
-+}
-+
-+
 +static const char *scale_name(int s)
 +{
 +    return s == SCALE_INTEGER ? "integer" : s == SCALE_STRETCH ? "stretch"
@@ -31553,11 +31595,12 @@ index cee70c0..496c4bd 100644
 +        return;
 +    }
 +    static const char *const labels[OV_ITEMS] = {
-+        "Fullscreen", "VSync", "Filter", "Scale", "Renderer", "Render resolution",
++        "Fullscreen", "VSync", "Upscaling filter", "Picture fit", "Renderer", "Render resolution",
 +        "Widescreen (16:9)", "Anisotropic filtering", "Sharpening", "Anti-aliasing",
 +        "Frame generation", "FPS counter", "Rumble", "Stick dead zone", "Square stick", "PlayStation pads", "Master volume", "Skip intro movies", "Take screenshot",
 +        "Save settings", "Restart now to apply", "Exit to Windows", "Close",
-+        "Play", "Settings", "Back", "HUD and menu upscaling", "Brightness", "Update", "Updates"
++        "Play", "Settings", "Back", "HUD and menu upscaling", "Brightness", "Update", "Updates",
++        [OV_PORTS] = "More ports"
 +    };
 +    if (s_gpu_pending < 0)
 +        s_gpu_pending = s_cfg.gpu;
@@ -31809,10 +31852,8 @@ index cee70c0..496c4bd 100644
 +static void ov_change(HWND hwnd, int dir)
 +{
 +    int i;
-+    if (s_launcher == LAUNCHER_CARD) {  /* the title card's buttons are a row; Enter changes one */
-+        ov_move(dir);
++    if (s_launcher == LAUNCHER_CARD)    /* a list: left and right do nothing */
 +        return;
-+    }
 +    i = ov_current() - OV_GAME0;
 +    if (i >= 0 && i < s_game_nopts) {
 +        int count = game_opt_count(i);
@@ -31938,7 +31979,7 @@ index cee70c0..496c4bd 100644
 +{
 +    if (s_launcher == LAUNCHER_SETTINGS) {
 +        ov_save_to_ini(1);
-+        launcher_page(LAUNCHER_CARD, 1);
++        launcher_page(LAUNCHER_CARD, s_card_update ? 2 : 1);     /* on Settings */
 +    } else if (!s_launcher) {
 +        ov_set_open(0);
 +    }
@@ -31977,6 +32018,12 @@ index cee70c0..496c4bd 100644
 +        break;
 +    case OV_SETTINGS:   launcher_page(LAUNCHER_SETTINGS, 0); break;
 +    case OV_BACK:       ov_back(); break;
++    case OV_PORTS: {                /* the author's page, which lists every port */
++        int k = fb_about_all();
++        if (k >= 0)
++            about_open(hwnd, k);
++        break;
++    }
 +    default:            ov_change(hwnd, +1); break;
 +    }
 +}
@@ -32020,6 +32067,7 @@ index cee70c0..496c4bd 100644
 +    }
 +    if (!s_ov_open && !s_launcher)
 +        return;
++    card_sync();
 +    ov_prompts(0);
 +    switch (vk) {
 +    case 'Q':
@@ -32042,8 +32090,14 @@ index cee70c0..496c4bd 100644
 + * it, a right-click changes it the other way. */
 +static void ov_mouse(HWND hwnd, int x, int y, int button)
 +{
-+    POINT pt;
-+    int i;
++    POINT pt, screen;
++    int i, moved;
++    GetCursorPos(&screen);          /* on screen: the window may have moved */
++    moved = s_mouse_seen && (screen.x != s_mouse_at.x || screen.y != s_mouse_at.y);
++    s_mouse_at = screen;
++    s_mouse_seen = 1;
++    if (!button && !moved)
++        return;
 +    pt.x = x;
 +    pt.y = y;
 +    if (button)
@@ -32053,6 +32107,10 @@ index cee70c0..496c4bd 100644
 +            ov_tab(i - s_ov.page);
 +            return;
 +        }
++    }
++    if (button > 0 && s_launcher != LAUNCHER_CARD && PtInRect(&s_ov.back_hit, pt)) {
++        ov_back();
++        return;
 +    }
 +    for (i = 0; i < s_ov.nhit; i++) {
 +        if (!PtInRect(&s_ov.hit[i], pt))
@@ -32086,6 +32144,10 @@ index cee70c0..496c4bd 100644
 +    if (now - last_poll < 16)
 +        return;
 +    last_poll = now;
++    if (s_ov.save_wait && !s_ov_open) {
++        s_ov.save_wait = 0;
++        ov_save_to_ini(1);
++    }
 +    memset(&st, 0, sizeof st);
 +    if (xbox_InputGetStateRaw(0, &st) == ERROR_SUCCESS) {
 +        const XBOX_GAMEPAD *g = &st.Gamepad;
@@ -32107,6 +32169,8 @@ index cee70c0..496c4bd 100644
 +        s_ov.release_wait = 0;
 +        xbox_InputSetSuspended(0);
 +    }
++    if (s_launcher && !s_card_shown)
++        prev = b;                   /* held since before the card: not a press */
 +    pressed = b & ~prev;
 +    if (!s_launcher && (b & (START | BACK)) == (START | BACK) && (pressed & (START | BACK))) {
 +        ov_set_open(!s_ov_open);
@@ -32114,6 +32178,7 @@ index cee70c0..496c4bd 100644
 +        return;
 +    }
 +    if (s_ov_open || s_launcher) {
++        card_sync();
 +        unsigned dirs = b & 0xF;
 +        if (dirs && dirs == (prev & 0xF)) {
 +            if (now - held_since > 400 && now - last_repeat > 120) {
@@ -32448,6 +32513,14 @@ index cee70c0..496c4bd 100644
 +                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, face);
 +}
 +
++/* Slanted, for the title card's list. */
++static HFONT ui_font_italic(const char *face, int px, int weight)
++{
++    return CreateFontA(-px, 0, 0, 0, weight, 1, 0, 0, DEFAULT_CHARSET,
++                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
++                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, face);
++}
++
 +static HFONT ui_font(int px, int weight)
 +{
 +    return ui_font_face(s_th.font, px, weight);
@@ -32473,17 +32546,30 @@ index cee70c0..496c4bd 100644
 +    if (i >= OV_GAME0 && i <= OV_GAMELAST)
 +        return s_game_opts[i - OV_GAME0].group;
 +    switch (i) {
-+    case OV_FULLSCREEN: case OV_VSYNC:                  return "Screen";
-+    case OV_SCALE: case OV_WIDE:                        return "Picture";
-+    case OV_FRAMEGEN: case OV_FPS:                      return "Frame rate";
-+    case OV_GPU: case OV_RENDER:                        return "Renderer";
-+    case OV_FILTER: case OV_ANISO: case OV_UISCALE: case OV_SHARPEN: case OV_BRIGHT: case OV_FXAA:
-+                                                        return "Image quality";
-+    case OV_RUMBLE: case OV_DEADZONE: case OV_SQUARE: case OV_PSPADS:
-+                                                        return "Controller";
-+    case OV_VOLUME:                                     return "Sound";
-+    case OV_SKIPINTRO: case OV_UPDATES:                                  return "Behaviour";
-+    default:                                            return "Session";
++    case OV_FULLSCREEN:
++        return "Window";
++    case OV_WIDE: case OV_SCALE:
++        return "Screen shape";
++    case OV_FRAMEGEN: case OV_VSYNC: case OV_FPS:
++        return "Smoothness";
++    case OV_GPU: case OV_RENDER: case OV_FXAA: case OV_ANISO: case OV_UISCALE:
++        return "Detail";
++    case OV_FILTER: case OV_SHARPEN: case OV_BRIGHT:
++        return "Picture";
++    case OV_RUMBLE: case OV_PSPADS:
++        return "Controller";
++    case OV_DEADZONE: case OV_SQUARE:
++        return "Sticks";
++    case OV_VOLUME:
++        return "Sound";
++    case OV_SKIPINTRO: case OV_UPDATES:
++        return "Game";
++    case OV_SCREENSHOT: case OV_EXIT:
++        return "Now";
++    case OV_RESTART:
++        return "";                          /* a gap, no heading */
++    default:
++        return NULL;
 +    }
 +}
 +
@@ -32562,7 +32648,7 @@ index cee70c0..496c4bd 100644
 +    for (i = 0; i < n; i++) {
 +        g = ov_group(rows[i]);
 +        if (g && (!last || strcmp(g, last))) {
-+            h += hrow;
++            h += g[0] ? hrow : hrow / 2;
 +            last = g;
 +        }
 +        h += row;
@@ -32588,103 +32674,132 @@ index cee70c0..496c4bd 100644
 +               (GetBValue(a) * pct + GetBValue(b) * (100 - pct)) / 100);
 +}
 +
-+/* The launcher's title card: the wordmark in the middle, the menu as a row
-+ * of pill buttons under it, and a footer with the game's name and version
-+ * on the left, the prompts in the middle and the author's mark on the
-+ * right. The same in every port; only the art and accent change. Left and
-+ * right move along the row as well as up and down. */
++/* The launcher's title card: the menu as a list on a slanted panel down the
++ * left, the wordmark on the right, and a footer with the game's name and
++ * version, the prompts and the author's mark. The list's left edge and the
++ * selected row's bar follow the panel's slant, and the text leans with them. The
++ * same in every port; only the art and accent change. */
++static void set_pt(POINT *p, int x, int y)
++{
++    p->x = x;
++    p->y = y;
++}
++
++#define SLANT(dy) ((dy) * 21 / 100)         /* 12 degrees */
 +static void launcher_card(int cw, int ch)
 +{
-+    int rows[OV_MAX_ROWS], n = ov_rows(rows), i, m, fh, ph, gap, total, x, y, mode = ov_mode();
-+    int widths[OV_MAX_ROWS];
++    int rows[OV_MAX_ROWS], n = ov_rows(rows), i, fh, step, edge, left, room, x, y, w, mode = ov_mode();
 +    char labels[OV_MAX_ROWS][64];
-+    HFONT big, fine, oldf;
++    HFONT big, sel_font, fine, oldf;
++    COLORREF ground = ov_mix(RGB(255, 255, 255), RGB(0, 0, 0), 8);
++    POINT q[4];
 +    RECT r;
 +
 +    art_load(&s_card, "RECOMP_TITLE_CARD");
 +    art_load(&s_mark, "RECOMP_TITLE_MARK");
++    edge = cw * 41 / 100;                   /* the panel's edge and the list's, at half height */
++    left = cw * 6 / 100;
++    fh = ch / 22 < cw / 38 ? ch / 22 : cw / 38;
++    if (fh < 12) fh = 12;
++    room = edge - left - fh * 3;
++
++    for (i = 0; i < n; i++) {
++        const char *label;
++        char value[48], caps[64], both[64];
++        ov_item(rows[i], &label, value, sizeof value);
++        snprintf(both, sizeof both, value[0] ? "%s: %s" : "%s", label, value);
++        snprintf(labels[i], sizeof labels[i], "%s", th_heading(both, caps, sizeof caps));
++    }
++    /* The selected row is a third larger; smaller type until every row
++     * would fit the panel selected. */
++    oldf = (HFONT)GetCurrentObject(s_ov.dc, OBJ_FONT);
++    for (;;) {
++        int widest = 0;
++        SIZE sz;
++        big = ui_font_italic(s_th.heading, fh, FW_SEMIBOLD);
++        sel_font = ui_font_italic(s_th.heading, fh * 4 / 3, FW_BOLD);
++        SelectObject(s_ov.dc, sel_font);
++        for (i = 0; i < n; i++) {
++            GetTextExtentPoint32A(s_ov.dc, labels[i], (int)strlen(labels[i]), &sz);
++            if (sz.cx > widest) widest = sz.cx;
++        }
++        if (widest <= room || fh <= 10)
++            break;
++        SelectObject(s_ov.dc, oldf);
++        DeleteObject(big);
++        DeleteObject(sel_font);
++        fh = fh * room / widest < fh ? fh * room / widest : fh - 1;
++        if (fh < 10) fh = 10;
++    }
++
++    /* The wordmark first: the panel then covers any edge of its art. */
++    SetRect(&r, edge + SLANT(ch / 4) + cw / 50, ch * 20 / 100, cw - cw / 40, ch * 76 / 100);
++    if (s_card.dc) {
++        art_draw(&s_card, &r);
++    } else {
++        SelectObject(s_ov.dc, sel_font);
++        ov_text(s_cfg.title, r, DT_CENTER, s_th.accent);
++    }
++    set_pt(&q[0], -1, -1);
++    set_pt(&q[1], edge + SLANT(ch / 2), -1);
++    set_pt(&q[2], edge - SLANT(ch / 2), ch + 1);
++    set_pt(&q[3], -1, ch + 1);
++    ui_quad(s_ov.dc, q, ground);
++    w = ch / 110 < 3 ? 3 : ch / 110;
++    set_pt(&q[0], edge + SLANT(ch / 2), -1);
++    set_pt(&q[1], edge + SLANT(ch / 2) + w, -1);
++    set_pt(&q[2], edge - SLANT(ch / 2) + w, ch + 1);
++    set_pt(&q[3], edge - SLANT(ch / 2), ch + 1);
++    ui_quad(s_ov.dc, q, s_th.accent);
++
++    step = fh * 5 / 2;
++    if (step * n > ch * 72 / 100) step = ch * 72 / 100 / n;
++    y = ch * 46 / 100 - step * n / 2;
++    s_ov.nhit = 0;
++    s_ov.ntab_hit = 0;
++    for (i = 0; i < n; i++, y += step) {
++        int sel = i == s_ov.sel, bh = step * 9 / 10, mid = y + bh / 2;
++        SIZE sz;
++        x = left + SLANT(ch / 2 - mid);
++        SelectObject(s_ov.dc, sel ? sel_font : big);
++        GetTextExtentPoint32A(s_ov.dc, labels[i], (int)strlen(labels[i]), &sz);
++        SetRect(&r, x - fh, y, x + (sel ? sz.cx + fh : room), y + bh);
++        s_ov.hit[s_ov.nhit++] = r;
++        if (sel) {
++            int k = SLANT(bh / 2);
++            set_pt(&q[0], r.left + k, r.top);
++            set_pt(&q[1], r.right + k, r.top);
++            set_pt(&q[2], r.right - k, r.bottom);
++            set_pt(&q[3], r.left - k, r.bottom);
++            ui_quad(s_ov.dc, q, s_th.accent);
++        }
++        SetRect(&r, x, y, x + sz.cx + fh, y + bh);     /* italics lean out of their box */
++        ov_text(labels[i], r, DT_LEFT, sel ? RGB(255, 255, 255)
++                : rows[i] == OV_UPDATE ? s_th.hot : ov_mix(s_th.text, ground, 85));
++    }
++
 +    fh = ch / 24;
 +    if (fh > 36) fh = 36;
 +    if (fh < 12) fh = 12;
-+    ph = fh * 2;
-+    gap = fh * 3 / 4;
-+    big = ui_font_face(s_th.heading, fh, FW_SEMIBOLD);
 +    fine = ui_font(fh * 2 / 3 < 11 ? 11 : fh * 2 / 3, FW_NORMAL);
-+    oldf = (HFONT)SelectObject(s_ov.dc, big);
-+
-+    SetRect(&r, cw / 8, ch * 12 / 100, cw - cw / 8, ch * 50 / 100);
-+    if (s_card.dc)
-+        art_draw(&s_card, &r);
-+    else
-+        ov_text(s_cfg.title, r, DT_CENTER, s_th.accent);
-+
-+    /* The pills: each as wide as its label, the row centred. A newer
-+     * release's button (the last item) has a second row of its own, under
-+     * the first. A row wider than the window is set in smaller type until
-+     * it fits. */
-+    m = n && rows[n - 1] == OV_UPDATE ? n - 1 : n;
-+  measure:
-+    for (i = 0, total = 0; i < n; i++) {
-+        const char *label;
-+        char value[48], caps[64], both[64];
-+        SIZE sz;
-+        ov_item(rows[i], &label, value, sizeof value);
-+        if (value[0])
-+            snprintf(both, sizeof both, "%s: %s", label, value);
-+        else
-+            snprintf(both, sizeof both, "%s", label);
-+        snprintf(labels[i], sizeof labels[i], "%s", th_heading(both, caps, sizeof caps));
-+        GetTextExtentPoint32A(s_ov.dc, labels[i], (int)strlen(labels[i]), &sz);
-+        widths[i] = sz.cx + fh * 2;
-+        if (i < m)
-+            total += widths[i] + (i ? gap : 0);
-+    }
-+    if (total > cw - cw / 16 && fh > 10) {
-+        HFONT smaller;
-+        int nfh = fh * (cw - cw / 16) / total;
-+        fh = nfh < fh ? (nfh > 10 ? nfh : 10) : fh - 1;
-+        ph = fh * 2;
-+        gap = fh * 3 / 4;
-+        smaller = ui_font_face(s_th.heading, fh, FW_SEMIBOLD);
-+        SelectObject(s_ov.dc, smaller);
-+        DeleteObject(big);
-+        big = smaller;
-+        goto measure;
-+    }
-+    x = (cw - total) / 2;
-+    y = ch * 60 / 100;
-+    s_ov.nhit = 0;
-+    s_ov.ntab_hit = 0;
-+    for (i = 0; i < n; i++) {
-+        int sel = i == s_ov.sel;
-+        if (i == m) {                           /* the update button's row */
-+            x = (cw - widths[i]) / 2;
-+            y += ph + gap;
-+        }
-+        SetRect(&r, x, y, x + widths[i], y + ph);
-+        ui_pill(s_ov.dc, &r, sel ? s_th.accent : s_th.side,
-+                sel ? s_th.accent : ov_mix(s_th.dim, s_th.side, 45));
-+        ov_text(labels[i], r, DT_CENTER, sel ? RGB(255, 255, 255) : s_th.dim);
-+        s_ov.hit[s_ov.nhit++] = r;
-+        x += widths[i] + gap;
-+    }
-+
 +    SelectObject(s_ov.dc, fine);
-+    /* Where the other ports and the support link are: one quiet line
-+     * under the menu, on this screen only. */
-+    SetRect(&r, 0, y + ph + fh, cw, y + ph + fh * 2);
-+    ov_text("More ports and support: Settings > About", r, DT_CENTER, s_th.dim);
-+
-+    SetRect(&r, fh, ch - fh * 5 / 2, cw / 3, ch - fh);
-+    ov_text(s_launcher_version, r, DT_LEFT, s_th.dim);
++    if ((LONG)(s_ov.status_until - GetTickCount()) > 0) {
++        SetRect(&r, fh, ch - fh * 4, edge - SLANT(ch / 2), ch - fh * 5 / 2);
++        ov_text(s_ov.status, r, DT_LEFT | DT_END_ELLIPSIS, RGB(140, 255, 140));
++    }
++    SetRect(&r, fh, ch - fh * 5 / 2, edge - SLANT(ch / 2), ch - fh);
++    ov_text(s_launcher_version, r, DT_LEFT | DT_END_ELLIPSIS, s_th.dim);
 +    {
-+        int gh = fh * 4 / 5, w;
++        int gh = fh * 4 / 5;
 +        w = ui_prompt_width(s_ov.dc, gh, mode, UI_BTN_OK, "Select")
-+          + ui_prompt_width(s_ov.dc, gh, mode, UI_BTN_CHANGE, "Move") - gh;
-+        x = (cw - w) / 2;
++          + ui_prompt_width(s_ov.dc, gh, mode, UI_BTN_UPDOWN, "Move") - gh;
++        /* Between the panel and the author's mark. */
++        x = edge - SLANT(ch / 2);
++        i = (s_mark.dc ? cw - fh - ch / 12 * 3 : cw) - fh / 2;
++        x += (i - x - w) / 2;
 +        y = ch - fh * 5 / 2 + (fh * 3 / 2 - gh) / 2;
 +        x = ui_prompt(s_ov.dc, x, y, gh, mode, UI_BTN_OK, "Select", s_th.text, s_th.dim);
-+        ui_prompt(s_ov.dc, x, y, gh, mode, UI_BTN_CHANGE, "Move", s_th.text, s_th.dim);
++        ui_prompt(s_ov.dc, x, y, gh, mode, UI_BTN_UPDOWN, "Move", s_th.text, s_th.dim);
 +    }
 +    if (s_mark.dc) {
 +        int mh = ch / 12;
@@ -32693,6 +32808,7 @@ index cee70c0..496c4bd 100644
 +    }
 +    SelectObject(s_ov.dc, oldf);
 +    DeleteObject(big);
++    DeleteObject(sel_font);
 +    DeleteObject(fine);
 +}
 +
@@ -32701,11 +32817,16 @@ index cee70c0..496c4bd 100644
 +static int ov_prepare(int cw, int ch)
 +{
 +    HFONT font, bold, oldf;
-+    int fh, x, y, k, rows[OV_MAX_ROWS], n = ov_rows(rows);
++    int fh, x, y, k, row, hrow, rows[OV_MAX_ROWS], n;
 +    uint32_t a;
++
++    card_sync();
++    n = ov_rows(rows);
 +
 +    if (cw < 1 || ch < 1)
 +        return 0;
++    if (s_launcher && s_ov.dc && s_ov.nhit)
++        s_card_shown = 1;           /* drawn last time round, so on screen by now */
 +    if (!s_ov.dirty && s_ov.dc && s_ov.w == cw && s_ov.h == ch)
 +        return 0;
 +    if (!s_ov.dc || s_ov.w != cw || s_ov.h != ch) {
@@ -32735,22 +32856,29 @@ index cee70c0..496c4bd 100644
 +    memset(s_ov.bits, 0, (size_t)cw * ch * 4);
 +    s_ov.nrects = 0;
 +    s_ov.nhit = 0;
++    SetRectEmpty(&s_ov.back_hit);
 +    if (s_ov.sel >= n)
 +        s_ov.sel = n - 1;
 +
-+    /* Text size: whatever fits the tallest category's list (in tenths of a
-+     * text height, with the title, footer and margins) and the sidebar,
-+     * and no more than a 36th of the window's height. */
++    /* Sizes, from the window's: the panel takes most of it, and the text is
++     * as large as lets the longest tab fit, up to a 40th of the height. What
++     * height is left over then goes to the rows, so the list fills its panel
++     * without the text growing. All tabs share one size. */
 +    theme_load();
 +    logo_load();
 +    {
-+        int need = ov_list_max_h(15, 12) + 70, side = 69 + 17 * page_count() + 30;
-+        int by_h, by_w = cw / (48 + 2);
-+        if (need < side) need = side;
-+        by_h = ch * 10 / (need + 10);
-+        fh = by_h < by_w ? by_h : by_w;
-+        if (fh > ch / 36) fh = ch / 36;
++        /* in tenths of a text height: the longest list, then tabs, footer and margins */
++        int units = ov_list_max_h(14, 17), chrome = 22 + 20 + 10 + 2, by_w = cw * 94 / 100 / 50, most, used;
++        most = ch * 94 / 100;
++        fh = most * 10 / (units + chrome);
++        if (fh > by_w) fh = by_w;
++        if (fh > ch / 40) fh = ch / 40;
 +        if (fh < 10) fh = 10;
++        used = fh * chrome / 10;
++        row = (most - used) * 14 / units;
++        if (row > fh * 19 / 10) row = fh * 19 / 10;
++        if (row < fh * 14 / 10) row = fh * 14 / 10;
++        hrow = row * 17 / 14;
 +    }
 +    font = ui_font(fh, FW_NORMAL);
 +    bold = ui_font(fh * 5 / 4, FW_BOLD);
@@ -32778,96 +32906,85 @@ index cee70c0..496c4bd 100644
 +    }
 +
 +    if (s_ov_open || s_launcher == LAUNCHER_SETTINGS) {
-+        /* The settings: the categories down the left under the logo, the
-+         * category's options in the middle under small group headings, and
-+         * the selected option's description on the right. */
-+        int row = fh * 3 / 2, hrow = fh * 7 / 4, pad = fh, bar = fh / 5 < 2 ? 2 : fh / 5;
-+        int sw = fh * 11, lwid = fh * 24, dw = fh * 13, pw, ph, i, y, foot_h = fh * 2;
-+        int listh = ov_list_max_h(row, hrow), mode = ov_mode(), cur = n ? rows[s_ov.sel] : -1;
++        /* The settings: the categories as tabs across the top, between the
++         * two buttons that move along them (LB and RB sit left and right on
++         * the pad too); under them the category's options in small groups,
++         * and on the right the selected option's description and the logo. */
++        int pad = fh, bar = fh / 5 < 2 ? 2 : fh / 5;
++        int lwid, dw, pw, ph, i, y, foot_h = fh * 2, tab_h = fh * 11 / 5;
++        int listh = ov_list_max_h(row, hrow) - row / 2, mode = ov_mode(), cur = n ? rows[s_ov.sel] : -1;
 +        const char *last = NULL;
 +        char caps[96];
 +        HFONT tabf = ui_font_face(s_th.heading, fh * 21 / 20, FW_SEMIBOLD);
 +        HFONT headf = ui_font_face(s_th.heading, fh * 3 / 2, FW_SEMIBOLD);
 +        HFONT grpf = ui_font_face(s_th.heading, fh * 3 / 4, FW_SEMIBOLD);
 +        HFONT finef = ui_font(fh * 7 / 8, FW_NORMAL);
-+        RECT p, side, desc, r;
++        RECT p, desc, r;
 +
-+        pw = sw + lwid + dw;
-+        if (pw > cw - fh) {
-+            dw -= pw - (cw - fh);
-+            if (dw < fh * 8)
-+                dw = fh * 8;
-+            pw = sw + lwid + dw;
-+        }
-+        ph = bar + pad + row * 2 + listh + foot_h + pad / 2;
-+        if (ph < bar + pad + sw * 5 / 8 + row * 11 / 10 * page_count() + row * 2)
-+            ph = bar + pad + sw * 5 / 8 + row * 11 / 10 * page_count() + row * 2;
++        ph = bar + tab_h + pad / 2 + listh + foot_h;
++        pw = ph * 17 / 10;                  /* wide windows keep it readable */
++        if (pw < fh * 50) pw = fh * 50;
++        if (pw > cw * 94 / 100) pw = cw * 94 / 100;
++        dw = pw * 34 / 100;
++        lwid = pw - dw;
 +        SetRect(&p, (cw - pw) / 2, (ch - ph) / 2, (cw + pw) / 2, (ch - ph) / 2 + ph);
 +        ov_fill(&p, s_th.panel);
 +        SetRect(&r, p.left, p.top, p.right, p.top + bar);
 +        ov_fill(&r, s_th.accent);
 +
-+        /* The sidebar: the logo, then the categories. */
-+        SetRect(&side, p.left, p.top + bar, p.left + sw, p.bottom);
-+        ov_fill(&side, s_th.side);
-+        SetRect(&r, side.left + pad, side.top + pad, side.right - pad, side.top + pad + sw * 5 / 8 - pad);
-+        if (s_logo.dc) {
-+            art_draw(&s_logo, &r);
-+        } else {
-+            SelectObject(s_ov.dc, headf);
-+            ov_text(th_heading(s_cfg.title, caps, sizeof caps), r, DT_CENTER, s_th.accent);
-+        }
-+        SelectObject(s_ov.dc, tabf);
-+        y = side.top + pad + sw * 5 / 8;
-+        s_ov.ntab_hit = 0;
-+        for (i = 0; i < PG_COUNT; i++) {
-+            int on = i == s_ov.page;
-+            RECT t;
-+            if (!page_shown(i)) {       /* keeps its place, so tab_hit is by page */
-+                SetRectEmpty(&s_ov.tab_hit[s_ov.ntab_hit++]);
-+                continue;
-+            }
-+            SetRect(&r, side.left, y, side.right, y + row);
-+            if (on) {
-+                RECT edge;
-+                ov_fill(&r, s_th.select);
-+                SetRect(&edge, r.left, r.top, r.left + bar + 1, r.bottom);
-+                ov_fill(&edge, s_th.accent);
-+            }
-+            t = r;
-+            t.left += pad;
-+            ov_text(th_heading(s_page_names[i], caps, sizeof caps), t, DT_LEFT,
-+                    on ? RGB(255, 255, 255) : s_th.dim);
-+            s_ov.tab_hit[s_ov.ntab_hit++] = r;
-+            y += row * 11 / 10;
-+        }
-+        SelectObject(s_ov.dc, finef);
++        /* The tabs, all as wide, with the button for each way at the ends. */
++        SetRect(&r, p.left, p.top + bar, p.right, p.top + bar + tab_h);
++        ov_fill(&r, s_th.side);
 +        {
-+            int gh = fh, gy = side.bottom - pad - gh, x = side.left + pad;
-+            x = ui_prompt(s_ov.dc, x, gy, gh, mode, UI_BTN_LB, "", s_th.text, s_th.dim) - gh + gh / 4;
-+            ui_prompt(s_ov.dc, x, gy, gh, mode, UI_BTN_RB, "Category", s_th.text, s_th.dim);
++            int gh = fh * 11 / 10, gy = r.top + (tab_h - gh) / 2, ew = fh * 3;
++            int span = pw - ew * 2, tx = p.left + ew, at, count = page_count();
++            SelectObject(s_ov.dc, finef);
++            ui_prompt(s_ov.dc, p.left + pad * 3 / 4, gy, gh, mode, UI_BTN_LB, "", s_th.text, s_th.dim);
++            ui_prompt(s_ov.dc, p.right - ew + pad * 3 / 4, gy, gh, mode, UI_BTN_RB, "", s_th.text, s_th.dim);
++            SelectObject(s_ov.dc, tabf);
++            s_ov.ntab_hit = 0;
++            at = 0;
++            for (i = 0; i < PG_COUNT; i++) {
++                int on = i == s_ov.page;
++                RECT t;
++                if (!page_shown(i)) {       /* keeps its place, so tab_hit is by page */
++                    SetRectEmpty(&s_ov.tab_hit[s_ov.ntab_hit++]);
++                    continue;
++                }
++                SetRect(&t, tx + span * at / count, p.top + bar, tx + span * (at + 1) / count, p.top + bar + tab_h);
++                at++;
++                s_ov.tab_hit[s_ov.ntab_hit++] = t;
++                if (on) {
++                    RECT edge;
++                    ov_fill(&t, s_th.select);
++                    SetRect(&edge, t.left, t.bottom - bar, t.right, t.bottom);
++                    ov_fill(&edge, s_th.accent);
++                }
++                ov_text(th_heading(s_page_names[i], caps, sizeof caps), t, DT_CENTER,
++                        on ? RGB(255, 255, 255) : s_th.dim);
++            }
 +        }
 +
-+        /* The category's name, then its options. */
-+        SelectObject(s_ov.dc, headf);
-+        SetRect(&r, side.right + pad, p.top + bar + pad / 2, side.right + lwid - pad / 2, p.top + bar + pad / 2 + row * 3 / 2);
-+        ov_text(th_heading(s_page_names[s_ov.page], caps, sizeof caps), r, DT_LEFT, RGB(255, 255, 255));
-+        y = p.top + bar + pad / 2 + row * 2;
++        /* The category's options. */
++        y = p.top + bar + tab_h + pad / 4;
 +        for (i = 0; i < n; i++) {
 +            const char *label, *g = ov_group(rows[i]);
 +            char value[48], shown[64];
 +            int sel = i == s_ov.sel;
 +            float frac;
 +            RECT t;
-+            if (g && (!last || strcmp(g, last))) {
++            if (g && !g[0] && (!last || last[0])) {
++                y += hrow / 2;
++                last = g;
++            } else if (g && (!last || strcmp(g, last))) {
 +                SelectObject(s_ov.dc, grpf);
-+                SetRect(&r, side.right + pad, y + hrow / 3, side.right + lwid - pad / 2, y + hrow - fh / 8);
++                SetRect(&r, p.left + pad, y + hrow / 3, p.left + lwid - pad / 2, y + hrow - fh / 8);
 +                ov_text(th_heading(g, caps, sizeof caps), r, DT_LEFT | DT_BOTTOM, s_th.accent);
 +                y += hrow;
 +                last = g;
 +            }
 +            SelectObject(s_ov.dc, font);
-+            SetRect(&r, side.right + pad / 2, y, side.right + lwid - pad / 2, y + row);
++            SetRect(&r, p.left + pad / 2, y, p.left + lwid - pad / 2, y + row);
 +            s_ov.hit[s_ov.nhit++] = r;
 +            if (sel) {
 +                RECT edge;
@@ -32900,8 +33017,14 @@ index cee70c0..496c4bd 100644
 +        }
 +
 +        /* The description: the selected option's name and what it does. */
-+        SetRect(&desc, p.right - dw, p.top + bar, p.right, p.bottom - foot_h);
-+        ov_fill(&desc, ov_mix(RGB(255, 255, 255), s_th.panel, 4));
++        SetRect(&desc, p.right - dw, p.top + bar + tab_h, p.right, p.bottom - foot_h);
++        ov_fill(&desc, s_th.side);
++        if (s_logo.dc) {                    /* at the foot, on the art's own background */
++            int lh = dw / 2;
++            SetRect(&r, desc.left + pad, desc.bottom - pad / 2 - lh, desc.right - pad, desc.bottom - pad / 2);
++            art_draw(&s_logo, &r);
++            desc.bottom -= lh + pad / 2;
++        }
 +        if (cur >= 0) {
 +            const char *label, *help = ov_help(cur);
 +            char value[48];
@@ -32919,17 +33042,18 @@ index cee70c0..496c4bd 100644
 +
 +        /* The footer: a status line for a few seconds, else the prompts. */
 +        SelectObject(s_ov.dc, finef);
-+        ov_line(side.right, p.right, p.bottom - foot_h, 1, ov_mix(s_th.dim, s_th.panel, 30));
++        ov_line(p.left, p.right, p.bottom - foot_h, 1, ov_mix(s_th.dim, s_th.panel, 30));
 +        if ((LONG)(s_ov.status_until - GetTickCount()) > 0) {
-+            SetRect(&r, side.right + pad, p.bottom - foot_h, p.right - pad, p.bottom);
++            SetRect(&r, p.left + pad, p.bottom - foot_h, p.right - pad, p.bottom);
 +            ov_text(s_ov.status, r, DT_LEFT | DT_END_ELLIPSIS, RGB(140, 255, 140));
 +        } else {
-+            int h = fh, y0 = p.bottom - foot_h + (foot_h - h) / 2, x = side.right + pad;
++            int h = fh, y0 = p.bottom - foot_h + (foot_h - h) / 2, x = p.left + pad;
 +            const char *back = s_launcher ? "Back" : "Close";
 +            x = ui_prompt(s_ov.dc, x, y0, h, mode, UI_BTN_OK, "Select", s_th.text, s_th.dim);
 +            if (s_ov.page != PG_ABOUT)
 +                x = ui_prompt(s_ov.dc, x, y0, h, mode, UI_BTN_CHANGE, "Change", s_th.text, s_th.dim);
-+            ui_prompt(s_ov.dc, x, y0, h, mode, UI_BTN_BACK, back, s_th.text, s_th.dim);
++            k = ui_prompt(s_ov.dc, x, y0, h, mode, UI_BTN_BACK, back, s_th.text, s_th.dim);
++            SetRect(&s_ov.back_hit, x, p.bottom - foot_h, k, p.bottom);
 +        }
 +        SelectObject(s_ov.dc, font);
 +        DeleteObject(tabf);
@@ -32950,7 +33074,8 @@ index cee70c0..496c4bd 100644
 +            s_ov.bits[k] |= 0xFF000000u;
 +    } else if (s_ov_open) {
 +        /* The game dimmed behind the open menu, as a pause screen would;
-+         * the boxes take their own opacity below. */
++         * the boxes take their own opacity below. The GDI presenter copies
++         * only the boxes, so there the game shows undimmed. */
 +        for (k = 0; k < cw * ch; k++)
 +            s_ov.bits[k] |= 0x99000000u;
 +    }
@@ -34885,11 +35010,12 @@ index cee70c0..496c4bd 100644
 +            s_ov.dirty = 1;                     /* its Fullscreen line */
 +        }
 +        {
-+            LONG k = InterlockedExchange(&s_ov_key, 0);
-+            if (k)
-+                ov_key(hwnd, (int)k);
++            int k;
++            for (k = 0; k < s_ov_nkeys; k++)
++                ov_key(hwnd, s_ov_keys[k]);
++            s_ov_nkeys = 0;
 +            ov_poll_pad(hwnd);
-+            if (s_ov_open && s_ov.status_until
++            if ((s_ov_open || s_launcher) && s_ov.status_until
 +                && (LONG)(s_ov.status_until - GetTickCount()) <= 0) {
 +                s_ov.status_until = 0;          /* back to the key hints */
 +                s_ov.dirty = 1;
@@ -35009,15 +35135,12 @@ index cee70c0..496c4bd 100644
 +        }
 +        if (!use_d3d || !(s_cfg.vsync || (fg_on && s_fg_shown)) || !(have && fresh))
 +            Sleep(use_d3d ? 1 : 4);
-+        {
-+            /* One dump a few seconds in, so the title has had time to render
-+             * something rather than catching the first blank frame.
-+             *
-+             * RECOMP_FB_WINDOW_DUMP_EVERY=<frames> dumps repeatedly instead.
-+             * This window follows the address AvSetDisplayMode gave, which is
-+             * what the CRTC scans and therefore what a person sees; the
-+             * pushbuffer executor's own dump follows its draw surface. With
-+             * double buffering those are different buffers, and measuring
+         {
+             /* One dump a few seconds in, so the title has had time to render
+              * something rather than catching the first blank frame.
+@@ -599,45 +4817,93 @@ static DWORD WINAPI fb_thread(LPVOID unused)
+              * pushbuffer executor's own dump follows its draw surface. With
+              * double buffering those are different buffers, and measuring
               * progress from the executor's dump reports a blank screen while
 -             * the window is showing the title's logo. Ask the window. */
 +             * the window is showing the title's logo. Ask the window.
@@ -35129,7 +35252,7 @@ index cee70c0..496c4bd 100644
      return 0;
  }
  
-@@ -645,7 +4786,7 @@ void xbox_FramebufferWindowStart(void)
+@@ -645,7 +4911,7 @@ void xbox_FramebufferWindowStart(void)
  {
      HANDLE th;
  
@@ -35138,7 +35261,7 @@ index cee70c0..496c4bd 100644
          return;
      if (InterlockedCompareExchange(&s_fb_running, 1, 0) != 0)
          return;
-@@ -656,4 +4797,70 @@ void xbox_FramebufferWindowStart(void)
+@@ -656,4 +4922,70 @@ void xbox_FramebufferWindowStart(void)
          InterlockedExchange(&s_fb_running, 0);
  }
  
@@ -35227,10 +35350,10 @@ index b9b8c3e..97c9da0 100644
  static void publish(uint32_t bpp)
 diff --git a/src/video/fb_ui.c b/src/video/fb_ui.c
 new file mode 100644
-index 0000000..b7f9dfd
+index 0000000..71938bd
 --- /dev/null
 +++ b/src/video/fb_ui.c
-@@ -0,0 +1,283 @@
+@@ -0,0 +1,301 @@
 +/* fb_ui.c - see fb_ui.h. GDI+ through its flat C API, declared here (the
 + * SDK's headers for it are C++ only); gdiplus.dll is part of Windows.
 + *
@@ -35487,6 +35610,24 @@ index 0000000..b7f9dfd
 +    GdipDeleteGraphics(g);
 +}
 +
++void ui_quad(HDC dc, const POINT q[4], COLORREF fill)
++{
++    void *g = gfx(dc), *b;
++    UiPointF p[4];
++    int i;
++    if (!g)
++        return;
++    for (i = 0; i < 4; i++) {
++        p[i].X = (float)q[i].x;
++        p[i].Y = (float)q[i].y;
++    }
++    if (GdipCreateSolidFill(ARGB(fill), &b) == 0) {
++        GdipFillPolygon(g, b, p, 4, 0);
++        GdipDeleteBrush(b);
++    }
++    GdipDeleteGraphics(g);
++}
++
 +void ui_switch(HDC dc, const RECT *r, int on, COLORREF accent, COLORREF off)
 +{
 +    void *g = gfx(dc);
@@ -35516,10 +35657,10 @@ index 0000000..b7f9dfd
 +}
 diff --git a/src/video/fb_ui.h b/src/video/fb_ui.h
 new file mode 100644
-index 0000000..0dd4649
+index 0000000..3ee1a47
 --- /dev/null
 +++ b/src/video/fb_ui.h
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,43 @@
 +/* fb_ui.h - the menus' drawn controls (fb_present.c): controller button
 + * glyphs, keycaps, on/off switches and slider bars, anti-aliased with
 + * GDI+ into the overlay's DIB. The same in every AsukaNeo port. */
@@ -35552,6 +35693,8 @@ index 0000000..0dd4649
 +
 +/* A pill button filling r: filled with fill, outlined in line. */
 +void ui_pill(HDC dc, const RECT *r, COLORREF fill, COLORREF line);
++/* Four corners filled, for slanted shapes. */
++void ui_quad(HDC dc, const POINT q[4], COLORREF fill);
 +/* An on/off switch filling r (a pill twice as wide as tall). */
 +void ui_switch(HDC dc, const RECT *r, int on, COLORREF accent, COLORREF off);
 +/* A slider bar in r, frac (0..1) of it in accent. */

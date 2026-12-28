@@ -276,9 +276,9 @@ static void stg_default_env(void)
 }
 
 /* The launcher: a title card with Play, Settings and Exit to Windows before
- * the game starts (xboxrecomp fb_present.c). On in a release build, off in a
- * developer build so scripted runs start straight away; RECOMP_LAUNCHER=1 or
- * 0 says otherwise. The renderer picked there replaces the ini's, unless you
+ * the game starts (xboxrecomp fb_present.c). Every start opens it, in
+ * a developer build too, except a scripted run (watchdog or live pad set);
+ * RECOMP_LAUNCHER=1 or 0 says otherwise. The renderer picked there replaces the ini's, unless you
  * set RECOMP_PB_BACKEND yourself. */
 #ifndef STG_VERSION
 #define STG_VERSION "dev"
@@ -588,11 +588,7 @@ extern int xbox_FramebufferWindowGpu(void);
 static void stg_launcher(void)
 {
     const char *v = getenv("RECOMP_LAUNCHER");
-#ifdef STG_RELEASE
-    int on = !(v && !strcmp(v, "0"));
-#else
-    int on = v && strcmp(v, "0") != 0;
-#endif
+    int on = v ? strcmp(v, "0") != 0 : !getenv("RECOMP_WATCHDOG_SECS") && !getenv("RECOMP_PAD_LIVE");
     if (!on)
         return;
     xbox_LauncherRun(STG_VERSION);

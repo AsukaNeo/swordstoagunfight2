@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **New menus.** The title card is a list on a slanted panel with the logo on
+  the right: Play, Update (when there is one), Settings, More Ports and Exit
+  to Windows. The settings tabs run across the top, so LB and RB move left and
+  right along them. The text fits itself to the window, and the settings are
+  regrouped.
+- Changes made in game are saved when you close the menu.
+- Fixed the title card being skipped when Enter or A was still held from
+  starting the game, and keys pressed quickly in the menus getting lost.
+- The About tab shows every row again; the last ones had been cut off.
+
 ## 0.9.2-beta (2026-12-25)
 
 - **Every fighter, costume and mutator is unlocked** from the start. Your

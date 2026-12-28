@@ -75,7 +75,7 @@ target_compile_definitions(${PROJECT_NAME} PRIVATE STG_VERSION="${STG_VERSION}")
 # finds them from any folder. The version in the four numbers a VERSIONINFO
 # takes: "dev" is 0,0,0,0.
 set(STG_ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/stg.ico")
-set(STG_LOGO "${CMAKE_CURRENT_SOURCE_DIR}/assets/stg-logo.png")
+set(STG_LOGO "${CMAKE_CURRENT_SOURCE_DIR}/assets/stg-logo-byline.png")
 set(STG_TITLE "${CMAKE_CURRENT_SOURCE_DIR}/assets/stg-logo.png")
 set(STG_TITLE_MARK "${CMAKE_CURRENT_SOURCE_DIR}/assets/asukaneo-mark.png")
 set(STG_THEME "${CMAKE_CURRENT_SOURCE_DIR}/assets/stg-theme.txt")
