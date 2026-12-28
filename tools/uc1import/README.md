@@ -198,7 +198,17 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   over 64 units (`UC1_UV2_EDGE`) where the shadow bends (`UC1_UV2_TOL`):
   splitting them all cost 1 to 2 ms a frame. `UC1_UV2=0` leaves it out. Molten's tunnels have it, and
   one rock in Antalus.
-- Still open: the host's ambient sounds still play.
+- Background sounds are UC1's (`uc1sound.py`, `UC1_SOUNDS=0` leaves the
+  host's). UC2 plays an AmbientSound actor's cue from the map's own XACT
+  files, `Sounds/A_AcidRain.xsb` and `.xwb`; the build writes both again
+  with UC1's recordings, one cue for each sound, volume, pitch and radius
+  in use, moves the host's AmbientSound actors to UC1's places and silences
+  any over. The host's lift cues stay. It reads UC1's `Everything.xsb` and
+  wave banks from the player's own copy: the `game` folder of the tree the
+  dump is in, or `UC1_GAME`. Volume v is 10 log10(v / 255) dB (UC2's byte
+  counts 0.16 dB), pitch p is a speed of p / 64 (4096 an octave), and the
+  radius is the distance the level starts to fall at, in both games. UC1
+  stops a sound past ten radii; UC2 goes on, 20 dB down and falling.
 
 ## How a `.lin` works
 

@@ -23,6 +23,7 @@ import struct
 import bcn
 import uc1level
 import uc1nav
+import uc1sound
 import uc2mesh
 import uc2props
 import uc2tex
@@ -508,6 +509,8 @@ def build(game, host, dump, m1, out, offset=None):
                      float(os.environ.get('UC1_START_LIFT', '40')) if COLLIDE else 0.0, lifts)
     if fluid:
         place_fluid(p, lv, fluid, tex_xpr, cache, offset, main_leaf, shaders)
+    if os.environ.get('UC1_SOUNDS', '1') == '1':
+        place_sounds(p, game, dump, m1, out, offset, {spare} | {i for i, _ in meshes if i not in used and i not in sky})
     # its terrain: every quad a hole
     for e in p.exports:
         if p.class_of(e) == 'TerrainInfo' and os.environ.get('UC1_KEEP_TERRAIN') != '1':
@@ -816,6 +819,69 @@ def model_box(p, model):
     f, t, r = uc2props.read(p, d, 0)
     b = struct.unpack_from('<6f', d, len(d) - len(r))
     return list(b[:3]), list(b[3:])
+
+
+def place_sounds(p, game, dump, m1, out, offset, blank):
+    """The host's background sounds become UC1's: its AmbientSound actors go
+    to UC1's places and their cues, in the map's own sound files, play UC1's
+    recordings (uc1sound). Any over are silent; any short are made from
+    actors showing one of the `blank` meshes. UC1's sounds come from its game
+    folder, beside its dump (UC1_GAME says otherwise); without them the
+    host's go silent. The host's other cues (its lifts') stay."""
+    amb = [e for e in p.exports if p.class_of(e) == 'AmbientSound']
+    tag = lambda e: uc2props.get(p, uc2props.read(p, e['data'])[1], 'AmbientSoundCue')
+    cue_of = lambda e: p.name(struct.unpack('<i', bytes(tag(e).value)[:4])[0])
+    bank = cue_of(amb[0]).split('.')[0]
+    theirs = {cue_of(e).replace('.', '\\') for e in amb}
+    paths = [os.path.join(game, 'Sounds', bank + x) for x in ('.xsb', '.xwb')]
+    xsb, xwb = (open(x, 'rb').read() for x in paths)
+    cues = uc1sound.read_bank(xsb, xwb)
+    like = cues[next(n for n in cues if n in theirs and not cues[n][0][11] & 0xA)]
+    want = uc1sound.places(dump, m1)
+    root = os.environ.get('UC1_GAME') or os.path.join(dump, '..', '..', '..', '..', 'game')
+    try:
+        uc1 = uc1sound.Uc1Sounds(root)
+    except OSError as err:
+        print('sounds: UC1\'s not found (%s)' % err)
+        want = []
+    keep = {n: c for n, c in cues.items() if n not in theirs}
+    waves, made, placed = {}, {}, []
+    for sound, loc, *how in want:
+        key = (sound.upper(), *how)
+        if key not in made:
+            if key[0] not in waves:
+                waves[key[0]] = uc1.adpcm(sound)
+            made[key] = 'UC1_%s_%d' % (sound.split('.')[-1], len(made))
+            keep[bank + '\\' + made[key]] = uc1sound.cue(like, waves[key[0]], *how)
+        placed.append((bank + '.' + made[key], loc))
+    if len(placed) > len(amb):
+        spare = []
+        for e in p.exports:
+            if p.class_of(e) == 'StaticMeshActor':
+                sm = uc2props.get(p, uc2props.read(p, e['data'])[1], 'StaticMesh')
+                if sm and struct.unpack('<i', sm.value)[0] in blank:
+                    spare.append(e)
+        for e in spare[len(amb) - len(placed):]:
+            e['cls'], e['data'] = amb[0]['cls'], amb[0]['data']
+            amb.append(e)
+    for k, e in enumerate(amb):
+        f, t, r = uc2props.read(p, e['data'])
+        if k < len(placed):
+            name, loc = placed[k]
+            c = uc2props.get(p, t, 'AmbientSoundCue')
+            c.value = struct.pack('<i', p.name_index(name)) + bytes(c.value)[4:]
+            set_tag(p, t, 'Location', 10, struct.pack('<3f', *(loc[j] + offset[j] for j in range(3))), 'Vector')
+        else:
+            drop_tags(p, t, ('AmbientSoundCue',))
+        e['data'] = uc2props.write(f, t, r)
+    os.makedirs(os.path.join(out, 'Sounds'), exist_ok=True)
+    xsb, xwb = uc1sound.write_bank(xsb, xwb, keep)
+    for path, d in zip(paths, (xsb, xwb)):
+        with open(os.path.join(out, 'Sounds', os.path.basename(path)), 'wb') as f:
+            f.write(d)
+    print('sounds: %d of UC1\'s in %d places, %d host cues kept, %d host places silent, %d KB' % (
+        len(waves), min(len(placed), len(amb)), len(keep) - len(made), max(0, len(amb) - len(placed)),
+        len(xwb) // 1024))
 
 
 def import_class(p, package, cls):
