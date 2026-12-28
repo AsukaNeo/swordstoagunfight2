@@ -15,6 +15,7 @@ out of git.
 | `linwalk.py <out.bin> [out.pkl]` | Places the map's objects in the stream by matching whole blocks |
 | `uc1level.py <dump out> <map>` | A UC1 map (from the UC1 recomp's dump) as triangles grouped by texture: BSP plus every StaticMeshActor, with UC1's baked mesh light, Light actors baked into the BSP |
 | `bcn.py` | DXT1/DXT5 encoder in numpy, used by the builder |
+| `uc1sheet.py` | Used by `uc1build.py`: several textures on one sheet, for maps with too many |
 | `uc1build.py <game> <host .unr> <dump out> <map> <mod dir> [--offset x,y,z]` | Builds that level into a UC2 map as static meshes, one per texture, in the host's own mesh slots; hides the host's meshes and BSP |
 
 ### Building a UC1 level into a UC2 map (first pass)
@@ -84,9 +85,10 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   nothing. That was the "triangle budget" seen earlier: more triangles
   only meant more big buffers. Molten with full terrain (about 51,000
   triangles) now draws at 60 fps.
-- Corners shared between triangles drew wrongly in the game, before the
-  pushbuffer fix above (not retested since), so each triangle keeps its
-  own vertices (`UC1_DEDUPE=1` to try).
+- Corners alike in everything drawn, light included, are one vertex
+  (`UC1_DEDUPE=0`: three a triangle). The graphics thread fetches and copies
+  each vertex of every draw, so their number sets the frame time: Asbestos
+  went from 30 to 17 ms, Vidona from 32 to 22.
 - Collision (on; `UC1_COLLIDE=0` turns it off): each chunk gets its own
   box tree and triangles (uc2mesh.collision; layout in its comments), the
   host's other meshes get none, its terrain stops blocking (moving a
@@ -209,6 +211,27 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   counts 0.16 dB), pitch p is a speed of p / 64 (4096 an octave), and the
   radius is the distance the level starts to fall at, in both games. UC1
   stops a sound past ten radii; UC2 goes on, 20 dB down and falling.
+- `uc1sheet.py`: a map with more textures than the host has mesh slots gets
+  its small ones packed on shared sheets, those that repeat least first. A
+  triangle over which a texture repeats is cut along the repeats, so each
+  piece fits in one tile. Tiles have a wrapped border of 16 texels and the
+  sheet five mips. Textures that move or add light stay on their own.
+- `UV2Mode` tells what a mesh actor's second texture is: `UVM_LightMap` the
+  painted shadows, `UVM_Skin` one picture for the whole mesh, in place of its
+  sections' materials.
+- The fog comes from the ZoneInfo most meshes stand in. A mesh with its origin
+  in solid space counts as the LevelInfo's zone, which has no fog of its own.
+- A mesh actor with `bUnlit` takes no light: its painted picture, if it has
+  one, is all of it (Flux2's hangar).
+- Terrain is drawn at 0.6 of the light its corners get (Flux2, Antalus).
+- `bAlphaTexture` and `bMasked` make a texture see-through on meshes, not on
+  BSP. A solid two-sided material gets back faces of its own.
+- Reflections are left out, but Flux2's ice gets the constant light its
+  reflection adds (`SHEEN`).
+- Flux2's flat blue BSP is the shell behind its meshes: it blocks and casts
+  shadows, and is not drawn (`SHELL`).
+- With more movers than the host's, the longest rides are kept and the other
+  doors stand open. Movers that go nowhere are walls.
 
 ## How a `.lin` works
 

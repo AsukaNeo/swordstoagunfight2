@@ -35,6 +35,16 @@ def vec(d, default=0.0):
     return tuple(d.get(c, default) for c in 'XYZ') if d else (default,) * 3
 
 
+# What a reflection adds, as light on the texture under it (UC2's meshes get no
+# reflections). Fitted to UC1's pixels: 1344 of them on Flux2's cave walls.
+SHEEN = {'XceptOne.Flux2.OutSideCubemapA': 0.134}
+
+
+# The colour DM-Flux2's builder gave the shell behind its finished meshes: 20000
+# triangles once split for light, and never in view
+SHELL = {'UCGeneric.SolidColours.Blue'}
+
+
 class Level:
     def __init__(self, out, m):
         self.out, self.m = out, m
@@ -47,8 +57,33 @@ class Level:
         # black. 256 adds 3,000 to 10,000 triangles a map, at no cost seen.
         self.edge = float(os.environ.get('UC1_EDGE', '256')) or float('inf')
         self.missing = {}
+        self.clear = {}            # textures drawn with their alpha: 'mask' or 'alpha'
+        self.clear_textures()
         self.walls = []            # triangles that block but do not draw
+        self.shell = []            # those of them that cast shadows
         self.zones()
+
+    def clear_textures(self):
+        """Textures whose own flags make them see-through on meshes (UC1
+        draws them solid on BSP)."""
+        with open(os.path.join(self.out, 'properties.jsonl'), encoding='utf8') as fh:
+            for line in fh:
+                if '"bAlphaTexture": true' in line or '"bMasked": true' in line:
+                    r = json.loads(line)
+                    self.clear[r['name']] = 'mask' if r['props'].get('bMasked') else 'alpha'
+
+    def masked(self, tex):
+        """A masked texture's own entry, its alpha all or nothing."""
+        name = tex + '@mask'
+        if name not in self.texs:
+            from PIL import Image
+            import tempfile
+            im = Image.open(os.path.join(self.out, self.texs[tex]['png'])).convert('RGBA')
+            im.putalpha(im.getchannel('A').point(lambda a: 255 if a >= 128 else 0))
+            path = os.path.join(tempfile.mkdtemp(prefix='uc1mask'), 'mask.png')
+            im.save(path)
+            self.texs[name] = dict(self.texs[tex], png=path, dds=None, format='DXT5')
+        return name
 
     def zones(self):
         """The map's zones: their ambient light, the fog of the one most of
@@ -66,6 +101,8 @@ class Level:
         zone = lambda a: (a.get('Region') or {}).get('Zone')
         here = [zone(a) for a in acts if a['cls'] == 'StaticMeshActor' and zone(a) in infos
                 and 'SkyZoneInfo' not in zone(a)]
+        # (a mesh with its origin in solid space is in no zone but the LevelInfo's)
+        here = [z for z in here if 'LevelInfo' not in z] or here
         self.zone = infos.get(max(sorted(set(here)), key=here.count)) if here else None
         s = next((a for a in acts if a['cls'] == 'SkyZoneInfo' and a.get('Location')), None)
         self.sky = vec(s['Location']) if s and os.environ.get('UC1_SKY', '1') == '1' else None
@@ -211,6 +248,20 @@ class Level:
             blend, two, glow = self.look(mat)
             if sky and not blend and mat in self.sheets and self.alpha_mean(tex) < 0.25:
                 blend = 'alpha'
+            if not blend and not sky and self.clear.get(tex) and tris and self.texs[tex].get('png') \
+                    and not (len(tris[0][0]) > 3 and isinstance(tris[0][0][3], str)) \
+                    and self.alpha_mean(tex) < 0.99:
+                if self.clear[tex] == 'mask':
+                    self.texs.setdefault(tex + '@alpha', dict(self.texs[self.masked(tex)], blend='alpha', two=two))
+                blend = 'alpha'
+            if two and not blend and not sky:
+                # solid and two-sided: back faces of its own, not in collision
+                tris = list(tris) + [tuple(tuple(v[:3]) + (v[3] if len(v) > 3 else None, True) for v in (t[0], t[2], t[1]))
+                                     for t in tris]
+            sheen = SHEEN.get(self.mats.get(mat, {}).get('props', {}).get('Specular'))
+            if sheen:
+                tris = [tuple(tuple(v[:3]) + (tuple(x + sheen for x in v[3]),) + tuple(v[4:]) if len(v) > 3
+                              and isinstance(v[3], tuple) else v for v in t) for t in tris]
             if glow or sky:
                 # full bright: the plain texture (the game doubles the
                 # vertex light)
@@ -383,7 +434,7 @@ class Level:
                             for face in ((A, B, C), (B, D, C)) if up else ((A, C, B), (B, C, D)):
                                 u = [uv(q, layers[k][1]) for q, n, g in face]
                                 base = [math.floor(min(z[i] for z in u)) for i in (0, 1)]
-                                over[k].append(tuple((q, (z[0] - base[0], z[1] - base[1]), n, None, True, g)
+                                over[k].append(tuple((q, (z[0] - base[0], z[1] - base[1]), n, 'land', True, g)
                                                      for (q, n, g), z in zip(face, u)))
                     for _, m, alpha, ts in () if blend else layers[1:]:
                         if alpha.getpixel((min(int((x + step / 2) * alpha.width / w), alpha.width - 1),
@@ -394,7 +445,7 @@ class Level:
                         # corner's, so U and V stay small)
                         u = [uv(q, rows) for q, n in face]
                         base = [math.floor(min(x[k] for x in u)) for k in (0, 1)]
-                        tris.append(tuple((q, (x[0] - base[0], x[1] - base[1]), n)
+                        tris.append(tuple((q, (x[0] - base[0], x[1] - base[1]), n, 'land')
                                           for (q, n), x in zip(face, u)))
             if off:
                 print('terrain %s: %d of %d squares off' % (tr.get('name'), off, (w - 1) ** 2))
@@ -597,6 +648,10 @@ class Level:
                 self.walls += [t for t in tris if not all(at(v[0]) in sky for v in t)]
                 continue
             tex = self.texture(mat)
+            if tex in SHELL:
+                self.walls += tris
+                self.shell += tris
+                continue
             if tex and mat not in sized:
                 us, vs = self.texs[tex]['usize'], self.texs[tex]['vsize']
                 tris = [tuple((v[0], (v[1][0] / us, v[1][1] / vs), v[2]) for v in t)
@@ -634,13 +689,22 @@ class Level:
             for r in (json.load(open(fn)) if os.path.exists(fn) else []):
                 if r.get('colors') and not r.get('all_black'):
                     baked[r['actor']] = np.load(os.path.join(self.out, r['colors']))
-        glows, painted = {}, {}
+        glows, painted, skinned, still, unlit = {}, {}, {}, set(), set()
         for line in open(os.path.join(self.out, 'properties.jsonl')):
             if '"StaticMeshActor"' in line and '"AmbientGlow"' in line:
                 d = json.loads(line)
                 glows[d['name']] = d['props'].get('AmbientGlow') or 0
+                if d['props'].get('bUnlit'):
+                    unlit.add(d['name'])
                 if d['props'].get('UV2Texture') and os.environ.get('UC1_UV2', '1') == '1':
-                    painted[d['name']] = d['props']['UV2Texture']
+                    (skinned if d['props'].get('UV2Mode') == 'UVM_Skin' else painted)[d['name']] = \
+                        d['props']['UV2Texture']
+            elif '"Mover"' in line and '"class": "Mover"' in line:
+                # a mover that goes nowhere is a wall like any other
+                d = json.loads(line)
+                keys = d['props'].get('KeyPos') or []
+                if len(keys) < 2 or max(abs(x) for x in vec(keys[1])) < 1:
+                    still.add(d['name'])
         # Movers (lifts) are kept apart: each becomes a UC2 Mover with its own
         # mesh (uc1build.lifts), so it is no part of the level's chunks
         self.movers = []
@@ -648,7 +712,8 @@ class Level:
         for a in acts:
             if a['cls'] not in ('StaticMeshActor', 'Mover') or a.get('bHidden') or not a.get('StaticMesh'):
                 continue
-            self.groups = level if a['cls'] != 'Mover' else {}
+            lift = a['cls'] == 'Mover' and a.get('name') not in still
+            self.groups = {} if lift else level
             sm = self.meshes.get(a['StaticMesh'])
             if not sm or not sm.get('obj'):
                 self.missing[a['StaticMesh']] = self.missing.get(a['StaticMesh'], 0) + 1
@@ -674,17 +739,34 @@ class Level:
             glow = glows.get(a.get('name'), 0) / 255.0
             amb = tuple(x + glow for x in self.ambient.get(zone, (0.0, 0.0, 0.0)))
 
+            # full bright: the plain texture (the game doubles the light)
+            full = (0.5 / float(os.environ.get('UC1_BAKED_SCALE', '1.0')),) * 3
+
             def xf(v):
                 p = [(v[0][i] - pp[i]) * sc[i] for i in range(3)]
                 w = tuple(loc[j] + sum(p[i] * rot[i][j] for i in range(3)) for j in range(3))
                 n = [v[2][i] / (sc[i] or 1) for i in range(3)]
                 wn = tuple(sum(n[i] * rot[i][j] for i in range(3)) for j in range(3))
-                c = None if cols is None else tuple(x / 255.0 + y for x, y in zip(cols[v[3]][:3], amb))
+                if a.get('name') in unlit:
+                    c = full            # (its painted light, if it has one, is all of it)
+                else:
+                    c = None if cols is None else tuple(x / 255.0 + y for x, y in zip(cols[v[3]][:3], amb))
                 if c is None and solid:
                     return (w, v[1], wn)
                 return (w, v[1], wn, c) + (() if solid else (True,))
 
             shade = Shade(self, painted[a['name']], a['StaticMesh']) if a.get('name') in painted else None
+            # UVM_Skin: a picture of the whole mesh, unwrapped onto its second
+            # texture coordinates, in place of its sections' own materials
+            skin = skinned.get(a.get('name'))
+            if skin and self.texture(skin):
+                import numpy as np
+                uv = np.load(os.path.join(self.out, 'staticmeshes', a['StaticMesh'] + '.uv.npy'))
+                if len(uv) > 1:
+                    uv = uv[1].tolist()
+                    g = {'section0': [tuple((v[0], tuple(uv[v[3]])) + tuple(v[2:]) for v in t)
+                                      for tris in g.values() for t in tris]}
+                    skins = [skin]
             for gi, tris in g.items():
                 i = int(gi.replace('section', ''))
                 mat = (skins[i] if i < len(skins) and skins[i] else None) or \
@@ -702,7 +784,7 @@ class Level:
                     for k in range(0, len(w), 3):
                         out.append((w[k], w[k + 2], w[k + 1]) if mirror else tuple(w[k:k + 3]))
                 self.add(mat, out, sky)
-            if a['cls'] == 'Mover' and self.groups:
+            if lift and self.groups:
                 self.movers.append((a, self.groups))
         self.groups = level
 
@@ -766,8 +848,8 @@ class Level:
         return out
 
     def chunks(self, max_tris=12000, max_verts=65000, cell=None):
-        """[(texture, verts, tris)]: corners that are the same point,
-        UV and normal are shared; each chunk under max_tris triangles and
+        """[(texture, verts, tris)]: corners alike in all that is drawn
+        are shared (same()); each chunk under max_tris triangles and
         max_verts vertices. With cell, a texture's triangles are also cut
         by the cube of that size their middle is in."""
         out = []
@@ -794,9 +876,7 @@ class Level:
                     cv, ct, index = [], [], {}
                 tri = []
                 for i in t:
-                    p, uv, n = verts[i][:3]
-                    key = (tuple(round(x, 2) for x in p), tuple(round(x, 5) for x in uv),
-                           tuple(round(x, 3) for x in n)) if DEDUPE else (len(cv),)
+                    key = same(verts[i]) if DEDUPE else (len(cv),)
                     if key not in index:
                         index[key] = len(cv)
                         cv.append(verts[i])
@@ -827,16 +907,27 @@ class Level:
         while True:
             data += bcn.encode(im)
             n += 1
-            if min(im.size) <= 4:
+            if min(im.size) <= 4 or n == t.get('mips_max'):
                 break
             im = im.resize((im.size[0] // 2, im.size[1] // 2), Image.LANCZOS)
         open(path, 'wb').write(bcn.dds_header(*size, n, alpha) + data)
         return path
 
 
-# Shared corners draw wrongly in the game (cause not found yet), so each
-# triangle keeps its own three vertices unless UC1_DEDUPE=1.
-DEDUPE = os.environ.get('UC1_DEDUPE', '0') == '1'
+# Corners that agree in everything drawn are one vertex: the graphics thread
+# fetches and copies each vertex of every draw, and that sets the frame time.
+# UC1_DEDUPE=0: three of its own for each triangle.
+DEDUPE = os.environ.get('UC1_DEDUPE', '1') == '1'
+
+
+def same(v):
+    """What two corners must share to be one: place, texture spot, direction,
+    light, and the flags after them."""
+    m = math.sqrt(sum(c * c for c in v[2])) or 1.0
+    lit = v[3] if len(v) > 3 else None
+    return (tuple(round(c, 2) for c in v[0]), tuple(round(c, 4) for c in v[1]),
+            tuple(round(c / m, 2) for c in v[2]),
+            tuple(round(c, 2) for c in lit) if isinstance(lit, tuple) else lit) + tuple(v[4:])
 
 
 def light_colour(hue, sat, bright):
@@ -860,6 +951,7 @@ def _casters(lv):
     if getattr(lv, '_casters', None) is None:
         tris = [[verts[i][0] for i in t] for k, (verts, ts) in lv.groups.items()
                 if not k.endswith(('@sky', '@vcol')) for t in ts]
+        tris += [[v[0] for v in t] for t in lv.shell]
         lv._casters = np.array(tris, np.float32).reshape(-1, 3, 3)
     return lv._casters
 
@@ -984,8 +1076,9 @@ def bake_light(lv, verts, scale=1.0):
         acc += np.array([c for _, c in lv.spots], np.float32)[near]
     # corners with UC1's baked light keep it (times UC1_BAKED_SCALE); the
     # rest (BSP, terrain) get the Light actors below
-    has = np.array([len(v) > 3 and v[3] is not None and v[3] != 'bsp' for v in verts])
+    has = np.array([len(v) > 3 and v[3] is not None and not isinstance(v[3], str) for v in verts])
     bsp = np.array([len(v) > 3 and v[3] == 'bsp' for v in verts])
+    land = np.array([len(v) > 3 and v[3] == 'land' for v in verts])
     special = np.zeros(len(verts), bool)
     for q in lv.special:
         q = np.array(q, np.float32)
@@ -1041,6 +1134,8 @@ def bake_light(lv, verts, scale=1.0):
     # maps (6300 of them, fog taken off), come out a little under the meshes'
     # light, over a small floor.
     acc[bsp] = acc[bsp] * float(os.environ.get('UC1_BSP_SCALE', '0.86')) + float(os.environ.get('UC1_BSP_FLOOR', '0.03'))
+    # terrain takes 0.6 of it (0.60 on Flux2's snow, 0.56 and 0.60 on Antalus)
+    acc[land] *= float(os.environ.get('UC1_LAND_SCALE', '0.6'))
     if has.any():
         acc[has] = np.array([v[3] for v, h in zip(verts, has) if h], np.float32) * bs
     c = np.clip(acc * scale * 255, 0, 255).astype(np.uint8)

@@ -23,6 +23,7 @@ import struct
 import bcn
 import uc1level
 import uc1nav
+import uc1sheet
 import uc1sound
 import uc2mesh
 import uc2props
@@ -89,6 +90,13 @@ def build(game, host, dump, m1, out, offset=None):
     max_tris = int(os.environ.get('UC1_MAX_TRIS', '12000'))
     chunks = lv.chunks(max_tris)
     lifts = lv.lifts() if os.environ.get('UC1_LIFTS', '1') == '1' else []
+    movers = sum(1 for e in p.exports if p.class_of(e) == 'Mover')
+    if len(lifts) > movers:
+        # the longest rides get the host's movers; doors left over stay open
+        lifts.sort(key=lambda l: -max(abs(x) for x in l['move']))
+        for l in lifts[movers:]:
+            print('mover %s: no host mover left, left out' % l['name'])
+        lifts = lifts[:movers]
     if offset is None:
         offset = (0.0, 0.0, 0.0)
 
@@ -145,6 +153,13 @@ def build(game, host, dump, m1, out, offset=None):
         # The engine culls a static actor by where it stands, so a chunk
         # stays near its actor: textures are cut into cubes, the smallest
         # that leave a slot for every piece (UC1_CELL=0: no cutting).
+        room = len(slots) - len(lifts)
+        if len(lv.chunks(max_tris)) > room:
+            # more textures than slots: the small ones share sheets, with a
+            # few slots over to cut the level into pieces
+            uc1sheet.pack(lv, lambda: sum(-(-len(g[1]) // max_tris) for g in lv.groups.values())
+                          <= room - 3, os.path.join(out, '_uc1dds'))
+            chunks = lv.chunks(max_tris)
         want = os.environ.get('UC1_CELL', 'auto')
         cell = None if want == 'auto' else (float(want) or None)
         if want == 'auto':
