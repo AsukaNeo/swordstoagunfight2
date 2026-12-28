@@ -92,12 +92,18 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
     extern void stg_begin_linear(void);
     extern void stg_proxy_seek(void);
+    extern void stg_file_size(void);
+    extern void stg_file_path(void);
+    extern void stg_file_list(void);
     extern void stg_proxy_serialize(void);
 
     extern recomp_func_t stg_script_log_lookup(uint32_t va);
     recomp_func_t hook;
 
     if (xbox_va == 0x00017840u) return stg_begin_linear;   /* maps as ordinary packages */
+    if (xbox_va == 0x00017A70u) return stg_file_size;      /* the files mods add */
+    if (xbox_va == 0x00017B70u) return stg_file_path;
+    if (xbox_va == 0x00017D30u) return stg_file_list;
     if (xbox_va == 0x00017670u) return stg_proxy_seek;
     if (xbox_va == 0x000176A0u) return stg_proxy_serialize;
     if ((hook = stg_script_log_lookup(xbox_va)) != 0) return hook;   /* STG_SCRIPT_LOG */
@@ -849,6 +855,150 @@ static FILE *s_lin_trace;
  * too) and reads stop at that size. Give <map>.unr the real file's size. */
 #define FILE_TABLE_VA    0x00407460u
 #define FILE_TABLE_COUNT 0x65Fu
+static uint32_t s_table = FILE_TABLE_VA, s_table_count = FILE_TABLE_COUNT;
+
+/* Files a mod adds or replaces. The game knows no file outside that table:
+ * its file manager (vtable 0x003C4048; table and count at +0x110 and +0x114,
+ * set in sub_0001A4xx) looks sizes, paths and wildcards up there. So the
+ * first of those three calls swaps in a longer copy: every file in the mod
+ * folders with its real size, new ones after the game's (the table ends with
+ * an empty entry). Sounds and movies are listed with no folder, as the
+ * game's are. */
+extern void sub_00017A70(void);     /* a file's size */
+extern void sub_00017B70(void);     /* a file's full path */
+extern void sub_00017D30(void);     /* list files */
+uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
+
+typedef struct { char dir[120], name[100]; uint32_t size; } stg_file_t;
+static stg_file_t *s_files;
+static uint32_t s_nfiles, s_files_cap;
+
+static void stg_scan_mod(const char *root, const char *rel, int depth)
+{
+    char p[MAX_PATH], sub[MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    snprintf(p, sizeof p, "%s\\%s*", root, rel);
+    if (depth > 6 || (h = FindFirstFileA(p, &fd)) == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        uint32_t i;
+        stg_file_t f;
+        if (fd.cFileName[0] == '.')
+            continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            snprintf(sub, sizeof sub, "%s%s\\", rel, fd.cFileName);
+            stg_scan_mod(root, sub, depth + 1);
+            continue;
+        }
+        if (!rel[0] || strlen(rel) > 110 || strlen(fd.cFileName) > 99)
+            continue;                       /* a readme beside the folders */
+        f.dir[0] = 0;
+        if (_strnicmp(rel, "Sounds\\", 7) && _strnicmp(rel, "Textures\\Movies\\", 16))
+            snprintf(f.dir, sizeof f.dir, "D:\\%s", rel);
+        snprintf(f.name, sizeof f.name, "%s", fd.cFileName);
+        f.size = fd.nFileSizeLow;
+        for (i = 0; i < s_nfiles; i++)      /* the first mod that has a file wins */
+            if (!_stricmp(s_files[i].name, f.name) && !_stricmp(s_files[i].dir, f.dir))
+                break;
+        if (i < s_nfiles)
+            continue;
+        if (s_nfiles == s_files_cap) {
+            uint32_t cap = s_files_cap ? 2 * s_files_cap : 128;
+            stg_file_t *n = (stg_file_t *)realloc(s_files, cap * sizeof *n);
+            if (!n) break;
+            s_files = n;
+            s_files_cap = cap;
+        }
+        s_files[s_nfiles++] = f;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
+static void guest_str(uint32_t va, char *out, size_t n)
+{
+    size_t k = 0;
+    for (; va && k + 1 < n && MEM8(va + k); k++) out[k] = (char)MEM8(va + k);
+    out[k] = 0;
+}
+
+static uint32_t guest_put(uint32_t *at, const char *s)
+{
+    uint32_t va = *at;
+    do MEM8((*at)++) = (uint8_t)*s; while (*s++);
+    return va;
+}
+
+static void stg_extend_table(uint32_t manager)
+{
+    const char *m = getenv("RECOMP_MODS");
+    uint32_t i, k, added = 0, bytes = 0, table, at, end;
+    char dir[160], name[160];
+    uint8_t *known;
+
+    if (MEM32(manager + 0x110) != FILE_TABLE_VA || MEM32(manager + 0x114) != FILE_TABLE_COUNT)
+        return;
+    while (m && *m) {
+        const char *e = strchr(m, ';');
+        char root[MAX_PATH];
+        snprintf(root, sizeof root, "%.*s", e ? (int)(e - m) : (int)strlen(m), m);
+        if (root[0]) stg_scan_mod(root, "", 0);
+        m = e ? e + 1 : NULL;
+    }
+    if (!s_nfiles || (known = (uint8_t *)calloc(s_nfiles, 1)) == NULL)
+        return;
+    for (i = 0; i < FILE_TABLE_COUNT; i++) {
+        uint32_t e = FILE_TABLE_VA + 12 * i;
+        guest_str(MEM32(e + 4), name, sizeof name);
+        if (!name[0]) continue;
+        guest_str(MEM32(e), dir, sizeof dir);
+        for (k = 0; k < s_nfiles; k++)
+            if (!known[k] && !_stricmp(name, s_files[k].name) && !_stricmp(dir, s_files[k].dir)) {
+                MEM32(e + 8) = s_files[k].size;
+                known[k] = 1;
+                break;
+            }
+    }
+    for (k = 0; k < s_nfiles; k++)
+        if (!known[k]) {
+            added++;
+            bytes += (uint32_t)(strlen(s_files[k].dir) + strlen(s_files[k].name) + 2);
+        }
+    if (added && (table = xbox_HeapAlloc(12 * (FILE_TABLE_COUNT + added) + bytes, 16)) != 0) {
+        for (i = 0; i < 3 * (FILE_TABLE_COUNT - 1); i++)
+            MEM32(table + 4 * i) = MEM32(FILE_TABLE_VA + 4 * i);
+        end = table + 12 * (FILE_TABLE_COUNT - 1);
+        at = table + 12 * (FILE_TABLE_COUNT + added);
+        for (k = 0; k < s_nfiles; k++) {
+            if (known[k]) continue;
+            MEM32(end) = s_files[k].dir[0] ? guest_put(&at, s_files[k].dir) : 0;
+            MEM32(end + 4) = guest_put(&at, s_files[k].name);
+            MEM32(end + 8) = s_files[k].size;
+            end += 12;
+        }
+        MEM32(end) = MEM32(end + 4) = MEM32(end + 8) = 0;
+        s_table = table;
+        s_table_count = FILE_TABLE_COUNT + added;
+        MEM32(manager + 0x110) = s_table;
+        MEM32(manager + 0x114) = s_table_count;
+    }
+    fprintf(stderr, "[maps] file table: %u mod files, %u new to the game\n", s_nfiles, added);
+    free(known);
+    free(s_files);
+    s_files = NULL;
+}
+
+static void stg_table_once(void)
+{
+    static int done;
+    if (!done) {
+        done = 1;
+        stg_extend_table(g_ecx);
+    }
+}
+void stg_file_size(void) { stg_table_once(); sub_00017A70(); }
+void stg_file_path(void) { stg_table_once(); sub_00017B70(); }
+void stg_file_list(void) { stg_table_once(); sub_00017D30(); }
 static void stg_set_table_size(const char *map, const WCHAR *host)
 {
     WIN32_FILE_ATTRIBUTE_DATA fa;
@@ -858,8 +1008,8 @@ static void stg_set_table_size(const char *map, const WCHAR *host)
     if (!GetFileAttributesExW(host, GetFileExInfoStandard, &fa))
         return;
     snprintf(want, sizeof want, "%s.unr", map);
-    for (i = 0; i < FILE_TABLE_COUNT; i++) {
-        uint32_t e = FILE_TABLE_VA + 12 * i, n = MEM32(e + 4);
+    for (i = 0; i < s_table_count; i++) {
+        uint32_t e = s_table + 12 * i, n = MEM32(e + 4);
         char got[160];
         int k;
         for (k = 0; k < 159 && n && MEM8(n + k); k++) got[k] = (char)MEM8(n + k);

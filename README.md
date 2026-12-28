@@ -52,9 +52,10 @@ music and speech.
 
 ### Enhancements
 
-- **Up to 16 fighters** in every arena, you and the bots together, where the
-  console has 2 to 6. Set it in **Settings > Gameplay > Fighters** before you
-  play, or in game (F10) and restart
+- **Up to 15 bots** in every arena, where the console has 1 to 5. Set it in
+  **Settings > Gameplay > Bots**; a change during a match adds or removes
+  them at once
+- Maps in the `mods` folder get their own places in the game's map lists
 - Up to 5120x3840 instead of 640x480
 - Anisotropic filtering, sharpening, SMAA or FXAA, AMD FSR 1 and HUD upscaling
 - Windowed or fullscreen

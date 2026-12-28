@@ -388,19 +388,28 @@ static void stg_mods(void)
 /* The Gameplay tab (the toolkit's game_options.h). */
 #include "game_options.h"
 int recomp_dispatch_init(void);   /* generated recomp_dispatch.c */
-static const char *const s_fighter_names[] = {
-    "Game's own", "4", "6", "8", "10", "12", "14", "16"
+static const char *const s_bot_names[] = {
+    "Game's own", "None", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"
 };
+#define STG_BOT_CHOICES (int)(sizeof s_bot_names / sizeof s_bot_names[0])
+/* before "Bots" there was "Fighters", you included; its choices */
 static const int s_fighter_counts[] = { 0, 4, 6, 8, 10, 12, 14, 16 };
-enum { STG_OPT_FIGHTERS, STG_OPT_COUNT };
-static const XboxGameOption s_stg_opts[STG_OPT_COUNT] = {
-    { "fighters", "Fighters", "Matches",
-      "You and the bots together, in every arena whose rules leave Bots on Auto. "
-      "The game's own count is 2 to 6 by arena; this fills every arena up to 16. "
-      "The lobby lists eight and the rest join as the match starts. "
-      "Takes effect when the game starts.",
-      s_fighter_names, 8, NULL, 0, 1 },
+enum { STG_OPT_BOTS, STG_OPT_COUNT };
+static XboxGameOption s_stg_opts[STG_OPT_COUNT] = {
+    { "bots", "Bots", "Matches",
+      "How many bots play against or beside you, in every arena. A change during a "
+      "match adds or removes them at once; new matches follow it when their rules "
+      "leave Bots on Auto. The ladder and Survival keep their own opponents. "
+      "Back to Game's own takes effect when the game starts.",
+      s_bot_names, STG_BOT_CHOICES, NULL, 0, 0 },
 };
+
+void stg_set_bots(int n);               /* script_log.c */
+static void stg_option_changed(int opt, int value)
+{
+    if (opt == STG_OPT_BOTS)
+        stg_set_bots(value - 1);
+}
 
 /* The settings file the window reads (fb_present.c): RECOMP_INI, then the
  * working directory, then beside the exe. */
@@ -425,9 +434,169 @@ static void stg_ini_path(char *ini, size_t n)
     }
 }
 
-/* Fighters per match: Settings > Gameplay > Fighters per match ([gameplay]
- * fighters, an index into s_fighter_counts), or any number from 2 to 16 in
- * [game] fighters or STG_FIGHTERS, which win. You and the bots together. With the rules' Bots
+/* The file the game would read: the first mod's that has one, else the
+ * game's (sub is "System\\Gametypes.ini"). */
+static void stg_overlay_file(const char *sub, char *src, size_t n)
+{
+    const char *m = getenv("RECOMP_MODS");
+    snprintf(src, n, "%s\\%s", s_game_dir, sub);
+    while (m && *m) {
+        const char *end = strchr(m, ';');
+        int len = end ? (int)(end - m) : (int)strlen(m);
+        char p[MAX_PATH];
+        DWORD a;
+        snprintf(p, sizeof p, "%.*s\\%s", len, m, sub);
+        a = GetFileAttributesA(p);
+        if (len && a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) {
+            snprintf(src, n, "%s", p);
+            return;
+        }
+        m = end ? end + 1 : NULL;
+    }
+}
+
+/* Maps a mod adds: each XboxMaps\<map>.unr the game has no map of that name
+ * for gets its own line in the menus' lists, beside the game's arenas. The
+ * lists are two settings files, so copies of yours are written with the maps
+ * added -- Maplists.ini's full list and Classic Unreal Maps list of every game
+ * type that plays that kind of map (the menus' tabs are a fixed set, so a new
+ * list would not show); Gametypes.ini's player counts --
+ * into the cache folder and laid over the game. The counts come from
+ * [Arena] RecommendedPlayers and MaxPlayers in the map's own
+ * System\Localization\int\<map>.int, which also holds the title and
+ * description the menus show. recomp_manual.c tells the game the files exist. */
+#define STG_MAX_MAPS 64
+static struct { char name[64]; int rec, max; } s_new_maps[STG_MAX_MAPS];
+static int s_new_map_count;
+
+static void stg_find_maps(void)
+{
+    const char *m = getenv("RECOMP_MODS");
+    while (m && *m) {
+        const char *end = strchr(m, ';');
+        int len = end ? (int)(end - m) : (int)strlen(m), i;
+        char p[MAX_PATH], *dot;
+        WIN32_FIND_DATAA fd;
+        HANDLE h;
+        snprintf(p, sizeof p, "%.*s\\XboxMaps\\*.unr", len, m);
+        h = len ? FindFirstFileA(p, &fd) : INVALID_HANDLE_VALUE;
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if ((dot = strrchr(fd.cFileName, '.')) == NULL || dot - fd.cFileName > 60
+                        || !strchr(fd.cFileName, '-') || s_new_map_count >= STG_MAX_MAPS)
+                    continue;
+                *dot = 0;
+                snprintf(p, sizeof p, "%s\\XboxMaps\\%s.LIN", s_game_dir, fd.cFileName);
+                if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES)
+                    continue;                          /* stands in for the game's own */
+                for (i = 0; i < s_new_map_count; i++)
+                    if (!_stricmp(s_new_maps[i].name, fd.cFileName))
+                        break;
+                if (i < s_new_map_count)
+                    continue;
+                snprintf(s_new_maps[i].name, sizeof s_new_maps[i].name, "%s", fd.cFileName);
+                snprintf(p, sizeof p, "%.*s\\System\\Localization\\int\\%s.int", len, m, fd.cFileName);
+                s_new_maps[i].rec = (int)GetPrivateProfileIntA("Arena", "RecommendedPlayers", 4, p);
+                s_new_maps[i].max = (int)GetPrivateProfileIntA("Arena", "MaxPlayers", 8, p);
+                s_new_map_count++;
+                fprintf(stderr, "[BOOT] new arena: %s\n", fd.cFileName);
+            } while (FindNextFileA(h, &fd));
+            FindClose(h);
+        }
+        m = end ? end + 1 : NULL;
+    }
+}
+
+/* Is map i of the kind this line names (both start "DM-", say)? */
+static int stg_same_kind(int i, const char *mapname)
+{
+    size_t k = strcspn(s_new_maps[i].name, "-") + 1;
+    return !_strnicmp(s_new_maps[i].name, mapname, k);
+}
+
+/* Copy one of the two files, adding the maps after the last map line of each
+ * section that takes them. */
+static int stg_add_maps(const char *src, const char *out, int maplists)
+{
+    static const char level[] = "LevelData=(Name=\"", maps[] = "Maps=";
+    const char *key = maplists ? maps : level;
+    size_t klen = strlen(key);
+    char line[1024], section[64] = "", kind[64] = "";
+    FILE *in = NULL, *fo = NULL;
+    int i, got;
+
+    if (fopen_s(&in, src, "rb") || !in)
+        return 0;
+    if (fopen_s(&fo, out, "wb") || !fo) {
+        fclose(in);
+        return 0;
+    }
+    do {
+        got = fgets(line, sizeof line, in) != NULL;
+        if (kind[0] && (!got || _strnicmp(line, key, klen))) {
+            /* the run of map lines just ended */
+            size_t sl = strlen(section);
+            int takes = !maplists || (sl > 5 && !_stricmp(section + sl - 5, "_Full"))
+                || (sl > 9 && !_stricmp(section + sl - 9, "_Classics"));
+            for (i = 0; takes && i < s_new_map_count; i++) {
+                if (!stg_same_kind(i, kind))
+                    continue;
+                if (!maplists)
+                    fprintf(fo, "LevelData=(Name=\"%s\",RecommendedPlayers=%d,MaxPlayers=%d)\r\n",
+                            s_new_maps[i].name, s_new_maps[i].rec, s_new_maps[i].max);
+                else
+                    fprintf(fo, "Maps=%s\r\n", s_new_maps[i].name);
+            }
+            kind[0] = 0;
+        }
+        if (!got)
+            break;
+        if (line[0] == '[')
+            snprintf(section, sizeof section, "%.*s", (int)strcspn(line + 1, "]"), line + 1);
+        if (!_strnicmp(line, key, klen))
+            snprintf(kind, sizeof kind, "%s", line + klen);
+        fputs(line, fo);
+        if (!strchr(line, '\n'))
+            fputs("\r\n", fo);
+    } while (got);
+    fclose(in);
+    fclose(fo);
+    return 1;
+}
+
+static void stg_maps(const char *cache_dir)
+{
+    static const char *const files[] = { "System\\Maplists.ini", "System\\Gametypes.ini" };
+    const char *mods = getenv("RECOMP_MODS");
+    char dir[MAX_PATH], src[MAX_PATH], out[MAX_PATH], list[2300];
+    int i;
+
+    if (!mods || !*mods || !cache_dir || !s_game_dir[0])
+        return;
+    stg_find_maps();
+    if (!s_new_map_count)
+        return;
+    snprintf(dir, sizeof dir, "%s\\maplists", cache_dir);
+    CreateDirectoryA(cache_dir, NULL);
+    CreateDirectoryA(dir, NULL);
+    snprintf(out, sizeof out, "%s\\System", dir);
+    CreateDirectoryA(out, NULL);
+    for (i = 0; i < 2; i++) {
+        stg_overlay_file(files[i], src, sizeof src);
+        snprintf(out, sizeof out, "%s\\%s", dir, files[i]);
+        if (!stg_add_maps(src, out, i == 0)) {
+            fprintf(stderr, "[BOOT] maps: could not copy %s; the new arenas are not listed\n", src);
+            return;
+        }
+    }
+    snprintf(list, sizeof list, "%s;%s", dir, mods);
+    _putenv_s("RECOMP_MODS", list);
+}
+
+/* Fighters per match, you and the bots together: one more than Settings >
+ * Gameplay > Bots ([gameplay] bots, 1 for none), or any number from 1 to 16
+ * in [game] fighters or STG_FIGHTERS, which win. This is a match's count from
+ * its start; script_log.c changes it while one runs. With the rules' Bots
  * left on Auto the game fills each arena up to that arena's
  * RecommendedPlayers in System\Gametypes.ini (2 to 6 for most). So a copy of
  * your own Gametypes.ini -- a mod's, if one replaces it -- is written with
@@ -451,36 +620,15 @@ static void stg_fighters(const char *cache_dir)
         GetPrivateProfileStringA("game", "fighters", "0", val, sizeof val, ini);
         n = atoi(val);
         if (n <= 0) {
-            int k = (int)GetPrivateProfileIntA("gameplay", "fighters", 0, ini);
-            n = k > 0 && k < (int)(sizeof s_fighter_counts / sizeof s_fighter_counts[0])
-                ? s_fighter_counts[k] : 0;
+            int k = (int)GetPrivateProfileIntA("gameplay", "bots", s_stg_opts[STG_OPT_BOTS].def, ini);
+            n = k > 0 && k < STG_BOT_CHOICES ? k : 0;
         }
     }
     if (n <= 0 || !cache_dir || !s_game_dir[0])
         return;
-    if (n < 2) n = 2;
     if (n > 16) n = 16;
 
-    /* the file the game would read: the first mod's that has one, else the game's */
-    snprintf(src, sizeof src, "%s\\System\\Gametypes.ini", s_game_dir);
-    if (mods && *mods) {
-        const char *m = mods;
-        while (*m) {
-            const char *end = strchr(m, ';');
-            size_t len = end ? (size_t)(end - m) : strlen(m);
-            char p[MAX_PATH];
-            DWORD a;
-            snprintf(p, sizeof p, "%.*s\\System\\Gametypes.ini", (int)len, m);
-            a = GetFileAttributesA(p);
-            if (len && a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) {
-                snprintf(src, sizeof src, "%s", p);
-                break;
-            }
-            if (!end)
-                break;
-            m = end + 1;
-        }
-    }
+    stg_overlay_file("System\\Gametypes.ini", src, sizeof src);
     snprintf(dir, sizeof dir, "%s\\fighters", cache_dir);
     CreateDirectoryA(cache_dir, NULL);
     CreateDirectoryA(dir, NULL);
@@ -862,7 +1010,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
     /* Step 1: Load XBE */
     stg_default_env();
-    xbox_FramebufferSetGameOptions(s_stg_opts, STG_OPT_COUNT, NULL);
+    {   /* an ini from before "Bots": its "Fighters", less you */
+        char ini[MAX_PATH];
+        int k;
+        stg_ini_path(ini, sizeof ini);
+        k = (int)GetPrivateProfileIntA("gameplay", "fighters", 0, ini);
+        if (k > 0 && k < (int)(sizeof s_fighter_counts / sizeof s_fighter_counts[0]))
+            s_stg_opts[STG_OPT_BOTS].def = s_fighter_counts[k];
+    }
+    xbox_FramebufferSetGameOptions(s_stg_opts, STG_OPT_COUNT, stg_option_changed);
     {
         /* A downloaded build has no game yet. A disc image, default.xbe or
          * the game's folder dropped onto the exe is set up first; with no
@@ -972,6 +1128,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         }
         stg_portable_saves(save_dir);
         stg_mods();
+        stg_maps(save_dir);
         stg_fighters(save_dir);
         xbox_path_init(YOUR_GAME_DIR, save_dir);
     }

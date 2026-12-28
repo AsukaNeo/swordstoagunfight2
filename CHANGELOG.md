@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Bots, live.** Settings > Gameplay > Bots (none to 15) replaces Fighters.
+  Change it with F10 during a match and bots join or leave at once. An old
+  Fighters setting carries over. The ladder and Survival keep their own.
+- **Added maps show in the map lists.** A map in a mod folder that has a name
+  of its own is listed beside the game's arenas, with its title, description
+  and player counts, in the full list and under Classic.
 - **New menus.** The title card is a list on a slanted panel with the logo on
   the right: Play, Update (when there is one), Settings, More Ports and Exit
   to Windows. The settings tabs run across the top, so LB and RB move left and

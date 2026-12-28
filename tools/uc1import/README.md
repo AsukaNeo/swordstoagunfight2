@@ -230,3 +230,20 @@ On DM-Antalus the walker places 992 of the 2,886 objects (almost every actor).
 Still to come: readers for the native classes (ReachSpec, Model, Polys,
 TerrainInfo/TerrainSector, StaticMeshInstance, StaticMesh, Texture), then a
 writer for UC2's version-151 packages.
+
+## A name and a place in the map lists
+
+`uc1build.py` writes a map that stands in for Acid Rain. `uc1name.py` turns
+that output into an arena of its own; any number can share one mod folder:
+
+    python uc1name.py <built> ..\..\mods\uc1-maps DM-Molten <UC1 game folder>
+
+The package becomes `DM-UC1Molten.unr` with texture, mesh and sound files to
+match (each map needs its own sound bank: cues are found by bank name), plus
+a `DM-UC1Molten.int` per language with the title, the description and an
+`[Arena]` section with the player counts. At start the exe (`stg_maps` in
+`src/main.c`) adds such maps to copies of `Maplists.ini` (each game type's
+full and Classics lists: the menus' tabs are fixed in script, so a new list
+would not show) and `Gametypes.ini`, and `stg_extend_table` in
+`src/recomp_manual.c` adds their files to the table of files built into the
+XBE, without which the game does not know they exist.
