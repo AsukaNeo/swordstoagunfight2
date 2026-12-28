@@ -488,8 +488,21 @@ def build(game, host, dump, m1, out, offset=None):
     if os.environ.get('UC1_FOG', '1') == '1' and lv.zone:
         zone_look(p, lv.zone)
     # its player starts go to the UC1 map's
-    starts = [a for a in json.load(open(os.path.join(dump, 'level', m1, 'actors.json')))
-              if a['cls'] == 'PlayerStart']
+    acts = json.load(open(os.path.join(dump, 'level', m1, 'actors.json')))
+    starts = [a for a in acts if a['cls'] == 'PlayerStart']
+    # One left at its host spot is outside the level: whoever starts there
+    # falls until the game kills them. Any over UC1's number go to the path
+    # spots farthest from the other starts.
+    at = lambda a: tuple(a['Location'][c] for c in 'XYZ')
+    free = [a for a in acts if a['cls'] == 'PathNode']
+    want = sum(p.class_of(a) == 'PlayerStart' for a in p.exports)
+    while starts and free and len(starts) < want:
+        a = max(free, key=lambda a: min(math.dist(at(a), at(s)) for s in starts))
+        free.remove(a)
+        starts.append(a)
+        print('extra player start at %s' % a['name'])
+    if len(starts) < want:
+        print('WARNING: %d player starts left outside the level' % (want - len(starts)))
     k = 0
     for a in p.exports:
         if p.class_of(a) == 'PlayerStart' and k < len(starts):
@@ -920,18 +933,52 @@ def import_class(p, package, cls):
 LAVA = ('Lava', 'Liquid')
 
 
+def lava_steps(patches, tris, rise):
+    """Boxes no box of which stands more than about rise above the lava in
+    it: a patch that slopes (Molten's streams beside the bridge drop 240) is
+    cut across the way it falls, each piece as high as its own lava."""
+    out = []
+    for b in patches:
+        pts = []
+        for t in tris:
+            if not all(b[k] - 1 <= q[k] <= b[k + 3] + 1 for q in t for k in range(3)):
+                continue
+            n = 12
+            pts += [tuple(sum(w * q[k] for w, q in zip((i / n, j / n, (n - i - j) / n), t)) for k in range(3))
+                    for i in range(n + 1) for j in range(n + 1 - i)]
+        def cut(axis, n):
+            w = (b[axis + 3] - b[axis]) / n
+            got = []
+            for i in range(n):
+                lo, hi = b[axis] + i * w, b[axis] + (i + 1) * w
+                z = [q[2] for q in pts if lo - 1 <= q[axis] <= hi + 1]
+                if z:
+                    c = list(b)
+                    c[axis], c[axis + 3], c[2], c[5] = lo, hi, min(z), max(z)
+                    got.append(c)
+            return got
+        n = max(1, math.ceil((b[5] - b[2]) / rise))
+        if n == 1 or not pts:
+            out.append(b)
+            continue
+        # the way it falls is the one whose pieces are flattest
+        out += min((cut(a, n) for a in (0, 1)), key=lambda c: sum(x[5] - x[2] for x in c) / len(c))
+    return out
+
+
 def lava_volumes(p, chunks, offset):
     """UC1 lava: the host's spare BlockingVolumes become pain-causing
     PhysicsVolumes like the stock pain volumes (UC1_LAVA_CLASS and
     UC1_LAVA_DAMAGE pick others), their box brushes scaled (DrawScale3D)
     over each patch of the UC1 level's lava surfaces, from a little under
     them to 20 units above (UC1_LAVA_ABOVE)."""
-    boxes = []
+    boxes, lava = [], []
     for tex, verts, tris in chunks:
         if not any(k in tex.split('.')[-1] for k in LAVA):
             continue
         for tri in tris:
             ps = [[verts[i][0][k] + offset[k] for k in range(3)] for i in tri]
+            lava.append(ps)
             boxes.append([min(q[k] for q in ps) for k in range(3)] + [max(q[k] for q in ps) for k in range(3)])
     # merge overlapping (64 units apart or less) boxes into patches
     merged = True
@@ -948,6 +995,13 @@ def lava_volumes(p, chunks, offset):
                 out.append(list(b))
         boxes = out
     vols = [e for e in p.exports if p.class_of(e) == 'BlockingVolume']
+    # as fine as the host has volumes for
+    for rise in (30, 40, 60, 90, 130, 200, 1e9):
+        steps = lava_steps(boxes, lava, rise)
+        if len(steps) <= len(vols):
+            break
+    print('lava: %d patches in %d steps of %.0f, %d volumes to use' % (len(boxes), len(steps), rise, len(vols)))
+    boxes = steps
     # Stock UC2 pain volumes (DM-DeepCore, DM-Azure, DM-Legacy...) are plain
     # PhysicsVolumes: bPainCausing, DamagePerSec and DamageType an object ref
     # to the class (Engine.fell or Engine.Suicided). Not GamePlay.LavaVolume,
@@ -970,8 +1024,8 @@ def lava_volumes(p, chunks, offset):
         # polys don't use (some 262144 units out), which had shrunk volumes
         # to nothing or moved them off the lava
         lo, hi = model_box(p, brush)
-        want_lo = [b[0] - 32, b[1] - 32, b[5] - below]
-        want_hi = [b[3] + 32, b[4] + 32, b[5] + above]
+        want_lo = [b[0], b[1], b[5] - below]
+        want_hi = [b[3], b[4], b[5] + above]
         print('lava patch %s..%s' % (','.join('%.0f' % x for x in want_lo), ','.join('%.0f' % x for x in want_hi)))
         scale = [(want_hi[k] - want_lo[k]) / max(hi[k] - lo[k], 1.0) for k in range(3)]
         drop_tags(p, t, ('Touching', 'MaterialType', 'bBlockActors', 'bBlockPlayers',
@@ -995,7 +1049,7 @@ def lava_volumes(p, chunks, offset):
         e['data'] = uc2props.write(f, t, r)
         e['cls'] = cls
         n += 1
-    print('lava: %d patches, %d %ss, %s' % (len(boxes), n, lc[1], '.'.join(dt)))
+    print('lava: %d boxes, %d %ss, %s' % (len(boxes), n, lc[1], '.'.join(dt)))
 
 
 def mover_material(p, i, ti, cls, settings):

@@ -178,6 +178,9 @@ def build(p, dump, m1, chunks, offset, set_tag, lift=40.0, lifts=()):
     # PathNodes (then any spare points) take the UC1 path spots
     spots = [uc1(a) for a in acts if a['cls'] in ('PathNode', 'JumpSpot')]
     taken = list(pos.values())
+    # (not one a player start stands on: uc1build gives spare starts some)
+    spots = [s for s in spots if min((math.dist(s[:2], q[:2]) for q in taken if abs(s[2] - q[2]) < 64),
+                                     default=1e9) > 8]
     spots += [uc1(a) for a in acts if a['cls'] == 'InventorySpot'
               and min((math.dist(uc1(a), q) for q in taken), default=1e9) > 64]
     spare = [i for i, e in nav if i not in pos and p.class_of(e) == 'PathNode'] + \

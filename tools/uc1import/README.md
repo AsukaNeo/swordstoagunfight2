@@ -230,6 +230,11 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   reflection adds (`SHEEN`).
 - Flux2's flat blue BSP is the shell behind its meshes: it blocks and casts
   shadows, and is not drawn (`SHELL`).
+- A host player start with no UC1 start to go to takes the path spot farthest
+  from the others. Left alone it is outside the level, and whoever spawns
+  there falls until the game kills them (Insidious: 9 starts, host 10).
+- Lava that slopes gets its pain volumes in steps along the slope, each as
+  high as its own lava (one box to the top reached Molten's bridge).
 - With more movers than the host's, the longest rides are kept and the other
   doors stand open. Movers that go nowhere are walls.
 
