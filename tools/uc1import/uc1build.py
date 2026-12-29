@@ -506,7 +506,7 @@ def build(game, host, dump, m1, out, offset=None):
     if os.environ.get('UC1_PAWN_LIGHTS', '1') == '1':
         pawn_lights(p, dump, m1, solid, offset)
     if os.environ.get('UC1_FOG', '1') == '1' and lv.zone:
-        zone_look(p, lv.zone, lv.sky_zone, sky_scale)
+        zone_look(p, lv.zone, even_fog(lv), sky_scale)
     place_names(p, dump, m1)
     # its player starts go to the UC1 map's
     acts = json.load(open(os.path.join(dump, 'level', m1, 'actors.json')))
@@ -737,6 +737,21 @@ def sky_fit(p, at, sky, chunks):
                 scale = min(scale, 0.9 * room / far)
     print('sky drawn at %.3f of its size' % scale)
     return scale
+
+
+def even_fog(lv):
+    """UC1 fogs a sky polygon at its corners only, so clouds made of one huge
+    square are as deep in fog overhead as at the horizon (CTF-Smote's: 0.24 of
+    the way to a fog end of 8000, all over). Ours are cut up for their light
+    and would clear overhead: give such a sky one amount of fog. A sky with
+    meshes, which have corners of their own, keeps UC1's distances."""
+    q = lv.sky_zone
+    a, b = (q.get(k) or 0.0 for k in ('DistanceFogStart', 'DistanceFogEnd'))
+    if not q.get('bDistanceFog') or lv.sky_meshes or not getattr(lv, 'sky_reach', 0) or b <= a:
+        return q
+    f = min(1.0, max(0.01, (0.93 * lv.sky_reach - a) / (b - a)))
+    print('sky fog %.2f all over (corners %.0f off, fog %.0f..%.0f)' % (f, lv.sky_reach, a, b))
+    return dict(q, DistanceFogStart=-1e6, DistanceFogEnd=1e6 * (1 / f - 1) + 1)
 
 
 def zone_look(p, z, sky, sky_scale=1.0):

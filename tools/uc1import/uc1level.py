@@ -115,6 +115,7 @@ class Level:
         self.sky_no = (s.get('Region') or {}).get('ZoneNumber') if s else None
         self.sky_name = s['name'] if s else None
         self.sky_zone = infos.get(self.sky_name) or {}
+        self.sky_meshes = any(a['cls'] == 'StaticMeshActor' and zone(a) == self.sky_name for a in acts)
         # spots whose zone, and so ambient light, is known
         self.spots = [(vec(a['Location']), self.ambient[zone(a)]) for a in acts
                       if a['cls'] == 'StaticMeshActor' and zone(a) in infos and a.get('Location')]
@@ -711,6 +712,10 @@ class Level:
         surfs = model['surfs']
         # the corners of the sky room's polygons
         at = lambda q: tuple(int(round(x)) for x in q)
+        # how far off the corners of the sky room's polygons are
+        far = [max(abs(q[0] - self.sky[0]), abs(q[1] - self.sky[1])) for g in model.get('polys', [])
+               if self.sky and self.sky_no in g['zone'] for q in g['points']]
+        self.sky_reach = sum(far) / len(far) if far else 0.0
         sky = {at(q) for g in model.get('polys', []) if self.sky_no in g['zone'] and self.sky
                for q in g['points']}
         # PF_Unlit (0x400000): the sky room's other faces take its lamps' light

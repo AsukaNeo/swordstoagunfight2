@@ -225,6 +225,9 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   (216 up, 160 down, 760 to 960 across), its fog with it (`sky_fit`). The game
   does not draw a piece that is wholly outside.
 - The host's SkyZoneInfo takes the UC1 sky room's own distance fog.
+  A sky of polygons alone gets one amount of it all over (`even_fog`): UC1 fogs
+  a polygon at its corners, so clouds on one huge square never clear overhead
+  (CTF-Smote, CTF-Maul, DM-Curse3).
 - "Shows the sky" (PF_FakeBackdrop) is settled for each surface, as others with
   the same picture can be real walls (CTF-Citadel was a closed room).
 - FB_Brighten and OB_Brighten add the picture times its alpha, FB_Translucent
