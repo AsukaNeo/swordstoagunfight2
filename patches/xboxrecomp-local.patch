@@ -8088,7 +8088,7 @@ index 299dd69..893aebe 100644
           * and KeReleaseSpinLock included, while the caller still holds the
           * one-CPU gate; a hand-off there queues the gate holder behind
 diff --git a/src/kernel/kernel_hal.c b/src/kernel/kernel_hal.c
-index 38aeeaf..cf0a9e8 100644
+index 38aeeaf..d5ddceb 100644
 --- a/src/kernel/kernel_hal.c
 +++ b/src/kernel/kernel_hal.c
 @@ -57,6 +57,415 @@ extern RECOMP_TLS uint32_t g_fs_base;
@@ -8586,7 +8586,37 @@ index 38aeeaf..cf0a9e8 100644
  {
      if (g_current_irql != (KIRQL)saved) {
          irql_track(g_current_irql, (KIRQL)saved, IRQL_CALLER());
-@@ -1774,12 +2222,16 @@ ULONGLONG __stdcall xbox_KeQueryInterruptTime(void)
+@@ -1439,6 +1887,8 @@ NTSTATUS __stdcall xbox_NtSetSystemTime(PLARGE_INTEGER SystemTime, PLARGE_INTEGE
+  * detection so games can query display capabilities (480p, 720p, widescreen).
+  * ============================================================================ */
+ 
++ULONG xbox_VideoFlags(void);   /* kernel_xbox.c: the user's XC_VIDEO settings */
++
+ static ULONG g_av_saved_data_address = 0;
+ static ULONG g_av_display_mode = 0;
+ 
+@@ -1472,10 +1922,18 @@ VOID __stdcall xbox_AvSendTVEncoderOption(
+          *
+          * HDTV pack keeps 480p/720p available to titles that offer them;
+          * NTSC-M and 60Hz are the North American retail default, and match
+-         * the region reported by ExQueryNonVolatileSetting. */
++         * the region reported by ExQueryNonVolatileSetting.
++         *
++         * The console's answer also carries the user's video settings
++         * (widescreen, 480p: the XC_VIDEO bits, in the same places). D3D
++         * takes a D3DPRESENTFLAG_WIDESCREEN mode only with the widescreen bit
++         * here: without it Sega GT Online's device creation failed as soon as
++         * the settings said 16:9, its main() returned and XAPI left for the
++         * dashboard. */
+         *Result = AV_PACK_HDTV
+                 | (AV_STANDARD_NTSC_M << AV_STANDARD_SHIFT)
+-                | AV_REFRESH_60Hz;
++                | AV_REFRESH_60Hz
++                | xbox_VideoFlags();
+         break;
+ 
+     case AV_OPTION_QUERY_MODE:
+@@ -1774,12 +2232,16 @@ ULONGLONG __stdcall xbox_KeQueryInterruptTime(void)
   * ========================================================================= */
  #define XBOX_TSC_HZ 733333333ull
  
@@ -9010,16 +9040,17 @@ index e92e47c..f4f4aa3 100644
      if (prev == (DWORD)-1) {
          xbox_log(XBOX_LOG_ERROR, XBOX_LOG_THREAD,
 diff --git a/src/kernel/kernel_xbox.c b/src/kernel/kernel_xbox.c
-index c2aece7..1e7f383 100644
+index c2aece7..1b87a42 100644
 --- a/src/kernel/kernel_xbox.c
 +++ b/src/kernel/kernel_xbox.c
 @@ -74,13 +74,17 @@ XBOX_ANSI_STRING xbox_XeImageFileName = {
  static XBOX_LAUNCH_DATA_PAGE g_launch_data_page = {0};
  XBOX_LAUNCH_DATA_PAGE* xbox_LaunchDataPage = &g_launch_data_page;
  
+-static ULONG video_flags(void)
 +int xbox_FramebufferWindowWidescreen(void);   /* src/video/fb_present.c */
 +
- static ULONG video_flags(void)
++ULONG xbox_VideoFlags(void)
  {
      ULONG flags = XC_VIDEO_FLAGS_60Hz;
      const char *widescreen = getenv("RECOMP_VIDEO_WIDESCREEN");
@@ -9040,18 +9071,30 @@ index c2aece7..1e7f383 100644
  /* The console's time zone. The EEPROM holds the bias (UTC = local + bias,
   * in minutes), the standard and daylight biases added to it, four-character
   * names, and the dates daylight time starts and ends (month, week of the
-@@ -234,7 +239,10 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
+@@ -234,9 +239,12 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
          break;
  
      case XC_VIDEO:
 -        /* NTSC 4:3, 480i at 60 Hz unless the host advertises opt-in modes. */
 +        /* The EEPROM keeps the user's video flags in bits 16-23: XAPI's
 +         * XGetVideoFlags returns (value >> 16) & 0x5F (#301; Deathrow's
-+         * sub_0018D1FF). See video_flags: NTSC 480i at 60 Hz, 4:3, unless
++         * sub_0018D1FF). See xbox_VideoFlags: NTSC 480i at 60 Hz, 4:3, unless
 +         * the window is widescreen or RECOMP_VIDEO_* asks for more. */
          if (ValueLength >= sizeof(ULONG)) {
-             *(PULONG)Value = video_flags();
+-            *(PULONG)Value = video_flags();
++            *(PULONG)Value = xbox_VideoFlags();
              if (Type) *Type = 4; /* REG_DWORD */
+             if (ResultLength) *ResultLength = sizeof(ULONG);
+         }
+@@ -327,7 +335,7 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
+         memcpy(blk + 0x28, &s_tz.std_bias, 4);
+         memcpy(blk + 0x2C, &s_tz.dlt_bias, 4);
+         { ULONG v = 1; memcpy(blk + 0x30, &v, 4); }                       /* English */
+-        { ULONG v = video_flags(); memcpy(blk + 0x34, &v, 4); }
++        { ULONG v = xbox_VideoFlags(); memcpy(blk + 0x34, &v, 4); }
+         /* 0x58 is MiscFlags (0); DvdRegion is the last field, at 0x5C. */
+         { ULONG v = 1; memcpy(blk + 0x5C, &v, 4); }                       /* DVD region 1 */
+         if (Type) *Type = 3;
 @@ -376,14 +384,15 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(
  
  ULONG __stdcall xbox_PhyGetLinkState(BOOLEAN Verify)

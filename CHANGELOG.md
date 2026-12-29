@@ -13,6 +13,8 @@
   to Windows. The settings tabs run across the top, so LB and RB move left and
   right along them. The text fits itself to the window, and the settings are
   regrouped.
+- **Fixed the game crashing at start with Widescreen on.** It asked for a 16:9
+  picture, was refused, and went on without one. 0.9.1 has this too.
 - Changes made in game are saved when you close the menu.
 - Fixed the title card being skipped when Enter or A was still held from
   starting the game, and keys pressed quickly in the menus getting lost.

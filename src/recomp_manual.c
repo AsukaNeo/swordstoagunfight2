@@ -769,6 +769,14 @@ void sub_00386B30(void)
         return;
     }
     word = MEM32(dev + D3D_DEV_SEMAPHORE_PTR);
+    /* Already reached: nothing to wait for, as in the original. With [display]
+     * widescreen=1 the title makes a draw call before it has a device: every
+     * field reads 0, and pushing a fence then wants room in a buffer that is
+     * not there, which waits here again until the stack is gone. */
+    if (MEM32(dev + D3D_DEV_WRITE_SEQ) - fence >= MEM32(dev + D3D_DEV_WRITE_SEQ) - MEM32(word)) {
+        g_esp += 12;                       /* ret 8 */
+        return;
+    }
     if (fence == MEM32(dev + D3D_DEV_WRITE_SEQ)) {
         PUSH32(g_esp, 0);
         PUSH32(g_esp, 0x00386B5Fu);
