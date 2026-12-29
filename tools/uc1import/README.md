@@ -37,6 +37,9 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   The UC1 map stands in host leaves whose lights are far off, so spare host
   Lights move to the UC1 lights and join those leaves' lists
   (`UC1_PAWN_LIGHTS=0` turns it off).
+- Those lights need AffectType 1 (what moves) or none. 0 is for static meshes,
+  whose light is baked: the game drops them as it loads, and Acid Rain has 185
+  of them. Sun Temple's fighters stood nearly black with 74 of 239 lights left.
 - Meshes keep the light UC1 baked into them; BSP and terrain get it from the
   Light actors by the engine's own rule, checked on UC1's baked corners on
   five maps (2026-12-28): the light's colour, straight by its brightness,
@@ -203,11 +206,29 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   map in one open leaf (Gael at 6031,43,1175 was in nine).
 - `bcn.py` compresses the textures: Pillow's encoder crashes Python on one
   of DM-Osiris2's, and is 0.4 to 23 dB worse on Molten's.
-- Sky: UC1's sky zone (`UC1_SKY`) goes round the host's SkyZoneInfo, at
-  full brightness, and the host's own sky draws nothing. Backdrop surfaces
+- Sky: UC1's sky zone (`UC1_SKY`) goes round the host's SkyZoneInfo, and
+  the host's own sky draws nothing. Backdrop surfaces
   (PF_FakeBackdrop) only block. A loose sheet (PF_NotSolid) whose picture is
   mostly transparent (Antalus's clouds) draws by its alpha there. Which
   polygons are sky is settled before the big ones are split.
+- A sky's light: a mesh there without `bUnlit`, and a BSP surface without
+  PF_Unlit (0x400000), take UC1's baked light or the sky room's lamps, like
+  the level (CTF-Citadel's clouds: three dim green lamps). Only a sky with one
+  light all over gets `bUnlit` in UC2: with it the corners' light is ignored.
+- Clouds of two pictures multiplied (a Combiner) are baked into one, so the
+  layers drift together (CTF-Citadel, CTF-Smote, DM-Curse3).
+- Bot links are at least 40 wide (`uc1nav.NARROW`): UC2's fighters are 28 to 36
+  and take none narrower than themselves, and UC1's narrowest is 26. Bots stood
+  at their starts until the game killed them ("Suicided"), all of them on
+  CTF-Geothermal and half on CTF-Chrome.
+- The sky is made smaller round its camera until it fits the host's sky room
+  (216 up, 160 down, 760 to 960 across), its fog with it (`sky_fit`). The game
+  does not draw a piece that is wholly outside.
+- The host's SkyZoneInfo takes the UC1 sky room's own distance fog.
+- "Shows the sky" (PF_FakeBackdrop) is settled for each surface, as others with
+  the same picture can be real walls (CTF-Citadel was a closed room).
+- FB_Brighten and OB_Brighten add the picture times its alpha, FB_Translucent
+  all of it (Sun Temple's light shaft was solid white).
 - The host's zones take the UC1 zone's distance fog and ambient light
   (`UC1_FOG`).
 - Lifts (`UC1_LIFTS`): UC1 Movers go on the host's three StandOpenTimed
@@ -258,6 +279,7 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
 - A mesh actor with `bUnlit` takes no light: its painted picture, if it has
   one, is all of it (Flux2's hangar).
 - Terrain is drawn at 0.6 of the light its corners get (Flux2, Antalus).
+- Terrain never goes black: a floor of 0.10, added in quadrature (seven maps).
 - `bAlphaTexture` and `bMasked` make a texture see-through on meshes, not on
   BSP. A solid two-sided material gets back faces of its own.
 - Reflections are left out, but Flux2's ice gets the constant light its

@@ -114,6 +114,7 @@ class Level:
         self.sky = vec(s['Location']) if s and os.environ.get('UC1_SKY', '1') == '1' else None
         self.sky_no = (s.get('Region') or {}).get('ZoneNumber') if s else None
         self.sky_name = s['name'] if s else None
+        self.sky_zone = infos.get(self.sky_name) or {}
         # spots whose zone, and so ambient light, is known
         self.spots = [(vec(a['Location']), self.ambient[zone(a)]) for a in acts
                       if a['cls'] == 'StaticMeshActor' and zone(a) in infos and a.get('Location')]
@@ -160,6 +161,20 @@ class Level:
             mat = pr.get('Material') or di
         return blend, two, glow
 
+    def brightens(self, mat):
+        """Does the material add its picture by the picture's alpha
+        (FB_Brighten), not all of it (FB_Translucent)?"""
+        seen = set()
+        while mat in self.mats and mat not in seen:
+            seen.add(mat)
+            pr = self.mats[mat]['props']
+            if pr.get('FrameBufferBlending') == 'FB_Translucent' or pr.get('OutputBlending') == 'OB_Translucent':
+                return False
+            if pr.get('FrameBufferBlending') == 'FB_Brighten' or pr.get('OutputBlending') == 'OB_Brighten':
+                return True
+            mat = pr.get('Material') or pr.get('Diffuse')
+        return False
+
     def lit_by_alpha(self, mat, tex):
         """Does the material light itself where its own picture's alpha says
         (a lamp in a wall panel)?"""
@@ -198,6 +213,18 @@ class Level:
         png = self.texs[tex].get('png') if tex else None
         im = Image.open(os.path.join(self.out, png)) if png else None
         return np.asarray(im)[..., 3].mean() / 255 if im is not None and im.mode == 'RGBA' else 1.0
+
+    def layers(self, mat):
+        """(the second picture, times what) of clouds that are two pictures
+        multiplied (a Combiner), or None."""
+        c = self.mats.get(mat) or {}
+        pr = c.get('props', {})
+        if c.get('cls') != 'Combiner' or pr.get('CombineOperation') != 'CO_Multiply':
+            return None
+        a, b = self.texture(pr.get('Material1')), self.texture(pr.get('Material2'))
+        if not a or not b or not self.texs[a].get('png') or not self.texs[b].get('png') or a != self.texture(mat):
+            return None
+        return b, 4 if pr.get('Modulate4X') else 2 if pr.get('Modulate2X') else 1
 
     def motion(self, mat):
         """The modifiers that move a material's texture (TexPanner,
@@ -301,7 +328,8 @@ class Level:
 
     def add(self, mat, tris, sky=False, weight=False, both=False):
         """tris: [((pos, uv, normal) * 3)] in world space. The sky's go under
-        a texture name of their own, tex@sky, at full brightness; weight:
+        a texture name of their own, tex@sky, at full brightness unless sky is
+        'lit' (its light is in the corners, as in the level); weight:
         blended by the corners' alpha, under tex@vcol; both: a two-sided BSP
         sheet, see-through too if it is a texture that is."""
         tex = self.texture(mat)
@@ -311,7 +339,7 @@ class Level:
         elif tex and os.environ.get('UC1_BLEND', '1') == '1':
             blend, two, glow = self.look(mat)
             two = two or both
-            if sky and not blend and mat in self.sheets and self.alpha_mean(tex) < 0.25:
+            if sky and not blend and mat in self.sheets and self.alpha_mean(tex) < 0.99:
                 blend = 'alpha'
             if not blend and not sky and self.clear.get(tex) and tris and self.texs[tex].get('png') \
                     and (both and mat == tex or not (len(tris[0][0]) > 3 and isinstance(tris[0][0][3], str))) \
@@ -334,7 +362,7 @@ class Level:
             if sheen:
                 tris = [tuple(tuple(v[:3]) + (tuple(x + sheen for x in v[3]),) + tuple(v[4:]) if len(v) > 3
                               and isinstance(v[3], tuple) else v for v in t) for t in tris]
-            if glow or sky:
+            if glow or sky and sky != 'lit':
                 # full bright: the plain texture (the game doubles the
                 # vertex light)
                 g = 0.5 / float(os.environ.get('UC1_BAKED_SCALE', '1.0'))
@@ -342,11 +370,18 @@ class Level:
             if blend and not self.texs[tex].get('blend'):
                 name = '%s@%s%s' % (tex, blend, '2' if two else '')
                 self.texs.setdefault(name, dict(self.texs[tex], blend=blend, two=two))
+                if blend == 'add' and self.texs[tex].get('png') and self.brightens(mat) and self.alpha_mean(tex) < 0.99:
+                    # (Sun Temple's light shaft was solid white without)
+                    self.texs[name].update(by_alpha=True, dds=None)
                 if blend == 'mod':
                     # (its Opacity weakens it: here by that picture's mean)
                     self.texs[name]['strength'] = self.alpha_mean(self.texture(
                         self.mats[mat]['props'].get('Opacity')))
                 tex = name
+        two = self.layers(mat) if tex and sky else None
+        if two:
+            self.texs.setdefault(tex + '@layers', dict(self.texs[tex], dds=None, layers=two))
+            tex += '@layers'
         move = self.motion(mat) if tex and os.environ.get('UC1_MOTION', '1') == '1' else ()
         if move:
             # (one picture that moves two ways has a name for each)
@@ -678,6 +713,9 @@ class Level:
         at = lambda q: tuple(int(round(x)) for x in q)
         sky = {at(q) for g in model.get('polys', []) if self.sky_no in g['zone'] and self.sky
                for q in g['points']}
+        # PF_Unlit (0x400000): the sky room's other faces take its lamps' light
+        lit_sky = {surfs[g['surf']]['material'] for g in model.get('polys', []) if self.sky_no in g['zone']
+                   and 0 <= g['surf'] < len(surfs) and not surfs[g['surf']].get('poly_flags', 0) & 0x400000}
         # PF_FakeBackdrop (0x80): the sky shows there, and it still blocks
         back = {}
         sized = {s['material'] for s in surfs if s.get('usize')}
@@ -693,7 +731,7 @@ class Level:
         self.sheets = {s['material'] for s in surfs} - {
             s['material'] for s in surfs if not s.get('poly_flags', 0) & 0x8}
         hide = {}
-        gone, twice = {}, {}
+        gone, twice, open_ = {}, {}, {}
         for k, g in enumerate(model.get('polys', [])):
             if 0 <= g['surf'] < len(surfs) and surfs[g['surf']].get('poly_flags', 0) & 0x4000001:
                 for q in g['points']:
@@ -703,6 +741,9 @@ class Level:
                 # floor grates face down)
                 for q in g['points']:
                     twice.setdefault((surfs[g['surf']]['material'], at(q)), set()).add(k)
+            if 0 <= g['surf'] < len(surfs) and surfs[g['surf']].get('poly_flags', 0) & 0x80:
+                for q in g['points']:
+                    open_.setdefault((surfs[g['surf']]['material'], at(q)), set()).add(k)
         # PF_SpecialLit (0x100000): these take only the lights with bSpecialLit
         self.special = [g['points'] for g in model.get('polys', []) if 0 <= g['surf'] < len(surfs)
                         and surfs[g['surf']].get('poly_flags', 0) & 0x100000]
@@ -724,6 +765,17 @@ class Level:
             if back.get(mat) and self.sky:
                 self.walls += [t for t in tris if not all(at(v[0]) in sky for v in t)]
                 continue
+            if self.sky:
+                # (a backdrop that shares its picture with real walls:
+                # CTF-Citadel drew as a closed room)
+                sees = [t for t in tris if set.intersection(*(open_.get((mat, at(v[0])), set()) for v in t))]
+                if sees:
+                    print('BSP %s: %d of %d triangles show the sky' % (mat, len(sees), len(tris)))
+                    self.walls += [t for t in sees if not all(at(v[0]) in sky for v in t)]
+                    gone_ = set(map(id, sees))
+                    tris = [t for t in tris if id(t) not in gone_]
+                    if not tris:
+                        continue
             tex = self.texture(mat)
             if tex in SHELL:
                 self.walls += tris
@@ -737,7 +789,14 @@ class Level:
             # to land on
             if sky:
                 # (before the split: its new corners are not the polygons')
-                self.add(mat, [t for t in tris if all(at(v[0]) in sky for v in t)], True)
+                up = [t for t in tris if all(at(v[0]) in sky for v in t)]
+                if up and mat in lit_sky:
+                    out = []
+                    for t in up:
+                        subdivide(t, self.edge, out)
+                    self.add(mat, [tuple(tuple(v[:3]) + ('bsp',) for v in t) for t in out], 'lit')
+                else:
+                    self.add(mat, up, True)
                 tris = [t for t in tris if not all(at(v[0]) in sky for v in t)]
             sheet = lambda t: bool(set.intersection(*(twice.get((mat, at(v[0])), set()) for v in t)))
             for both in (False, True):
@@ -762,11 +821,13 @@ class Level:
         self.suns = [a for a in lit if a.get('LightEffect') == 'LE_Sunlight']
         # UC1's own light for each placed mesh: the StaticMeshInstance colour
         # stream it baked (with shadows), one RGBA per OBJ vertex
-        baked = {}
+        baked, black = {}, set()
         if os.environ.get('UC1_BAKED', '1') == '1':
             import numpy as np
             fn = os.path.join(self.out, 'staticmesh_instances.json')
             for r in (json.load(open(fn)) if os.path.exists(fn) else []):
+                if r.get('all_black'):
+                    black.add(r['actor'])
                 if r.get('colors') and not r.get('all_black'):
                     baked[r['actor']] = np.load(os.path.join(self.out, r['colors']))
         glows, painted, skinned, still, unlit = {}, {}, {}, set(), set()
@@ -823,6 +884,12 @@ class Level:
             skins = a.get('Skins') or []
             zone = (a.get('Region') or {}).get('Zone')
             sky = self.sky is not None and zone == self.sky_name
+            if sky and a.get('name') not in unlit and (cols is not None or a.get('name') in black):
+                # UC1 lights a sky's meshes too (CTF-Citadel's clouds: three
+                # dim green lamps; its horizon: none)
+                sky = 'lit'
+                if cols is None:
+                    cols = [(0, 0, 0)] * sm['vertices']
             # UC1 adds the zone's ambient light as it draws: it is not in the
             # baked colours
             # (nor is the actor's own glow)
@@ -1018,7 +1085,18 @@ class Level:
         from PIL import Image
         os.makedirs(cache, exist_ok=True)
         path = os.path.join(cache, tex + '.dds')
-        im = Image.open(os.path.join(self.out, t['png'])).convert('RGBA' if alpha else 'RGB')
+        im = Image.open(os.path.join(self.out, t['png'])).convert('RGBA' if alpha or t.get('by_alpha') else 'RGB')
+        if t.get('by_alpha'):
+            im = Image.composite(im.convert('RGB'), Image.new('RGB', im.size), im.getchannel('A'))
+        if t.get('layers'):
+            # (they drift apart in UC1; here one picture, the second layer
+            # moved over in case it is the same one)
+            from PIL import ImageChops
+            b, times = t['layers']
+            b = Image.open(os.path.join(self.out, self.texs[b]['png'])).convert('RGB').resize(im.size)
+            b = ImageChops.offset(b, im.size[0] // 3, im.size[1] // 2)
+            im = Image.merge('RGB', [ImageChops.multiply(x, y).point([min(255, i * times) for i in range(256)])
+                                     for x, y in zip(im.convert('RGB').split(), b.split())])
         if t.get('sign'):
             im = self.signed(im, t['sign'])
         if mod != 1.0:                  # half grey changes nothing
@@ -1261,6 +1339,9 @@ def bake_light(lv, verts, scale=1.0):
     acc[bsp] = acc[bsp] * float(os.environ.get('UC1_BSP_SCALE', '0.86')) + float(os.environ.get('UC1_BSP_FLOOR', '0.03'))
     # terrain takes 0.6 of it (0.60 on Flux2's snow, 0.56 and 0.60 on Antalus)
     acc[land] *= float(os.environ.get('UC1_LAND_SCALE', '0.6'))
+    # and never goes black: 0.11 to 0.16 where no light reaches it on Maul,
+    # Sun Temple and Kalendra
+    acc[land] = np.sqrt(acc[land] ** 2 + 0.10 ** 2)
     if has.any():
         acc[has] = np.array([v[3] for v, h in zip(verts, has) if h], np.float32) * bs
     c = np.clip(acc * scale * 255, 0, 255).astype(np.uint8)

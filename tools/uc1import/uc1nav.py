@@ -256,6 +256,10 @@ def uc1_specs(dump, m1):
     return out
 
 
+# the least width of a link: UC2's fighters are 28 to 36 wide and take none
+# narrower than themselves. UC1's narrowest, for its 25, is 26, and every
+# start of CTF-Geothermal had only such ways out. (UC2's own maps: 40)
+NARROW = 40
 JUMP_UP = 100     # how far up a forced (jump) link may go: UC2's bots don't know UC1's jump spots
 
 
@@ -321,7 +325,7 @@ def build_uc1(p, dump, m1, offset, set_tag, lift, acts, uc1, nav, pos, lift_link
                 steep += 1
                 continue
             how = 9
-        links.setdefault((ids[a], ids[b]), (d, how, rad))
+        links.setdefault((ids[a], ids[b]), (d, how, max(NARROW, rad)))
     # host points UC1 has none for (extra starts, pickups on weapon bases)
     # join their nearest points
     linked = {i for l in links for i in l}

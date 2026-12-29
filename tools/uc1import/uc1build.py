@@ -270,6 +270,7 @@ def build(game, host, dump, m1, out, offset=None):
             sky_at = struct.unpack('<3f', uc2props.get(p, t, 'Location').value)
             sky_region = bytes(uc2props.get(p, t, 'Region').value)
     level_offset = offset
+    sky_scale = sky_fit(p, sky_at, lv.sky, chunks)
     # surfaces that block and do not draw (the sky's backdrops) go into the
     # collision of the biggest chunk, whose box grows to take them in
     walls = next((k for k, c in enumerate(chunks) if not c[0].endswith('@sky')), None) if lv.walls else None
@@ -348,7 +349,10 @@ def build(game, host, dump, m1, out, offset=None):
             lverts = [(tuple(v[0][k] + offset[k] - loc[k] for k in range(3)),) + tuple(v[1:])
                       for v in verts]
         else:
-            lverts, mirror = to_local(p, t0, loc, verts, offset)
+            at = verts
+            if in_sky and sky_scale < 1:
+                at = [(tuple(lv.sky[k] + (v[0][k] - lv.sky[k]) * sky_scale for k in range(3)),) + tuple(v[1:]) for v in verts]
+            lverts, mirror = to_local(p, t0, loc, at, offset)
             if mirror:                  # a mirrored actor turns the faces
                 tris = [(a, c, b) for a, b, c in tris]
                 extra = [(a, c, b) for a, b, c in extra]
@@ -423,7 +427,9 @@ def build(game, host, dump, m1, out, offset=None):
                         flags += ('bWorldGeometry',)
                     for flag in flags:
                         set_tag(p, ta, flag, 3, not in_sky)
-                    if in_sky:
+                    # (unlit, the game draws the plain picture and leaves the
+                    # corners' light out: only for a sky with one light all over)
+                    if in_sky and len({v[3] for v in verts}) == 1 and not isinstance(verts[0][3], str):
                         set_tag(p, ta, 'bUnlit', 3, True)
                     a['data'] = uc2props.write(fa, ta, ra)
                 continue
@@ -500,7 +506,7 @@ def build(game, host, dump, m1, out, offset=None):
     if os.environ.get('UC1_PAWN_LIGHTS', '1') == '1':
         pawn_lights(p, dump, m1, solid, offset)
     if os.environ.get('UC1_FOG', '1') == '1' and lv.zone:
-        zone_look(p, lv.zone)
+        zone_look(p, lv.zone, lv.sky_zone, sky_scale)
     place_names(p, dump, m1)
     # its player starts go to the UC1 map's
     acts = json.load(open(os.path.join(dump, 'level', m1, 'actors.json')))
@@ -710,24 +716,49 @@ LIGHT_EFFECTS = ('LE_None', 'LE_TorchWaver', 'LE_FireWaver', 'LE_WateryShimmer',
                  'LE_Sunlight', 'LE_QuadraticNonIncidence')
 
 
-def zone_look(p, z):
+def sky_fit(p, at, sky, chunks):
+    """How much smaller the UC1 sky must be, round its camera, to stand inside
+    the host's sky room (at is its camera): the game never draws a piece that
+    is wholly outside (DOM-SepukkuGorge had a black square overhead). Seen
+    from its one fixed spot, a smaller sky looks the same."""
+    own = [[v[0][k] - sky[k] for k in range(3)] for t, vs, _ in chunks if t.endswith('@sky') for v in vs]
+    if not own or at is None:
+        return 1.0
+    zone, scale = bsp_leaves(p, [at])[0][0], 1.0
+    for k in range(3):
+        for sign in (1, -1):
+            room = 0
+            for d in range(8, 4000, 8):
+                if bsp_leaves(p, [tuple(at[j] + (sign * d if j == k else 0) for j in range(3))])[0][0] != zone:
+                    break
+                room = d
+            far = max(sign * q[k] for q in own)
+            if far > 0:
+                scale = min(scale, 0.9 * room / far)
+    print('sky drawn at %.3f of its size' % scale)
+    return scale
+
+
+def zone_look(p, z, sky, sky_scale=1.0):
     """The host's zones take the UC1 zone's distance fog and ambient light
-    (pawns take the ambient), its sky no fog. The ambient is at least
+    (pawns take the ambient), its sky the UC1 sky room's fog. The ambient is at least
     UC1_PAWN_AMBIENT, what the stock map has: its fighters count on it. The
     map's own meshes are unlit, so only actors that move show it."""
     floor = float(os.environ.get('UC1_PAWN_AMBIENT', '0.045'))
     h, s, b = (z.get(k) or 0 for k in ('AmbientHue', 'AmbientSaturation', 'AmbientBrightness'))
-    c = z.get('DistanceFogColor') or {}
     for e in p.exports:
         cls = p.class_of(e)
         if cls not in ('ZoneInfo', 'SkyZoneInfo', 'LevelInfo'):
             continue
         f, t, r = uc2props.read(p, e['data'])
-        set_tag(p, t, 'bDistanceFog', 3, bool(z.get('bDistanceFog')) and cls != 'SkyZoneInfo')
+        q = sky if cls == 'SkyZoneInfo' else z
+        c = q.get('DistanceFogColor') or {}
+        set_tag(p, t, 'bDistanceFog', 3, bool(q.get('bDistanceFog')))
+        set_tag(p, t, 'DistanceFogColor', 10, bytes(int(c.get(k, 0)) & 255 for k in 'BGRA'), 'Color')
+        by = sky_scale if cls == 'SkyZoneInfo' else 1.0
+        set_tag(p, t, 'DistanceFogStart', 4, struct.pack('<f', (q.get('DistanceFogStart') or 0.0) * by))
+        set_tag(p, t, 'DistanceFogEnd', 4, struct.pack('<f', (q.get('DistanceFogEnd') or 0.0) * by))
         if cls != 'SkyZoneInfo':
-            set_tag(p, t, 'DistanceFogColor', 10, bytes(int(c.get(k, 0)) & 255 for k in 'BGRA'), 'Color')
-            set_tag(p, t, 'DistanceFogStart', 4, struct.pack('<f', z.get('DistanceFogStart') or 0.0))
-            set_tag(p, t, 'DistanceFogEnd', 4, struct.pack('<f', z.get('DistanceFogEnd') or 0.0))
             set_tag(p, t, 'AmbientVector', 10, struct.pack('<3f', *(max(floor, x) for x in uc1level.light_colour(h, s, b))),
                     'Vector')
             set_tag(p, t, 'AmbientBrightness', 1, bytes([int(b) & 255]))
@@ -735,7 +766,7 @@ def zone_look(p, z):
             set_tag(p, t, 'AmbientSaturation', 1, bytes([int(s) & 255]))
         e['data'] = uc2props.write(f, t, r)
     print('fog %s %s..%s, colour %s; ambient %s,%s,%s' % (z.get('bDistanceFog'), z.get(
-        'DistanceFogStart'), z.get('DistanceFogEnd'), [c.get(k) for k in 'RGB'], h, s, b))
+        'DistanceFogStart'), z.get('DistanceFogEnd'), [(z.get('DistanceFogColor') or {}).get(k) for k in 'RGB'], h, s, b))
 
 
 def place_names(p, dump, m1):
@@ -771,6 +802,10 @@ def pawn_lights(p, dump, m1, chunks, offset):
     # property
     scale = float(os.environ.get('UC1_PAWN_LIGHT', '2.0'))
     used = []
+    if len(lights) > len(host):
+        more = [uc1nav.clone(p, host[0], 'Light%d' % (6000 + k)) for k in range(len(lights) - len(host))]
+        uc1nav.add_actors(p, host[0], more)
+        host += more
     for a, i in zip(lights, host):
         e = p.exports[i - 1]
         f, t, r = uc2props.read(p, e['data'])
@@ -783,7 +818,11 @@ def pawn_lights(p, dump, m1, chunks, offset):
         set_tag(p, t, 'LightRadius', 4, struct.pack('<f', a.get('LightRadius', 64)))
         fx = a.get('LightEffect', 'LE_None')
         set_tag(p, t, 'LightEffect', 1, bytes([LIGHT_EFFECTS.index(fx) if fx in LIGHT_EFFECTS else 0]))
-        drop_tags(p, t, ('bDirectional', 'LightCone', 'bCorona'))
+        # AffectType: 0 is for static meshes (their light is baked, so the game
+        # drops these as it loads: three in four never lit a fighter), 1 for
+        # what moves, none for both
+        set_tag(p, t, 'AffectType', 1, b'\x01')
+        drop_tags(p, t, ('bDirectional', 'LightCone', 'bCorona', 'bSpecialLit'))
         e['data'] = uc2props.write(f, t, r)
         used.append(i)
     # the leaves the UC1 map stands in: its lights, starts and a spread of
