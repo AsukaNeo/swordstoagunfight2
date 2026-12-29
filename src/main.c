@@ -731,12 +731,14 @@ static void stg_portable_saves(const char *old_dir)
 }
 
 extern void xbox_LauncherRun(const char *version);
+extern void xbox_LauncherVersion(const char *version);
 extern int xbox_FramebufferWindowGpu(void);
 
 static void stg_launcher(void)
 {
     const char *v = getenv("RECOMP_LAUNCHER");
     int on = v ? strcmp(v, "0") != 0 : !getenv("RECOMP_WATCHDOG_SECS") && !getenv("RECOMP_PAD_LIVE");
+    xbox_LauncherVersion(STG_VERSION);    /* the About page, with or without the title card */
     if (!on)
         return;
     xbox_LauncherRun(STG_VERSION);

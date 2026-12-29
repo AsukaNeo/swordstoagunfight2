@@ -1,0 +1,41 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Swords to a Gunfight 2",
+  "repo": "AsukaNeo/swordstoagunfight2",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your Unreal Championship 2 disc for the original Xbox, USA/Europe release: a disc image (.iso), or its folder with default.xbe",
+      "help": "Only the USA/Europe release works.",
+      "formats": [
+        { "type": "file", "extensions": ["iso", "xiso"] },
+        { "type": "folder" }
+      ],
+      "check": { "xdvdfs": "default.xbe", "file": "default.xbe" },
+      "into": "game",
+      "contains": ["default.xbe"],
+      "extract": "xdvdfs"
+    }
+  ],
+  "start": {
+    "program": ["swordstoagunfight2.exe"],
+    "env": {
+      "RECOMP_LAUNCHER": "0",
+      "RECOMP_GAME_DIR": "{install}/game"
+    },
+    "opens": "game"
+  },
+  "saves": ["{install}/saves", "{install}/swordstoagunfight2.ini"],
+  "folders": {
+    "saves": [{ "path": "{install}/saves" }],
+    "logs": [{ "path": "{install}/logs" }]
+  },
+  "system": {
+    "windows": { "version": "10" },
+    "minimum": {
+      "os": "64-bit Windows 10 or 11",
+      "gpu": "A graphics card with Direct3D 11"
+    }
+  }
+}

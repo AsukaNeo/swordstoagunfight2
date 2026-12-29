@@ -30497,7 +30497,7 @@ index 0000000..ec52d5b
 +#endif
 +#endif
 diff --git a/src/video/fb_present.c b/src/video/fb_present.c
-index cee70c0..4fb05a4 100644
+index cee70c0..f2a9349 100644
 --- a/src/video/fb_present.c
 +++ b/src/video/fb_present.c
 @@ -7,28 +7,92 @@
@@ -31461,7 +31461,7 @@ index cee70c0..4fb05a4 100644
      }
      return DefWindowProcA(h, m, w, l);
  }
-@@ -454,141 +998,3839 @@ int xbox_FramebufferDumpBmp(const char *path)
+@@ -454,141 +998,3843 @@ int xbox_FramebufferDumpBmp(const char *path)
      return 0;
  }
  
@@ -31938,7 +31938,8 @@ index cee70c0..4fb05a4 100644
 +        else              snprintf(value, n, "Muted");
 +        break;
 +    case OV_SKIPINTRO:  snprintf(value, n, "%s", xbox_PathGetSkipIntros() ? "On" : "Off"); break;
-+    case OV_UPDATES:    snprintf(value, n, "%s", s_cfg.updates == UPD_AUTO ? "Auto"
++    case OV_UPDATES:    snprintf(value, n, "%s", update_by_launcher() ? "RecompLauncher"
++                                 : s_cfg.updates == UPD_AUTO ? "Auto"
 +                                 : s_cfg.updates == UPD_NOTIFY ? "Notify" : "Off"); break;
 +    case OV_DEADZONE: {
 +        int dz = xbox_InputGetDeadZone();
@@ -32186,6 +32187,8 @@ index cee70c0..4fb05a4 100644
 +        volume_apply();
 +        break;
 +    case OV_UPDATES:
++        if (update_by_launcher())
++            break;
 +        s_cfg.updates = (s_cfg.updates + 3 + dir) % 3;
 +        if (s_cfg.updates != UPD_OFF)
 +            update_check_start(fb_about_repo(), s_about_version);
@@ -32881,7 +32884,8 @@ index cee70c0..4fb05a4 100644
 +    case OV_PSPADS:     return "DualShock 4 and DualSense, by USB or Bluetooth. Auto ignores them while an Xbox pad (or Steam Input, DS4Windows) is connected.";
 +    case OV_VOLUME:     return "The volume of everything the game plays: music, effects and movies.";
 +    case OV_UPDATE:     return "Downloads the new version from GitHub, checks it, installs it here and restarts. Your saves and settings stay.";
-+    case OV_UPDATES:    return "Notify checks GitHub for a new version when the game starts and offers it on the title screen. Auto also installs it. Off never checks.";
++    case OV_UPDATES:    return update_by_launcher() ? "RecompLauncher keeps this game up to date."
++                             : "Notify checks GitHub for a new version when the game starts and offers it on the title screen. Auto also installs it. Off never checks.";
 +    case OV_SKIPINTRO:  return "Starts at the title screen, without the logo and intro movies. Takes effect the next time they would play.";
 +    case OV_SCREENSHOT: return "Saves the picture on screen beside the game. F12 also takes one.";
 +    case OV_SAVE:       return "Keeps these settings for next time.";
@@ -35415,7 +35419,7 @@ index cee70c0..4fb05a4 100644
          {
              /* One dump a few seconds in, so the title has had time to render
               * something rather than catching the first blank frame.
-@@ -599,45 +4841,93 @@ static DWORD WINAPI fb_thread(LPVOID unused)
+@@ -599,45 +4845,93 @@ static DWORD WINAPI fb_thread(LPVOID unused)
               * pushbuffer executor's own dump follows its draw surface. With
               * double buffering those are different buffers, and measuring
               * progress from the executor's dump reports a blank screen while
@@ -35529,7 +35533,7 @@ index cee70c0..4fb05a4 100644
      return 0;
  }
  
-@@ -645,7 +4935,7 @@ void xbox_FramebufferWindowStart(void)
+@@ -645,7 +4939,7 @@ void xbox_FramebufferWindowStart(void)
  {
      HANDLE th;
  
@@ -35538,10 +35542,17 @@ index cee70c0..4fb05a4 100644
          return;
      if (InterlockedCompareExchange(&s_fb_running, 1, 0) != 0)
          return;
-@@ -656,4 +4946,70 @@ void xbox_FramebufferWindowStart(void)
+@@ -656,4 +4950,77 @@ void xbox_FramebufferWindowStart(void)
          InterlockedExchange(&s_fb_running, 0);
  }
  
++/* The release's version for the About page, for a start without the title
++ * card (RECOMP_LAUNCHER=0, or a copy the game relaunched). */
++void xbox_LauncherVersion(const char *version)
++{
++    snprintf(s_about_version, sizeof s_about_version, "%s", version ? version : "");
++}
++
 +/* The launcher: open the window on a title card -- the project's wordmark
 + * (RECOMP_TITLE_CARD), Play, Settings and Exit to Windows, the version and
 + * the author's mark (RECOMP_TITLE_MARK) -- and return once Play is chosen.
@@ -35556,7 +35567,7 @@ index cee70c0..4fb05a4 100644
 +        return;
 +    snprintf(s_launcher_version, sizeof s_launcher_version, "%s  \xB7  %s",
 +             fb_about_name(s_cfg.title), version ? version : "");
-+    snprintf(s_about_version, sizeof s_about_version, "%s", version ? version : "");
++    xbox_LauncherVersion(version);
 +    s_launcher_play = CreateEventA(NULL, TRUE, FALSE, NULL);
 +    if (!s_launcher_play)
 +        return;
@@ -35610,14 +35621,15 @@ index cee70c0..4fb05a4 100644
 +
  #endif /* _WIN32: POSIX hosts get the SDL2 window in fb_present_sdl.c */
 diff --git a/src/video/fb_present_sdl.c b/src/video/fb_present_sdl.c
-index b9b8c3e..97c9da0 100644
+index b9b8c3e..d4aed16 100644
 --- a/src/video/fb_present_sdl.c
 +++ b/src/video/fb_present_sdl.c
-@@ -101,6 +101,11 @@ void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
+@@ -101,6 +101,12 @@ void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
  /* The window is opened by xbox_HostWindowMain, on the main thread. */
  void xbox_FramebufferWindowStart(void) {}
  
 +/* ponytail: no launcher in the SDL window yet; the title starts at once. */
++void xbox_LauncherVersion(const char *version) { (void)version; }
 +void xbox_LauncherRun(const char *version) { (void)version; }
 +int  xbox_FramebufferWindowGpu(void) { return 0; }
 +uint32_t xbox_FramebufferWindowLastFrameMs(void) { return 0; }
@@ -59939,10 +59951,10 @@ index 0000000..b0ca794
 +../post_hlsl.inc is made from SMAA.hlsl by ../make_post_inc.py.
 diff --git a/src/video/update_check.c b/src/video/update_check.c
 new file mode 100644
-index 0000000..9f551d1
+index 0000000..a681271
 --- /dev/null
 +++ b/src/video/update_check.c
-@@ -0,0 +1,453 @@
+@@ -0,0 +1,459 @@
 +/* update_check.c - see update_check.h.
 + *
 + * The check is one HTTPS GET of api.github.com/repos/AsukaNeo/<repo>/
@@ -60156,11 +60168,17 @@ index 0000000..9f551d1
 +    return 0;
 +}
 +
++int update_by_launcher(void)
++{
++    const char *v = getenv("RECOMPLAUNCHER");
++    return v && !strcmp(v, "1");
++}
++
 +void update_check_start(const char *repo, const char *version)
 +{
 +    static LONG started;
 +    HANDLE h;
-+    if (!repo || !version || !is_release(version) || InterlockedExchange(&started, 1))
++    if (update_by_launcher() || !repo || !version || !is_release(version) || InterlockedExchange(&started, 1))
 +        return;
 +    snprintf(s_repo, sizeof s_repo, "%s", repo);
 +    snprintf(s_version, sizeof s_version, "%s", version);
@@ -60398,10 +60416,10 @@ index 0000000..9f551d1
 +}
 diff --git a/src/video/update_check.h b/src/video/update_check.h
 new file mode 100644
-index 0000000..f73ef52
+index 0000000..c433338
 --- /dev/null
 +++ b/src/video/update_check.h
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,46 @@
 +/* update_check.h - asks GitHub, once per start, whether this port has a newer
 + * release, and on request (or by itself, in Auto mode) downloads, checks and
 + * installs it beside the exe, so the launcher can restart into it.
@@ -60421,12 +60439,16 @@ index 0000000..f73ef52
 +
 +enum { UPDATE_IDLE, UPDATE_DOWNLOADING, UPDATE_INSTALLING, UPDATE_DONE, UPDATE_FAILED };
 +
++/* 1 when RecompLauncher started the game (it sets RECOMPLAUNCHER=1): it
++ * installs and updates the release itself, so nothing here may. */
++int update_by_launcher(void);
 +/* Deletes what the last update left (update\ and the renamed *.old files).
 + * Call once at start, before anything else is opened from the exe's folder. */
 +void update_cleanup(void);
 +/* Starts the check in the background for github.com/AsukaNeo/<repo>, if
 + * version is a release number ("1.2.0", "0.9.1-beta"): a developer build
-+ * ("dev", or "-dirty") never checks. Returns at once. */
++ * ("dev", or "-dirty") never checks, nor does a copy RecompLauncher started.
++ * Returns at once. */
 +void update_check_start(const char *repo, const char *version);
 +/* The newer release's version ("1.3.0") once the check has found one, or NULL
 + * (none, not finished, failed, or not started). */
@@ -60445,16 +60467,19 @@ index 0000000..f73ef52
 +
 +#endif
 diff --git a/src/video/video_player.h b/src/video/video_player.h
-index a5b912c..303da19 100644
+index a5b912c..fe3495b 100644
 --- a/src/video/video_player.h
 +++ b/src/video/video_player.h
-@@ -59,6 +59,11 @@ int  video_dump_frame_bmp(const char *path);
+@@ -59,6 +59,14 @@ int  video_dump_frame_bmp(const char *path);
  /* Show the guest framebuffer in its own window (RECOMP_FB_WINDOW). Whatever
   * the title renders into guest RAM appears there; nothing else scans it out. */
  void xbox_FramebufferWindowStart(void);
 +/* Open the window on a launcher (title card, Play / Settings / Exit to
 + * Windows) and return when Play is chosen. Exit ends the process. */
 +void xbox_LauncherRun(const char *version);
++/* The version for the About page. xbox_LauncherRun sets it too; call this for
++ * a start that skips the title card. */
++void xbox_LauncherVersion(const char *version);
 +/* The renderer the settings (and the launcher) chose: 1 for the GPU back end. */
 +int  xbox_FramebufferWindowGpu(void);
  void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch);

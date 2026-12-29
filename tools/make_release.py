@@ -59,6 +59,8 @@ def allow_list(game_exe):
     return {
         "swordstoagunfight2.exe": game_exe,
         "README.txt": None,                     # generated
+        # How RecompLauncher sets the game up; the game itself never reads it.
+        "recomplauncher.json": os.path.join(ROOT, "recomplauncher.json"),
         **runtime_dlls(),
         # No vulkan.pipelist: its vertex shaders are translated from the game's own
         # vertex programs. Each player's PC builds its own in shadercache.
@@ -109,7 +111,7 @@ def verify(zip_path, names, exes, xbes):
         problems.append("zip contents differ from the allow-list: %s" %
                         sorted(set(rel) ^ set(names)))
     for n in rel:
-        if n.lower().endswith(FORBIDDEN_EXT):
+        if n.lower().endswith(FORBIDDEN_EXT) and n != "recomplauncher.json":
             problems.append("forbidden file type in zip: " + n)
     if not xbes:
         problems.append("no --xbe given: the exes were not checked for game code")
