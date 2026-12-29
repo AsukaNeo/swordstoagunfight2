@@ -522,12 +522,22 @@ def build(game, host, dump, m1, out, offset=None):
         free.remove(a)
         starts.append(a)
         print('extra player start at %s' % a['name'])
+    # UC2's characters are wider than UC1's: on a start with things close by
+    # (BR-Adrift, tubes 40 units off) one hung stuck until the game killed it.
+    # Those go first, when there are enough others.
+    room = {a['name']: elbow_room(solid, at(a)) for a in starts}
     ctf = m1.startswith('CTF-')
+    need = want // 2 if ctf else want
+    team_of = start_teams(dump) if ctf else {}
+    for a in sorted(starts, key=lambda a: room[a['name']]):
+        if room[a['name']] < 60 and sum(team_of.get(b['name'], 0) == team_of.get(a['name'], 0) for b in starts) > need:
+            print('player start %s left out: %d units of room' % (a['name'], room[a['name']]))
+            starts.remove(a)
     if ctf:
         # each team's own starts, half of the host's for each
-        team_of, teams = start_teams(dump), []
+        teams = []
         for team in (0, 1):
-            rest = [a for a in acts if a['cls'] == 'PlayerStart' and team_of.get(a['name'], 0) == team]
+            rest = [a for a in starts if a['cls'] == 'PlayerStart' and team_of.get(a['name'], 0) == team]
             mine, rest = rest[:1], rest[1:]
             while rest and len(mine) < want // 2:
                 a = max(rest, key=lambda a: min(math.dist(at(a), at(s)) for s in mine))
@@ -760,6 +770,12 @@ def zone_look(p, z, sky, sky_scale=1.0):
     UC1_PAWN_AMBIENT, what the stock map has: its fighters count on it. The
     map's own meshes are unlit, so only actors that move show it."""
     floor = float(os.environ.get('UC1_PAWN_AMBIENT', '0.045'))
+    near, far = z.get('DistanceFogStart') or 0.0, z.get('DistanceFogEnd') or 0.0
+    if z.get('bDistanceFog') and near < -2000:
+        # A haze that is half there at arm's length, which UC1 keeps out of
+        # its rooms by their own zones (BR-EyeOFJahan): the same at 8000
+        # units, thin close by.
+        z = dict(z, DistanceFogStart=-2000.0, DistanceFogEnd=10000.0 * (far - near) / (8000.0 - near) - 2000.0)
     h, s, b = (z.get(k) or 0 for k in ('AmbientHue', 'AmbientSaturation', 'AmbientBrightness'))
     for e in p.exports:
         cls = p.class_of(e)
@@ -1144,6 +1160,31 @@ def lava_steps(patches, tris, rise):
     return out
 
 
+def elbow_room(chunks, at):
+    """How near anything solid comes to a character standing at a player
+    start, from the knees to the head, up to 100 units."""
+    import numpy as np
+    best = 100.0
+    for _, verts, tris in chunks:
+        if not tris:
+            continue
+        P = np.array([v[0] for v in verts], np.float32) - np.array(at, np.float32)
+        T = P[np.array(tris)]
+        T = T[(T.min(1) < 100).all(1) & (T.max(1) > -100).all(1)]
+        # points all over each near triangle, 8 units apart or closer
+        for t in T:
+            n = int(max(np.linalg.norm(t[1] - t[0]), np.linalg.norm(t[2] - t[0]), np.linalg.norm(t[2] - t[1])) / 8) + 1
+            n = min(n, 100)
+            i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1))
+            k = i + j <= n
+            u, v = i[k][:, None] / n, j[k][:, None] / n
+            q = t[0] + u * (t[1] - t[0]) + v * (t[2] - t[0])
+            q = q[(q[:, 2] > -15) & (q[:, 2] < 60)]
+            if len(q):
+                best = min(best, float(np.hypot(q[:, 0], q[:, 1]).min()))
+    return best
+
+
 def kill_box(dump, m1, chunks, offset):
     """UC1's KillZ, which UC2 ignores, as a box under the whole level (only
     where the map uses it: the default, KILLZ_None, is for falls out of it)."""
@@ -1168,7 +1209,8 @@ def lava_volumes(p, chunks, offset, kill=None):
     them to 20 units above (UC1_LAVA_ABOVE)."""
     boxes, lava = [], []
     for tex, verts, tris in chunks:
-        if not any(k in tex.split('.')[-1] for k in LAVA):
+        if not any(k in tex.split('.')[-1] for k in LAVA) or 'Cactus' in tex:
+            # (CTF-Lavagiant2's LavaCactus is a tree)
             continue
         for tri in tris:
             ps = [[verts[i][0][k] + offset[k] for k in range(3)] for i in tri]

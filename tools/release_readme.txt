@@ -57,3 +57,5 @@ LEGAL
   into it are LGPL-2.1 (from xemu); their source is available at
   https://github.com/sp00nznet/xboxrecomp and this project's patch at
   https://github.com/AsukaNeo/swordstoagunfight2.
+  msvcp140.dll, vcruntime140.dll and vcruntime140_1.dll are Microsoft's Visual
+  C++ runtime, included unmodified.

@@ -63,11 +63,13 @@ class Level:
         # black. 256 adds 3,000 to 10,000 triangles a map, at no cost seen.
         self.edge = float(os.environ.get('UC1_EDGE', '256')) or float('inf')
         self.missing = {}
+        self.sheens = {}
         self.clear = {}            # textures drawn with their alpha: 'mask' or 'alpha'
         self.clear_textures()
         self.walls = []            # triangles that block but do not draw
         self.shell = []            # those of them that cast shadows
         self.zones()
+        self.field = self.playfield()
 
     def clear_textures(self):
         """Textures whose own flags make them see-through on meshes (UC1
@@ -90,6 +92,28 @@ class Level:
             im.save(path)
             self.texs[name] = dict(self.texs[tex], png=path, dds=None, format='DXT5')
         return name
+
+    def baked(self, tex, what, make):
+        """A picture made from tex's (make: RGBA in, picture out), as an
+        entry of its own named tex~what (no @: it can still go on a sheet)."""
+        name = '%s~%s' % (tex, what)
+        if name not in self.texs:
+            from PIL import Image
+            import tempfile
+            path = os.path.join(tempfile.mkdtemp(prefix='uc1bake'), 'baked.png')
+            im = make(Image.open(os.path.join(self.out, self.texs[tex]['png'])).convert('RGBA'))
+            im.save(path)
+            self.texs[name] = dict(self.texs[tex], png=path, dds=None, format='DXT5', w=im.size[0], h=im.size[1])
+        return name
+
+    def playfield(self):
+        """The box round every place a player starts or walks, or None."""
+        path = os.path.join(self.out, 'level', self.m, 'actors.json')
+        if not os.path.exists(path):
+            return None
+        at = [a['Location'] for a in json.load(open(path)) if a.get('Location')
+              and a['cls'] in ('PlayerStart', 'PathNode', 'InventorySpot', 'JumpPad')]
+        return [(min(l[k] for l in at), max(l[k] for l in at)) for k in 'XYZ'] if at else None
 
     def zones(self):
         """The map's zones: their ambient light, the fog of the one most of
@@ -135,9 +159,135 @@ class Level:
             if not m:
                 return None
             pr = m['props']
+            if m.get('cls') == 'Shader' and self.masks_itself(pr.get('Diffuse') or pr.get('SelfIllumination')):
+                mat = pr.get('Diffuse') or pr.get('SelfIllumination')
+                continue
+            if self.masks_itself(mat):
+                mat = pr['Material2']
+                continue
             # WetTexture (procedural liquid): its source picture
             mat = m.get('base_texture') or pr.get('Material') or pr.get('SourceTexture')
         return None
+
+    def masks_itself(self, mat):
+        """Is this a Combiner whose second picture, a still one, says by its
+        own alpha where the first shows (a wall whose lamps pulse, CTF-Orbital2;
+        energy behind bars, CTF-Geothermal)? The second is then the picture."""
+        m = self.mats.get(mat) or {}
+        pr = m.get('props', {})
+        b = pr.get('Material2')
+        return m.get('cls') == 'Combiner' and b and b == pr.get('Mask') and b in self.texs \
+            and bool(self.texs[b].get('png')) \
+            and pr.get('CombineOperation') in ('CO_AlphaBlend_With_Mask', 'CO_Add_With_Mask_Modulation')
+
+    def paired(self, mat, tex):
+        """The picture a Combiner puts with tex, for baking the two into one:
+        ('under', picture, scale), it shows where tex's alpha is low; ('plus',
+        ...) added; ('tint', colour) tex times one flat colour; or None."""
+        seen = set()
+        while mat in self.mats and mat not in seen and self.mats[mat].get('cls') != 'Combiner':
+            seen.add(mat)
+            pr = self.mats[mat]['props']
+            mat = pr.get('Material') or pr.get('Diffuse') or pr.get('SelfIllumination')
+        if self.mats.get(mat, {}).get('cls') != 'Combiner' or not self.texs[tex].get('png'):
+            return None
+        pr = self.mats[mat]['props']
+        one, two, op = pr.get('Material1'), pr.get('Material2'), pr.get('CombineOperation')
+        if self.masks_itself(mat):
+            pic = self.texture(one) if op == 'CO_AlphaBlend_With_Mask' else None
+            if not pic or not self.texs[pic].get('png'):
+                return None
+            k = self.mats.get(one, {})
+            k = k.get('props', {}) if k.get('cls') == 'TexScaler' else {}
+            return 'under', pic, (1 / (k.get('UScale') or 1.0), 1 / (k.get('VScale') or 1.0))
+        if not self.texs.get(two, {}).get('png') or self.texture(one) != tex:
+            return None
+        if op == 'CO_Add' and one == tex:
+            return 'plus', two, (1.0, 1.0)
+        if op == 'CO_Multiply':
+            from PIL import Image
+            c = Image.open(os.path.join(self.out, self.texs[two]['png'])).convert('RGB').getextrema()
+            if all(hi - lo < 4 for lo, hi in c):
+                times = 4 if pr.get('Modulate4X') else 2 if pr.get('Modulate2X') else 1
+                return 'tint', tuple(hi * times / 255 for _, hi in c)
+        return None
+
+    def bake_pair(self, im, pair):
+        """im (RGBA) with what paired() found put to it."""
+        from PIL import Image
+        import numpy as np
+        if pair[0] == 'tint':
+            return Image.merge('RGB', [c.point([min(255, int(i * k + 0.5)) for i in range(256)])
+                                       for c, k in zip(im.convert('RGB').split(), pair[1])])
+        _, pic, (su, sv) = pair
+        b = Image.open(os.path.join(self.out, self.texs[pic]['png'])).convert('RGB')
+        im = im.resize((max(im.size[0], b.size[0]), max(im.size[1], b.size[1])), Image.BILINEAR)
+        a, b = np.asarray(im, np.float32), np.asarray(b, np.float32)
+        v, u = np.mgrid[0:a.shape[0], 0:a.shape[1]]
+        u, v = (u + 0.5) / a.shape[1] * su, (v + 0.5) / a.shape[0] * sv
+        b = b[(v % 1 * b.shape[0]).astype(int), (u % 1 * b.shape[1]).astype(int)]
+        w = a[..., 3:] / 255
+        c = a[..., :3] * w + b * (1 - w) if pair[0] == 'under' else a[..., :3] + b
+        if pair[0] == 'under' and 'Lava' in pic:
+            c = np.dstack([c, 255 - a[..., 3]])     # it glows where it shows ('lit')
+        return Image.fromarray(np.clip(c + 0.5, 0, 255).astype(np.uint8))
+
+    def sheen(self, mat, tex):
+        """The light that stands for a Shader's Specular, a cube the surface
+        reflects by its SpecularityMask's alpha: the corners' light doubled,
+        times the picture, adds what cube times mask does on average. (1.5:
+        on CTF-Orbital2's dark walls UC1 shows 1.6 times that, 112 points.)"""
+        pr = self.mats.get(mat, {}).get('props', {})
+        env = pr.get('Specular')
+        if env in SHEEN or not env:
+            return SHEEN.get(env, 0)
+        mask = self.texture(pr.get('SpecularityMask'))
+        if not mask or not self.texs[tex].get('png'):
+            return 0
+        if (env, mask, tex) not in self.sheens:
+            from PIL import Image, ImageStat
+            cube = self.texs.get(self.mats.get(env, {}).get('props', {}).get('Material') or env, {})
+            mean = lambda f: sum(ImageStat.Stat(Image.open(os.path.join(self.out, f)).convert('RGB')).mean) / 765
+            faces = cube.get('faces') or [f for f in [cube.get('png')] if f]
+            shine = sum(map(mean, faces)) / len(faces) if faces else 0
+            self.sheens[env, mask, tex] = min(0.1, 1.5 * shine * self.alpha_mean(mask) / 2 / max(
+                0.02, mean(self.texs[tex]['png'])))
+        return self.sheens[env, mask, tex]
+
+    def pulse(self, mat):
+        """(a still picture, a moving one) whose product a Shader adds as its
+        Specular, unmasked: the light that runs in the cracks of DOM-Deserted's
+        and DM-Osiris2's walls. None for others."""
+        pr = self.mats.get(mat, {}).get('props', {})
+        c = self.mats.get(pr.get('Specular'), {})
+        if c.get('cls') != 'Combiner' or pr.get('SpecularityMask') \
+                or c['props'].get('CombineOperation') != 'CO_Multiply':
+            return None
+        two = [self.texture(c['props'].get(k)) for k in ('Material1', 'Material2')]
+        return two if all(t and self.texs[t].get('png') for t in two) else None
+
+    def pulsed(self, im, two):
+        """im with that light standing still in it: where its alpha is, it
+        shows at full brightness ('lit')."""
+        from PIL import Image
+        import numpy as np
+        a, b = (Image.open(os.path.join(self.out, self.texs[t]['png'])).convert('RGB') for t in two)
+        size = tuple(max(i.size[k] for i in (im, a, b)) for k in (0, 1))
+        im, a, b = (np.asarray(i.convert('RGB').resize(size, Image.BILINEAR), np.float32) for i in (im, a, b))
+        glow = a * b / 255
+        w = np.minimum(1, glow.max(2, keepdims=True) / 128)
+        rgb = im * (1 - w) + np.minimum(255, im * 0.25 + glow) * w
+        return Image.fromarray(np.dstack([rgb, w * 255]).clip(0, 255).astype(np.uint8), 'RGBA')
+
+    def faded(self, mat, tex):
+        """How much of a solid picture shows through its Shader's Opacity,
+        another picture (a monitor's static over its sign), or None."""
+        while self.mats.get(mat, {}).get('cls') == 'FinalBlend':
+            mat = self.mats[mat]['props'].get('Material')
+        o = self.texture(self.mats.get(mat, {}).get('props', {}).get('Opacity'))
+        if not o or o == tex or not self.texs[tex].get('png') or self.alpha_mean(tex) < 0.99:
+            return None
+        return self.alpha_mean(o)
 
     def look(self, mat):
         """How a material blends: (None, 'alpha', 'add' or 'mod', two-sided, lit by
@@ -231,6 +381,14 @@ class Level:
         """The modifiers that move a material's texture (TexPanner,
         TexOscillator, a TexRotator that turns), outermost first: [(class,
         its settings)], along the way texture() takes to the picture."""
+        pr = self.mats.get(mat, {}).get('props', {})
+        o = pr.get('Opacity')
+        if self.mats.get(mat, {}).get('cls') == 'Shader' and o and o != pr.get('Diffuse') \
+                and self.texture(o) == self.texture(mat):
+            # one picture twice: its shape moves as Opacity does, and shape
+            # is what shows (BR-EyeOFJahan's sandstorm, a still wall of
+            # moving sand: moved whole, its foot came in over its top)
+            mat = o
         out, seen = [], set()
         while mat in self.mats and mat not in seen and len(out) < 2:
             seen.add(mat)
@@ -246,7 +404,9 @@ class Level:
                     'VOscillationAmplitude') if pr.get(k) is not None)))
             if cls == 'WetTexture':
                 out.append((cls, ()))
-            mat = pr.get('Material') or pr.get('Diffuse') or pr.get('Material1')
+            if self.masks_itself(mat):
+                break                   # (the still picture is the one drawn)
+            mat = pr.get('Material') or pr.get('Diffuse') or pr.get('Material1') or pr.get('SelfIllumination')
         return tuple(out)
 
     def wet_frames(self, tex, n, cache):
@@ -340,11 +500,29 @@ class Level:
         elif tex and os.environ.get('UC1_BLEND', '1') == '1':
             blend, two, glow = self.look(mat)
             two = two or both
+            pair = None if sky else self.paired(mat, tex)
+            fade = self.faded(mat, tex) if blend == 'alpha' and not sky else None
+            if pair:
+                tex = self.baked(tex, '_'.join(str(x) for x in pair[:2]).replace(' ', ''),
+                                 lambda im: self.bake_pair(im, pair))
+                if pair[0] == 'under' and 'Lava' in pair[1] and not blend:
+                    blend = 'lit'       # (CTF-Lavagiant2's sea of it)
+            elif fade is not None:
+                def fader(im):
+                    im.putalpha(im.getchannel('A').point(lambda a: int(a * fade + 0.5)))
+                    return im
+                tex = self.baked(tex, 'fade%d' % (fade * 100), fader)
+            pulse = None if sky or blend or pair else self.pulse(mat)
+            if pulse:
+                tex = self.baked(tex, 'pulse_' + pulse[1], lambda im: self.pulsed(im, pulse))
+                blend = 'lit'
             if sky and not blend and mat in self.sheets and self.alpha_mean(tex) < 0.99:
                 blend = 'alpha'
             if not blend and not sky and self.clear.get(tex) and tris and self.texs[tex].get('png') \
                     and (both and mat == tex or not (len(tris[0][0]) > 3 and isinstance(tris[0][0][3], str))) \
-                    and self.alpha_mean(tex) < 0.99:
+                    and self.alpha_mean(tex) < 0.99 \
+                    and not (self.clear[tex] == 'alpha' and self.lit_by_alpha(mat, tex)):
+                # (a Shader's glow mask is no hole: CTF-Lavagiant2's LavaCactus)
                 if self.clear[tex] == 'mask':
                     self.texs.setdefault(tex + '@alpha', dict(self.texs[self.masked(tex)], blend='alpha', two=two))
                 blend = 'alpha'
@@ -359,7 +537,7 @@ class Level:
                 # solid and two-sided: back faces of its own, not in collision
                 tris = list(tris) + [tuple(tuple(v[:3]) + (v[3] if len(v) > 3 else None, True) for v in (t[0], t[2], t[1]))
                                      for t in tris]
-            sheen = SHEEN.get(self.mats.get(mat, {}).get('props', {}).get('Specular'))
+            sheen = self.sheen(mat, tex)
             if sheen:
                 tris = [tuple(tuple(v[:3]) + (tuple(x + sheen for x in v[3]),) + tuple(v[4:]) if len(v) > 3
                               and isinstance(v[3], tuple) else v for v in t) for t in tris]
@@ -368,6 +546,10 @@ class Level:
                 # vertex light)
                 g = 0.5 / float(os.environ.get('UC1_BAKED_SCALE', '1.0'))
                 tris = [tuple(tuple(v[:3]) + ((g, g, g),) + tuple(v[4:]) for v in t) for t in tris]
+            else:
+                g = 0.5 / float(os.environ.get('UC1_BAKED_SCALE', '1.0'))
+                tris = [tuple(tuple(v[:3]) + ((g, g, g),) + tuple(v[4:]) if len(v) > 3 and v[3] == 'full' else v
+                              for v in t) for t in tris]
             if blend and not self.texs[tex].get('blend'):
                 name = '%s@%s%s' % (tex, blend, '2' if two else '')
                 self.texs.setdefault(name, dict(self.texs[tex], blend=blend, two=two))
@@ -736,7 +918,7 @@ class Level:
         self.sheets = {s['material'] for s in surfs} - {
             s['material'] for s in surfs if not s.get('poly_flags', 0) & 0x8}
         hide = {}
-        gone, twice, open_ = {}, {}, {}
+        gone, twice, open_, bright = {}, {}, {}, {}
         for k, g in enumerate(model.get('polys', [])):
             if 0 <= g['surf'] < len(surfs) and surfs[g['surf']].get('poly_flags', 0) & 0x4000001:
                 for q in g['points']:
@@ -749,6 +931,10 @@ class Level:
             if 0 <= g['surf'] < len(surfs) and surfs[g['surf']].get('poly_flags', 0) & 0x80:
                 for q in g['points']:
                     open_.setdefault((surfs[g['surf']]['material'], at(q)), set()).add(k)
+            elif 0 <= g['surf'] < len(surfs) and surfs[g['surf']].get('poly_flags', 0) & 0x400000:
+                # PF_Unlit: always at full brightness (CTF-Chrome's tubes)
+                for q in g['points']:
+                    bright.setdefault((surfs[g['surf']]['material'], at(q)), set()).add(k)
         # PF_SpecialLit (0x100000): these take only the lights with bSpecialLit
         self.special = [g['points'] for g in model.get('polys', []) if 0 <= g['surf'] < len(surfs)
                         and surfs[g['surf']].get('poly_flags', 0) & 0x100000]
@@ -798,19 +984,23 @@ class Level:
                 if up and mat in lit_sky:
                     out = []
                     for t in up:
-                        subdivide(t, self.edge, out)
+                        subdivide(t, self.edge, out, self.field)
                     self.add(mat, [tuple(tuple(v[:3]) + ('bsp',) for v in t) for t in out], 'lit')
                 else:
                     self.add(mat, up, True)
                 tris = [t for t in tris if not all(at(v[0]) in sky for v in t)]
             sheet = lambda t: bool(set.intersection(*(twice.get((mat, at(v[0])), set()) for v in t)))
+            unlit = lambda t: bool(set.intersection(*(bright.get((mat, at(v[0])), set()) for v in t)))
             for both in (False, True):
-                out = []
+                out, full = [], []
                 for t in tris:
                     if sheet(t) == both:
-                        subdivide(t, self.edge, out)
-                if out:
-                    self.add(mat, [tuple(tuple(v[:3]) + ('bsp',) for v in t) for t in out], both=both)
+                        if unlit(t):
+                            full.append(t)          # (no light to land on it)
+                        else:
+                            subdivide(t, self.edge, out, self.field)
+                self.add(mat, [tuple(tuple(v[:3]) + (how,) for v in t)
+                               for ts, how in ((out, 'bsp'), (full, 'full')) for t in ts], both=both)
 
     def actors(self):
         acts = json.load(open(os.path.join(self.out, 'level', self.m, 'actors.json')))
@@ -1356,14 +1546,28 @@ def bake_light(lv, verts, scale=1.0):
     return out.tobytes()
 
 
-def subdivide(t, edge, out):
-    """Halve a triangle's longest edge until none is longer than edge."""
+OUTSKIRTS = 2500        # past this from where players walk, pieces may grow
+
+
+def subdivide(t, edge, out, field=None):
+    """Halve a triangle's edges until none is longer than edge, or, far from
+    field (the box players walk in), than half the way there: the
+    desert round DOM-Deserted took 414000 triangles. An edge is judged by
+    itself alone, so neighbours split alike and no crack opens."""
+    def over(a, b):
+        most = edge
+        if field:
+            d = math.dist([(p + q) / 2 for p, q in zip(a[0], b[0])],
+                          [min(max((p + q) / 2, lo), hi) for p, q, (lo, hi) in zip(a[0], b[0], field)])
+            most = max(edge, (d - OUTSKIRTS) / 2)
+        n = math.dist(a[0], b[0])
+        return n if n > most else 0     # (the longest first: slivers otherwise)
     stack = [t]
     while stack:
         t = stack.pop()
-        ls = [math.dist(t[i][0], t[(i + 1) % 3][0]) for i in range(3)]
+        ls = [over(t[i], t[(i + 1) % 3]) for i in range(3)]
         i = max(range(3), key=ls.__getitem__)
-        if ls[i] <= edge:
+        if not ls[i]:
             out.append(t)
             continue
         a, b, c = t[i], t[(i + 1) % 3], t[(i + 2) % 3]

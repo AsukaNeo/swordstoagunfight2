@@ -582,13 +582,14 @@ index e54497f..289d8f1 100644
          qemu_cond_signal(&g_state->cond);
          qemu_mutex_unlock(&g_state->lock);
 diff --git a/src/apu/apu_dsp.c b/src/apu/apu_dsp.c
-index bd36f2a..2c99433 100644
+index bd36f2a..1414036 100644
 --- a/src/apu/apu_dsp.c
 +++ b/src/apu/apu_dsp.c
-@@ -24,9 +24,11 @@
+@@ -24,9 +24,12 @@
  
  #include "apu_state.h"
  #include "fpconv.h"
++#include "apu_limit.h"
 +#include "apu_reverb.h"
  
  #include <stdlib.h>
@@ -597,7 +598,7 @@ index bd36f2a..2c99433 100644
  
  /* ── DSP command doorbell acknowledgement ────────────────────────────────
   *
-@@ -61,6 +63,8 @@
+@@ -61,6 +64,8 @@
   * in the GP/EP; this exists so audio init stops blocking everything behind it.
   */
  #define APU_DSP_ACK_MAX 8
@@ -606,7 +607,7 @@ index bd36f2a..2c99433 100644
  #define GP_DOORBELL_OFFSET 0x810u
  static uint32_t s_dsp_ack[APU_DSP_ACK_MAX];
  static int s_dsp_ack_count = -1;
-@@ -99,21 +103,81 @@ static void dsp_ack_init(void)
+@@ -99,21 +104,81 @@ static void dsp_ack_init(void)
                  s_dsp_ack_count, s_dsp_ack[0]);
  }
  
@@ -697,7 +698,7 @@ index bd36f2a..2c99433 100644
  /* GPRST (GP region + 0xFFFC): the GP runs only with both reset bits set, as
   * in xemu's gp_write. Nothing else models the GP, so this is kept for the
   * =auto ack alone. Before the first write the GP counts as running: a title
-@@ -155,6 +219,17 @@ static uint32_t *dsp_ack_auto_slot(MCPXAPUState *d)
+@@ -155,6 +220,17 @@ static uint32_t *dsp_ack_auto_slot(MCPXAPUState *d)
      return (uint32_t *)(mcpx_apu_phys(page) + GP_DOORBELL_OFFSET);
  }
  
@@ -715,7 +716,7 @@ index bd36f2a..2c99433 100644
  void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
  {
      int i;
-@@ -163,13 +238,23 @@ void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
+@@ -163,13 +239,23 @@ void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
          dsp_ack_init();
      if (!d->ram_ptr)
          return;
@@ -741,7 +742,7 @@ index bd36f2a..2c99433 100644
              *slot = 0;
          }
      }
-@@ -199,6 +284,8 @@ void mcpx_apu_dsp_init(MCPXAPUState *d)
+@@ -199,6 +285,8 @@ void mcpx_apu_dsp_init(MCPXAPUState *d)
      /* Allocate minimal DSP state for GP and EP.
       * We need these to exist so reset doesn't crash,
       * but they won't actually run DSP programs. */
@@ -750,7 +751,7 @@ index bd36f2a..2c99433 100644
      d->gp.dsp = (DSPState *)calloc(1, sizeof(DSPState));
      d->ep.dsp = (DSPState *)calloc(1, sizeof(DSPState));
  
-@@ -216,6 +303,8 @@ void mcpx_apu_dsp_init(MCPXAPUState *d)
+@@ -216,6 +304,8 @@ void mcpx_apu_dsp_init(MCPXAPUState *d)
   * Safe to call twice. */
  void mcpx_apu_dsp_finalize(MCPXAPUState *d)
  {
@@ -759,7 +760,7 @@ index bd36f2a..2c99433 100644
      free(d->gp.dsp);
      free(d->ep.dsp);
      d->gp.dsp = NULL;
-@@ -229,9 +318,105 @@ void mcpx_apu_update_dsp_preference(MCPXAPUState *d)
+@@ -229,9 +319,105 @@ void mcpx_apu_update_dsp_preference(MCPXAPUState *d)
      (void)d;
  }
  
@@ -865,7 +866,16 @@ index bd36f2a..2c99433 100644
      /* Bypass DSP: take mixbin 0 (front-left) and mixbin 1 (front-right)
       * and write them directly to the monitor frame buffer as the final
       * EP output.
-@@ -273,12 +458,20 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
+@@ -249,6 +435,8 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
+     int off = (d->ep_frame_div % 8) * NUM_SAMPLES_PER_FRAME;
+ 
+     if (d->monitor.point != MCPX_APU_DEBUG_MON_VP) {
++        static float limit_cut;
++        float mix[2][NUM_SAMPLES_PER_FRAME];
+         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+             /* Bins 2..31 used to be computed and then dropped on the floor.
+              * On hardware the GP and EP mix the submixes down; here they are
+@@ -273,12 +461,20 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
               * Gating the HRTF submix override was tried first and did not fix
               * it, so the defect is the width of this mixdown and nothing else.
               *
@@ -891,6 +901,67 @@ index bd36f2a..2c99433 100644
                  left = 0.0f;
                  right = 0.0f;
                  for (int b = 0; b < NUM_MIXBINS; ++b) {
+@@ -289,6 +485,12 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
+                 left = mixbins[0][i];
+                 right = mixbins[1][i];
+             }
++            mix[0][i] = left;
++            mix[1][i] = right;
++        }
++        apu_limit(&mix[0][0], 2, NUM_SAMPLES_PER_FRAME, &limit_cut);
++        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
++            float left = mix[0][i], right = mix[1][i];
+             /* Clamp to [-1, 1] range */
+             if (left > 1.0f) left = 1.0f;
+             if (left < -1.0f) left = -1.0f;
+diff --git a/src/apu/apu_limit.h b/src/apu/apu_limit.h
+new file mode 100644
+index 0000000..faa6b01
+--- /dev/null
++++ b/src/apu/apu_limit.h
+@@ -0,0 +1,42 @@
++/* A limiter for the finished stereo mix [li1]. From MattSG/xboxrecomp 65ade009
++ * (MIT), used there on the mix bins before the DSP; here just before the mix
++ * is cut to 16 bits.
++ *
++ * The mix goes to 24 (or 16) bits, and what is past full scale is cut off there: with a few loud engines around the
++ * listener the sum came to twice full scale, one sample in six was cut, and the mix crackled. All channels are turned
++ * down together just before, by as much as the loudest needs, at once; the level comes back over a fifth of a second.
++ * A mix that fits passes untouched, bit for bit. RECOMP_APU_LIMIT=0 leaves the cutting. */
++#ifndef APU_LIMIT_H
++#define APU_LIMIT_H
++#include <math.h>
++#include <stdlib.h>
++
++#define APU_LIMIT_PEAK    0.97f
++#define APU_LIMIT_ATTACK  8           /* samples to get down in: a step would click */
++#define APU_LIMIT_RELEASE 0.0033f     /* of the way back, each 32-sample frame */
++
++/* samples of each channel, one channel after the other. *cut: how far down it is, 0 at first. */
++static inline void apu_limit(float *x, int channels, int samples, float *cut)
++{
++    static int on = -1;
++    float peak = 0.0f, from = 1.0f - *cut, to;
++    int c, i, len;
++
++    if (on < 0) { const char *e = getenv("RECOMP_APU_LIMIT"); on = !(e && e[0] == '0'); }
++    if (!on) return;
++    for (c = 0; c < channels; c++)
++        for (i = 0; i < samples; i++) {
++            float a = fabsf(x[c * samples + i]);
++            if (a > peak) peak = a;
++        }
++    to = *cut < 1e-4f ? 1.0f : from + *cut * APU_LIMIT_RELEASE;
++    if (peak * to > APU_LIMIT_PEAK) to = APU_LIMIT_PEAK / peak;
++    if (peak <= APU_LIMIT_PEAK && from == 1.0f) return;
++    len = to < from ? APU_LIMIT_ATTACK : samples;
++    for (i = 0; i < samples; i++) {
++        float g = i + 1 < len ? from + (to - from) * (float)(i + 1) / (float)len : to;
++        for (c = 0; c < channels; c++) x[c * samples + i] *= g;
++    }
++    *cut = 1.0f - to;
++}
++#endif
 diff --git a/src/apu/apu_mmio_hook.c b/src/apu/apu_mmio_hook.c
 index aecce6a..a440424 100644
 --- a/src/apu/apu_mmio_hook.c
@@ -9272,10 +9343,10 @@ index 0000000..69f2a53
 +#endif
 diff --git a/src/kernel/nv2a_gpu_d3d11.cpp b/src/kernel/nv2a_gpu_d3d11.cpp
 new file mode 100644
-index 0000000..83f8349
+index 0000000..7604b13
 --- /dev/null
 +++ b/src/kernel/nv2a_gpu_d3d11.cpp
-@@ -0,0 +1,5148 @@
+@@ -0,0 +1,5150 @@
 +#include "nv2a_gpu.h"
 +#include <d3d11.h>
 +#include <d3d11_1.h>
@@ -9915,7 +9986,9 @@ index 0000000..83f8349
 +    case 2: result = "input.attribute" + std::to_string(input); break;
 +    case 3:
 +        if (!relative && constant >= 192) return {};
-+        result = "vertexConstants[" + std::to_string(constant) + (relative ? "+address]" : "]");
++        /* [cr1] as const_row in nv2a_vsh_interp.c */
++        result = relative ? "vertexConstants[clamp(" + std::to_string(constant) + "+address, 0, 191)]"
++                          : "vertexConstants[" + std::to_string(constant) + "]";
 +        break;
 +    default: return {};
 +    }
@@ -21708,7 +21781,7 @@ index a339477..dc66505 100644
   * it, without running anything (0: none before end_va or the window's end). */
  static uint32_t pb_find_jump(uint32_t va, uint32_t end_va, uint32_t *after)
 diff --git a/src/kernel/nv2a_vsh_interp.c b/src/kernel/nv2a_vsh_interp.c
-index 7a90041..74e03f5 100644
+index 7a90041..2a9ef14 100644
 --- a/src/kernel/nv2a_vsh_interp.c
 +++ b/src/kernel/nv2a_vsh_interp.c
 @@ -40,9 +40,6 @@ static uint32_t s_load_slot, s_load_word, s_start_slot;
@@ -21809,7 +21882,34 @@ index 7a90041..74e03f5 100644
  void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word)
  {
      if (index < NV2A_VSH_CONSTANTS && comp < 4)
-@@ -345,197 +373,192 @@ static vec4 run_ilu(uint32_t op, vec4 c)
+@@ -211,6 +239,15 @@ void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word)
+ 
+ typedef struct { float v[4]; } vec4;
+ 
++/* [cr1] The row a relative read lands on. Past the end it is the last one, not
++ * c[0]: a title whose table fills c[] to its end gets one step too far when
++ * ARL rounds up, and one corner of a sprite then flies off for a frame
++ * (MattSG/xboxrecomp 091bacd6, MIT). */
++static int const_row(int ci)
++{
++    return ci < 0 ? 0 : ci < NV2A_VSH_CONSTANTS ? ci : NV2A_VSH_CONSTANTS - 1;
++}
++
+ static vec4 read_src(const uint32_t *ins, int which,
+                      const float in[NV2A_VSH_INPUTS][4],
+                      const vec4 *temp, const vec4 *opos, int a0)
+@@ -239,9 +276,7 @@ static vec4 read_src(const uint32_t *ins, int which,
+         int ci = (int)field(ins, 1, 13, 8);
+         if (field(ins, 3, 1, 1))
+             ci += a0;
+-        if (ci < 0 || ci >= NV2A_VSH_CONSTANTS)
+-            ci = 0;
+-        s = s_const[ci];
++        s = s_const[const_row(ci)];
+     }
+     r.v[0] = s[(swz >> 6) & 3];
+     r.v[1] = s[(swz >> 4) & 3];
+@@ -345,197 +380,190 @@ static vec4 run_ilu(uint32_t op, vec4 c)
      return r;
  }
  
@@ -21980,20 +22080,20 @@ index 7a90041..74e03f5 100644
 -    uint8_t to_o, from_ilu, final, reads;     /* reads: bit k = source k */
 -    DecSrc  src[3];
 -} DecIns;
+-
+-#define DEC_NO_DST 0xFF
 +    uint8_t mac, ilu, mac_mask, ilu_mask, tdst, omask, out_ilu, out_o, final;
 +    uint16_t oaddr;
 +    uint8_t inidx;
 +    VshSrc s[3];
 +} VshIns;
  
--#define DEC_NO_DST 0xFF
-+static VshIns s_dec[NV2A_VSH_SLOTS];
- 
 -static DecIns   s_dec[NV2A_VSH_SLOTS];
 -static uint32_t s_dec_count;                /* decoded instructions */
 -static uint32_t s_dec_rev;
 -static int      s_dec_valid;
--
++static VshIns s_dec[NV2A_VSH_SLOTS];
+ 
 -static void dec_src(const uint32_t *ins, int which, DecSrc *d)
 +static void dec_src(const uint32_t *ins, int which, VshSrc *d)
  {
@@ -22122,13 +22222,10 @@ index 7a90041..74e03f5 100644
 +        s = in[inidx];
      else {
 -        int ci = (int)d->c + a0;
-+        int ci = (int)d->ci;
-+        if (d->rel)
-+            ci += a0;
-         if (ci < 0 || ci >= NV2A_VSH_CONSTANTS)
-             ci = 0;
-         s = s_const[ci];
-     }
+-        if (ci < 0 || ci >= NV2A_VSH_CONSTANTS)
+-            ci = 0;
+-        s = s_const[ci];
+-    }
 -    if (d->ident) {
 -        memcpy(r.v, s, sizeof r.v);
 -    } else {
@@ -22136,13 +22233,17 @@ index 7a90041..74e03f5 100644
 -        r.v[1] = s[d->sw[1]];
 -        r.v[2] = s[d->sw[2]];
 -        r.v[3] = s[d->sw[3]];
--    }
++        int ci = (int)d->ci;
++        if (d->rel)
++            ci += a0;
++        s = s_const[const_row(ci)];
+     }
 +    r.v[0] = s[d->sw[0]]; r.v[1] = s[d->sw[1]];
 +    r.v[2] = s[d->sw[2]]; r.v[3] = s[d->sw[3]];
      if (d->neg) {
          r.v[0] = -r.v[0]; r.v[1] = -r.v[1];
          r.v[2] = -r.v[2]; r.v[3] = -r.v[3];
-@@ -543,169 +566,74 @@ static vec4 dec_read(const DecSrc *d, const float in[NV2A_VSH_INPUTS][4],
+@@ -543,169 +571,74 @@ static vec4 dec_read(const DecSrc *d, const float in[NV2A_VSH_INPUTS][4],
      return r;
  }
  
@@ -27690,7 +27791,7 @@ index 0000000..f60266e
 +#endif /* XR_VK_DYNAMIC */
 +#endif /* RECOMP_VK_DYN_H */
 diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
-index 36739a1..cbdc44d 100644
+index 36739a1..a75e6c4 100644
 --- a/src/kernel/xbox_memory_layout.c
 +++ b/src/kernel/xbox_memory_layout.c
 @@ -74,6 +74,17 @@ static HANDLE g_mapping_handle = NULL;
@@ -27741,43 +27842,152 @@ index 36739a1..cbdc44d 100644
  
      /* Interrupt status registers. These are write-1-to-clear on hardware, so
       * an ISR "clearing" one writes the pending bit back -- against plain RAM
-@@ -611,6 +631,36 @@ static void ac97_clear_reset_bits(void)
+@@ -574,12 +594,14 @@ static const struct { uint32_t offset; uint32_t idle_mask; } NV2A_IDLE[] = {
+  * register itself reads 0. The bit has to be clear at the moment of the read,
+  * which means the write must never deposit it.
+  *
+- * So the page is PAGE_READONLY: reads run at full speed and see plain memory,
+- * writes fault. The fault handler makes the page writable, single-steps the
+- * faulting instruction, then masks RR out of the three control bytes and
+- * re-protects. No instruction decoding, which matters because the write forms
+- * a compiler emits here are not worth enumerating -- and being wrong about
+- * one would corrupt a register rather than fail visibly.
++ * So the page is closed to the title and every access to it is decoded
++ * (platform/mmio_decode.h, as for the APU and OHCI) against a private copy,
++ * under a lock, with RR masked out of each store before anyone can read it.
++ *
++ * [ac1] It used to be read-only, and opened to every thread while one stepped
++ * over its store. A reset another thread wrote in that window was not trapped,
++ * so its one read saw RR still set: a start that stayed black, a match that
++ * froze. Never opening the page is NxtDayDattebayo/xboxrecomp's fix (MIT).
+  *
+  * Only RR. Bit 0 is RPBM, run/pause bus master, which software owns.
+  */
+@@ -589,8 +611,8 @@ static const struct { uint32_t offset; uint32_t idle_mask; } NV2A_IDLE[] = {
+ 
+ static void *g_ac97_page = NULL;      /* host address of the trapped page */
+ static void *g_ac97_veh  = NULL;
+-static RECOMP_TLS int s_ac97_stepping = 0;
+ 
++#if !defined(_WIN32)
+ static void ac97_clear_reset_bits(void)
+ {
+     /* Every bus-master channel, not the three a PC AC'97 has.
+@@ -610,48 +632,73 @@ static void ac97_clear_reset_bits(void)
+             *r = (uint8_t)(*r & ~AC97_RR);
      }
  }
- 
-+/* Finish any channel reset the trap missed. A write that lands while another
-+ * thread has the page open for its own single step is never trapped, and if
-+ * it lands after that thread's sweep its RR bit stays set for good: the
-+ * title's reset loop then spins forever (Swords to a Gunfight 2, about one
-+ * match in four). The controller always finishes a reset, so a title's spin
-+ * hook can call this when it sees RR still set. Returns 1 if a bit was
-+ * cleared. */
-+int xbox_Ac97CompleteReset(void)
-+{
-+#if defined(_WIN32)
-+    uint32_t off;
-+    int pending = 0;
-+    DWORD old;
-+
-+    if (!g_ac97_page)
-+        return 0;
-+    for (off = 0x10B; off < 0x180; off += 0x10)
-+        if (*((volatile uint8_t *)g_ac97_page + off) & AC97_RR)
-+            pending = 1;
-+    if (!pending
-+            || !VirtualProtect(g_ac97_page, AC97_TRAP_BYTES, PAGE_READWRITE, &old))
-+        return 0;
-+    ac97_clear_reset_bits();
-+    VirtualProtect(g_ac97_page, AC97_TRAP_BYTES, PAGE_READONLY, &old);
-+    return 1;
-+#else
-+    return 0;
 +#endif
+ 
+-static LONG CALLBACK ac97_write_veh(PEXCEPTION_POINTERS ep)
++/* For a title's spin hook: finish a channel reset the trap missed. It can no
++ * longer miss one [ac1]; kept for the titles that call it. */
++int xbox_Ac97CompleteReset(void)
+ {
++    return 0;
 +}
 +
- static LONG CALLBACK ac97_write_veh(PEXCEPTION_POINTERS ep)
- {
  #if defined(_WIN32)
+-    DWORD code = ep->ExceptionRecord->ExceptionCode;
+-    DWORD old;
++#include "../platform/mmio_decode.h"
+ 
+-    if (!g_ac97_page)
+-        return EXCEPTION_CONTINUE_SEARCH;
++static uint8_t s_ac97_model[AC97_TRAP_BYTES];
++static SRWLOCK s_ac97_lock = SRWLOCK_INIT;
+ 
+-    /* Second half: the faulting write has now executed. Apply what the
+-     * controller would have done and close the page again. Thread-local,
+-     * because another thread must not mistake its own single-step for this
+-     * one -- and re-protecting from the wrong thread would strand this one
+-     * mid-step. */
+-    if (code == EXCEPTION_SINGLE_STEP && s_ac97_stepping) {
+-        s_ac97_stepping = 0;
+-        ac97_clear_reset_bits();
+-        VirtualProtect(g_ac97_page, AC97_TRAP_BYTES, PAGE_READONLY, &old);
+-        ep->ContextRecord->EFlags &= ~0x100u;   /* clear TF */
+-        return EXCEPTION_CONTINUE_EXECUTION;
+-    }
++static uint64_t ac97_model_rd(void *dev, uint32_t off, int size)
++{
++    uint64_t v = 0;
++    (void)dev;
++    if (size > 8) size = 8;
++    if (off + (uint32_t)size <= AC97_TRAP_BYTES)
++        memcpy(&v, s_ac97_model + off, (size_t)size);
++    return v;
++}
+ 
+-    if (code == EXCEPTION_ACCESS_VIOLATION
+-            && ep->ExceptionRecord->ExceptionInformation[0] == 1) {
++static void ac97_model_wr(void *dev, uint32_t off, uint64_t v, int size)
++{
++    uint32_t o;
++    (void)dev;
++    if (size > 8) size = 8;
++    if (off + (uint32_t)size > AC97_TRAP_BYTES)
++        return;
++    memcpy(s_ac97_model + off, &v, (size_t)size);
++    for (o = 0x10B; o < 0x180; o += 0x10)      /* every channel: see below */
++        s_ac97_model[o] &= (uint8_t)~AC97_RR;
++}
++#endif
++
++static LONG CALLBACK ac97_write_veh(PEXCEPTION_POINTERS ep)
++{
++#if defined(_WIN32)
++    if (g_ac97_page
++            && ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+         uintptr_t fault = ep->ExceptionRecord->ExceptionInformation[1];
+ 
+         if (fault >= (uintptr_t)g_ac97_page
+                 && fault < (uintptr_t)g_ac97_page + AC97_TRAP_BYTES) {
+-            if (!VirtualProtect(g_ac97_page, AC97_TRAP_BYTES,
+-                                PAGE_READWRITE, &old))
+-                return EXCEPTION_CONTINUE_SEARCH;
+-            s_ac97_stepping = 1;
+-            ep->ContextRecord->EFlags |= 0x100u;   /* TF: step the write */
+-            return EXCEPTION_CONTINUE_EXECUTION;
++            uint32_t off = (uint32_t)(fault - (uintptr_t)g_ac97_page);
++            const uint8_t *ip;
++            int ok;
++
++            AcquireSRWLockExclusive(&s_ac97_lock);
++            ok = mmio_emulate(ep->ContextRecord, off, NULL, ac97_model_rd, ac97_model_wr);
++            ReleaseSRWLockExclusive(&s_ac97_lock);
++            if (ok)
++                return EXCEPTION_CONTINUE_EXECUTION;
++            ip = (const uint8_t *)ep->ContextRecord->Rip;
++            fprintf(stderr, "  AC97: undecoded access at +0x%03X:"
++                            " %02X %02X %02X %02X %02X %02X %02X %02X\n",
++                    off, ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7]);
++            fflush(stderr);
+         }
+     }
+ #else
+     /* The non-Windows VEH shim never fires and EXCEPTION_POINTERS is
+      * opaque there, so there is nothing to decode. */
+     (void)ep;
+-    (void)s_ac97_stepping;
+     (void)ac97_clear_reset_bits;
+ #endif
+     return EXCEPTION_CONTINUE_SEARCH;
+@@ -765,10 +812,13 @@ static void ac97_arm_write_trap(void)
+ #endif
+     /* First, so it runs before the game target's own crash reporter, which
+      * would otherwise print the write as an access violation. */
++#if defined(_WIN32)
++    memcpy(s_ac97_model, g_ac97_page, AC97_TRAP_BYTES);   /* codec ready and all */
++#endif
+     g_ac97_veh = AddVectoredExceptionHandler(1, ac97_write_veh);
+     if (!g_ac97_veh
+             || !VirtualProtect(g_ac97_page, AC97_TRAP_BYTES,
+-                               PAGE_READONLY, &old)) {
++                               PAGE_NOACCESS, &old)) {
+         if (g_ac97_veh) {
+             RemoveVectoredExceptionHandler(g_ac97_veh);
+             g_ac97_veh = NULL;
 @@ -1157,59 +1207,12 @@ static void counter_mirrors_tick(void)
  #define XBOX_MAX_FRAME_COUNTERS 4
  #define XBOX_FRAME_PERIOD_MS    16      /* ~60 Hz */
@@ -30287,7 +30497,7 @@ index 0000000..ec52d5b
 +#endif
 +#endif
 diff --git a/src/video/fb_present.c b/src/video/fb_present.c
-index cee70c0..958f19a 100644
+index cee70c0..4fb05a4 100644
 --- a/src/video/fb_present.c
 +++ b/src/video/fb_present.c
 @@ -7,28 +7,92 @@
@@ -31251,7 +31461,7 @@ index cee70c0..958f19a 100644
      }
      return DefWindowProcA(h, m, w, l);
  }
-@@ -454,141 +998,3815 @@ int xbox_FramebufferDumpBmp(const char *path)
+@@ -454,141 +998,3839 @@ int xbox_FramebufferDumpBmp(const char *path)
      return 0;
  }
  
@@ -32028,6 +32238,18 @@ index cee70c0..958f19a 100644
 +    }
 +}
 +
++/* F10, or Back+Start: the settings, from anywhere. In play that is the menu
++ * over the game; on the title card its settings page, and back. */
++static void ov_menu_key(void)
++{
++    if (s_launcher == LAUNCHER_CARD)
++        launcher_page(LAUNCHER_SETTINGS, 0);
++    else if (s_launcher)
++        ov_back();
++    else
++        ov_set_open(!s_ov_open);
++}
++
 +static void ov_activate(HWND hwnd)
 +{
 +    if (ov_current() >= OV_ABOUT0 && ov_current() <= OV_ABOUTLAST) {
@@ -32104,8 +32326,9 @@ index cee70c0..958f19a 100644
 +static void ov_key(HWND hwnd, int vk)
 +{
 +    if (vk == VK_F10) {
++        card_sync();
 +        ov_prompts(0);
-+        ov_set_open(!s_ov_open);
++        ov_menu_key();
 +        return;
 +    }
 +    if (!s_ov_open && !s_launcher)
@@ -32172,13 +32395,16 @@ index cee70c0..958f19a 100644
 +
 +/* The pad, read past the suspension. Back+Start opens or closes; in the
 + * menu the d-pad or left stick moves (repeating while held), A applies,
-+ * B or Start closes. On the launcher A or Start applies and B goes back. */
++ * B or Start closes. On the launcher A or Start applies and B goes back;
++ * Start counts as it is let go there, or the first half of Back+Start would
++ * press Play. */
 +static void ov_poll_pad(HWND hwnd)
 +{
 +    enum { UP = 1, DOWN = 2, LEFT = 4, RIGHT = 8, START = 0x10, BACK = 0x20,
 +           A = 0x100, B = 0x200, LB = 0x400, RB = 0x800 };
 +    static DWORD last_poll, held_since, last_repeat;
 +    static unsigned prev;
++    static int start_armed;
 +    XBOX_INPUT_STATE st;
 +    unsigned b = 0, pressed;
 +    int any = 0, i;
@@ -32215,8 +32441,11 @@ index cee70c0..958f19a 100644
 +    if (s_launcher && !s_card_shown)
 +        prev = b;                   /* held since before the card: not a press */
 +    pressed = b & ~prev;
-+    if (!s_launcher && (b & (START | BACK)) == (START | BACK) && (pressed & (START | BACK))) {
-+        ov_set_open(!s_ov_open);
++    if ((b & (START | BACK)) == (START | BACK) && (pressed & (START | BACK))) {
++        start_armed = 0;
++        card_sync();
++        ov_prompts(1);
++        ov_menu_key();
 +        prev = b;
 +        return;
 +    }
@@ -32239,7 +32468,12 @@ index cee70c0..958f19a 100644
 +        if (pressed & RB)    ov_tab(+1);
 +        if (pressed)         ov_prompts(1);
 +        if (s_launcher) {
-+            if (pressed & (A | START)) {
++            int start_up = start_armed && !(b & START);
++            if (start_up)
++                start_armed = 0;
++            else if (pressed & START)
++                start_armed = 1;
++            if ((pressed & A) || start_up) {
 +                /* Play: the title must not read this press as its own. */
 +                if (ov_current() == OV_PLAY)
 +                    s_ov.release_wait = 1, xbox_InputSetSuspended(1);
@@ -35181,7 +35415,7 @@ index cee70c0..958f19a 100644
          {
              /* One dump a few seconds in, so the title has had time to render
               * something rather than catching the first blank frame.
-@@ -599,45 +4817,93 @@ static DWORD WINAPI fb_thread(LPVOID unused)
+@@ -599,45 +4841,93 @@ static DWORD WINAPI fb_thread(LPVOID unused)
               * pushbuffer executor's own dump follows its draw surface. With
               * double buffering those are different buffers, and measuring
               * progress from the executor's dump reports a blank screen while
@@ -35295,7 +35529,7 @@ index cee70c0..958f19a 100644
      return 0;
  }
  
-@@ -645,7 +4911,7 @@ void xbox_FramebufferWindowStart(void)
+@@ -645,7 +4935,7 @@ void xbox_FramebufferWindowStart(void)
  {
      HANDLE th;
  
@@ -35304,7 +35538,7 @@ index cee70c0..958f19a 100644
          return;
      if (InterlockedCompareExchange(&s_fb_running, 1, 0) != 0)
          return;
-@@ -656,4 +4922,70 @@ void xbox_FramebufferWindowStart(void)
+@@ -656,4 +4946,70 @@ void xbox_FramebufferWindowStart(void)
          InterlockedExchange(&s_fb_running, 0);
  }
  

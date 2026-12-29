@@ -20,7 +20,9 @@ src/recomp/gen copied in. This script:
 Nothing is published: upload the zip yourself (a GitHub release).
 """
 import argparse
+import glob
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -31,11 +33,33 @@ TOOLKIT = os.path.abspath(os.path.join(ROOT, "..", "xboxrecomp"))
 BUILD = os.path.join(ROOT, "build-release")
 DIST = os.path.join(ROOT, "dist")
 
+
+def runtime_dlls():
+    """Published name -> source: Microsoft's Visual C++ runtime, beside the exe.
+
+    The exe imports it and a clean Windows has none, so without these the game
+    does not start there. They can't be linked in: the Vulkan SDK's glslang is
+    built for the DLL runtime. From Build Tools' redistributable folder."""
+    roots = [os.environ.get("ProgramFiles(x86)", ""), os.environ.get("ProgramFiles", "")]
+    found = []
+    for r in filter(None, roots):
+        found += glob.glob(os.path.join(r, "Microsoft Visual Studio", "*", "*", "VC", "Redist",
+                                        "MSVC", "*", "x64", "Microsoft.VC*.CRT"))
+    if not found:
+        sys.exit("no Visual C++ redistributable folder found (Build Tools' VC\\Redist)")
+    newest = max(found, key=lambda p: [int(n) for n in
+                                       os.path.basename(os.path.dirname(os.path.dirname(p))).split(".")
+                                       if n.isdigit()])
+    return {n: os.path.join(newest, n)
+            for n in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")}
+
+
 # Published name -> source. Nothing else may be in the zip.
 def allow_list(game_exe):
     return {
         "swordstoagunfight2.exe": game_exe,
         "README.txt": None,                     # generated
+        **runtime_dlls(),
         # No vulkan.pipelist: its vertex shaders are translated from the game's own
         # vertex programs. Each player's PC builds its own in shadercache.
         "licenses/swordstoagunfight2-LICENSE.txt": os.path.join(ROOT, "LICENSE"),
@@ -71,6 +95,12 @@ def probes_of(path):
 
 def verify(zip_path, names, exes, xbes):
     problems = []
+    # Every Visual C++ runtime DLL an exe names has to be in the zip.
+    for exe in exes:
+        for dll in set(re.findall(rb"(?:msvcp|vcruntime|concrt|vcomp)[0-9a-z_]*\.dll",
+                                  open(exe, "rb").read().lower())):
+            if dll.decode() not in names:
+                problems.append("%s needs %s, which the zip lacks" % (os.path.basename(exe), dll.decode()))
     with zipfile.ZipFile(zip_path) as z:
         listed = [i.filename for i in z.infolist() if not i.is_dir()]
     root = listed[0].split("/", 1)[0] + "/" if listed else ""

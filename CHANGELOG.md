@@ -15,6 +15,13 @@
   regrouped.
 - **Fixed the game crashing at start with Widescreen on.** It asked for a 16:9
   picture, was refused, and went on without one. 0.9.1 has this too.
+- **F10 and Back+Start work on the title card** and open the settings there.
+  They did nothing before you chose Play, and Start on the pad began the game.
+- Fixed a rare freeze when a match starts, from a sound chip reset the game
+  waited on for ever.
+- Loud moments with many sounds at once no longer crackle.
+- The download includes the Visual C++ runtime the game needs, so it starts on
+  a fresh Windows too.
 - Changes made in game are saved when you close the menu.
 - Fixed the title card being skipped when Enter or A was still held from
   starting the game, and keys pressed quickly in the menus getting lost.
