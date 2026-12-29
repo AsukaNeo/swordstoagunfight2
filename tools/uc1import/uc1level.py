@@ -45,6 +45,12 @@ SHEEN = {'XceptOne.Flux2.OutSideCubemapA': 0.134}
 SHELL = {'UCGeneric.SolidColours.Blue'}
 
 
+# more actors that are part of the scenery: cloth and rivers that wave in UC1
+# (still here), and the arenas' monitors
+LAMP = 320        # a mesh this big round a light's glow is no lamp
+DECOR = ('xProcMesh', 'xMonitorA', 'xMonitorB', 'xMonitorC', 'xDOMMonitorA', 'xDOMMonitorB')
+
+
 class Level:
     def __init__(self, out, m):
         self.out, self.m = out, m
@@ -154,6 +160,29 @@ class Level:
             mat = pr.get('Material') or di
         return blend, two, glow
 
+    def lit_by_alpha(self, mat, tex):
+        """Does the material light itself where its own picture's alpha says
+        (a lamp in a wall panel)?"""
+        while self.mats.get(mat, {}).get('cls') == 'FinalBlend':
+            mat = self.mats[mat]['props'].get('Material')
+        pr = self.mats.get(mat, {}).get('props', {})
+        k = pr.get('SelfIlluminationMask')
+        return bool(k and pr.get('SelfIllumination') and self.texture(k) == tex and self.texs[tex].get('png')
+                    and 0.002 < self.alpha_mean(tex) < 0.99)
+
+    def coronas(self):
+        """The light glows: [(place, picture, settings)] of each Light with
+        bCorona and a picture we have."""
+        out = []
+        for line in open(os.path.join(self.out, 'properties.jsonl'), encoding='utf8'):
+            if '"bCorona": ' not in line or not line.startswith('{"name": "%s.' % self.m):
+                continue
+            q = json.loads(line)['props']
+            tex = self.texture((q.get('Skins') or [None])[0]) if q.get('bCorona') else None
+            if tex and q.get('Location') and (self.texs[tex].get('dds') or self.texs[tex].get('png')):
+                out.append((vec(q['Location']), tex, q))
+        return out
+
     def scaler(self, mat):
         """The settings of a material that is a TexScaler, or None."""
         m = self.mats.get(mat, {})
@@ -236,25 +265,68 @@ class Level:
             out.append(path)
         return out
 
-    def add(self, mat, tris, sky=False, weight=False):
+    def sign(self, mat, tex):
+        """A second picture the material lays over its first where its alpha
+        says, self-lit (a banner's symbol): (picture, its matrix) or None."""
+        while self.mats.get(mat, {}).get('cls') == 'FinalBlend':
+            mat = self.mats[mat]['props'].get('Material')
+        pr = self.mats.get(mat, {}).get('props', {})
+        k, si = pr.get('SelfIlluminationMask'), pr.get('SelfIllumination')
+        pic = self.texture(k) if k and si else None
+        if not pic or pic == tex or self.texture(si) != pic or not self.texs[pic].get('png') \
+                or not self.texs[tex].get('png') or not 0.002 < self.alpha_mean(pic) < 0.99:
+            return None
+        m = self.mats.get(k, {})
+        if m.get('cls') not in (None, 'Texture', 'TexScaler'):
+            return None                 # (one that moves can't be part of the picture)
+        M = m.get('props', {}).get('M') if m.get('cls') == 'TexScaler' else None
+        M = tuple(M[p][c] for p in ('XPlane', 'YPlane', 'ZPlane') for c in 'XY') if M else (1, 0, 0, 1, 0, 0)
+        if any(abs(c - round(c)) > 0.01 for c in M[:4]):
+            return None                 # (nor one that doesn't repeat with it)
+        return pic, M
+
+    def signed(self, im, sign):
+        """im with a sign (sign()) laid over it."""
+        from PIL import Image
+        import numpy as np
+        pic, M = sign
+        s = np.asarray(Image.open(os.path.join(self.out, self.texs[pic]['png'])).convert('RGBA'), np.float32)
+        a = np.asarray(im.convert('RGB'), np.float32)
+        v, u = np.mgrid[0:a.shape[0], 0:a.shape[1]]
+        u, v = (u + 0.5) / a.shape[1], (v + 0.5) / a.shape[0]
+        su, sv = u * M[0] + v * M[2] + M[4], u * M[1] + v * M[3] + M[5]
+        s = s[(sv % 1 * s.shape[0]).astype(int) % s.shape[0], (su % 1 * s.shape[1]).astype(int) % s.shape[1]]
+        w = s[..., 3:] / 255
+        return Image.fromarray((a * (1 - w) + s[..., :3] * w + 0.5).astype(np.uint8))
+
+    def add(self, mat, tris, sky=False, weight=False, both=False):
         """tris: [((pos, uv, normal) * 3)] in world space. The sky's go under
         a texture name of their own, tex@sky, at full brightness; weight:
-        blended by the corners' alpha, under tex@vcol."""
+        blended by the corners' alpha, under tex@vcol; both: a two-sided BSP
+        sheet, see-through too if it is a texture that is."""
         tex = self.texture(mat)
         if tex and weight:
             self.texs.setdefault(tex + '@vcol', dict(self.texs[tex], blend='vcol'))
             tex += '@vcol'
         elif tex and os.environ.get('UC1_BLEND', '1') == '1':
             blend, two, glow = self.look(mat)
+            two = two or both
             if sky and not blend and mat in self.sheets and self.alpha_mean(tex) < 0.25:
                 blend = 'alpha'
             if not blend and not sky and self.clear.get(tex) and tris and self.texs[tex].get('png') \
-                    and not (len(tris[0][0]) > 3 and isinstance(tris[0][0][3], str)) \
+                    and (both and mat == tex or not (len(tris[0][0]) > 3 and isinstance(tris[0][0][3], str))) \
                     and self.alpha_mean(tex) < 0.99:
                 if self.clear[tex] == 'mask':
                     self.texs.setdefault(tex + '@alpha', dict(self.texs[self.masked(tex)], blend='alpha', two=two))
                 blend = 'alpha'
-            if two and not blend and not sky:
+            if not blend and not sky and self.lit_by_alpha(mat, tex):
+                blend = 'lit'
+            if not blend and not sky:
+                sign = self.sign(mat, tex)
+                if sign:
+                    self.texs.setdefault('%s@%s' % (tex, sign[0]), dict(self.texs[tex], dds=None, sign=sign))
+                    tex = '%s@%s' % (tex, sign[0])
+            if two and (not blend or blend == 'lit') and not sky:
                 # solid and two-sided: back faces of its own, not in collision
                 tris = list(tris) + [tuple(tuple(v[:3]) + (v[3] if len(v) > 3 else None, True) for v in (t[0], t[2], t[1]))
                                      for t in tris]
@@ -621,11 +693,16 @@ class Level:
         self.sheets = {s['material'] for s in surfs} - {
             s['material'] for s in surfs if not s.get('poly_flags', 0) & 0x8}
         hide = {}
-        gone = {}
+        gone, twice = {}, {}
         for k, g in enumerate(model.get('polys', [])):
             if 0 <= g['surf'] < len(surfs) and surfs[g['surf']].get('poly_flags', 0) & 0x4000001:
                 for q in g['points']:
                     gone.setdefault((surfs[g['surf']]['material'], at(q)), set()).add(k)
+            elif 0 <= g['surf'] < len(surfs) and surfs[g['surf']].get('poly_flags', 0) & 0x100:
+                # PF_TwoSided: a sheet to be seen from both sides (DOM-Frigid's
+                # floor grates face down)
+                for q in g['points']:
+                    twice.setdefault((surfs[g['surf']]['material'], at(q)), set()).add(k)
         # PF_SpecialLit (0x100000): these take only the lights with bSpecialLit
         self.special = [g['points'] for g in model.get('polys', []) if 0 <= g['surf'] < len(surfs)
                         and surfs[g['surf']].get('poly_flags', 0) & 0x100000]
@@ -662,11 +739,14 @@ class Level:
                 # (before the split: its new corners are not the polygons')
                 self.add(mat, [t for t in tris if all(at(v[0]) in sky for v in t)], True)
                 tris = [t for t in tris if not all(at(v[0]) in sky for v in t)]
-            out = []
-            for t in tris:
-                subdivide(t, self.edge, out)
-            if out:
-                self.add(mat, [tuple(tuple(v[:3]) + ('bsp',) for v in t) for t in out])
+            sheet = lambda t: bool(set.intersection(*(twice.get((mat, at(v[0])), set()) for v in t)))
+            for both in (False, True):
+                out = []
+                for t in tris:
+                    if sheet(t) == both:
+                        subdivide(t, self.edge, out)
+                if out:
+                    self.add(mat, [tuple(tuple(v[:3]) + ('bsp',) for v in t) for t in out], both=both)
 
     def actors(self):
         acts = json.load(open(os.path.join(self.out, 'level', self.m, 'actors.json')))
@@ -709,8 +789,9 @@ class Level:
         # mesh (uc1build.lifts), so it is no part of the level's chunks
         self.movers = []
         level = self.groups
+        glow_at, lamps = [at for at, _, _ in self.coronas()], 0
         for a in acts:
-            if a['cls'] not in ('StaticMeshActor', 'Mover') or a.get('bHidden') or not a.get('StaticMesh'):
+            if a['cls'] not in ('StaticMeshActor', 'Mover') + DECOR or a.get('bHidden') or not a.get('StaticMesh'):
                 continue
             lift = a['cls'] == 'Mover' and a.get('name') not in still
             self.groups = {} if lift else level
@@ -722,7 +803,7 @@ class Level:
             cols = baked.get(a.get('name'))
             # banners and the like neither block nor collide in UC1: their
             # corners carry a fifth field, True, and collision leaves them out
-            solid = a.get('bCollideActors', True) is not False and a.get('bBlockActors', True) is not False
+            solid = a['cls'] != 'xProcMesh' and a.get('bCollideActors', True) is not False and a.get('bBlockActors', True) is not False
             if cols is not None and len(cols) != sm.get('vertices'):
                 cols = None
             rot = rotation(a.get('Rotation') or {})
@@ -730,6 +811,15 @@ class Level:
             sc = tuple(s * x for x in vec(a.get('DrawScale3D'), 1.0))
             pp, loc = vec(a.get('PrePivot')), vec(a.get('Location'))
             mirror = sc[0] * sc[1] * sc[2] < 0
+            if solid and glow_at:
+                # A light's glow draws only with a clear line to the eye, and
+                # UC2 counts the lamp it is in: a small mesh round one lets all by
+                pts = [[loc[j] + sum((v[0][i] - pp[i]) * sc[i] * rot[i][j] for i in range(3)) for j in range(3)]
+                       for tris in g.values() for t in tris for v in t]
+                lo, hi = ([fn(q[j] for q in pts) for j in range(3)] for fn in (min, max)) if pts else ([0] * 3, [0] * 3)
+                if max(hi[j] - lo[j] for j in range(3)) < LAMP and any(
+                        all(lo[j] - 4 < at[j] < hi[j] + 4 for j in range(3)) for at in glow_at):
+                    solid, lamps = False, lamps + 1
             skins = a.get('Skins') or []
             zone = (a.get('Region') or {}).get('Zone')
             sky = self.sky is not None and zone == self.sky_name
@@ -751,6 +841,8 @@ class Level:
                     c = full            # (its painted light, if it has one, is all of it)
                 else:
                     c = None if cols is None else tuple(x / 255.0 + y for x, y in zip(cols[v[3]][:3], amb))
+                if c is None and a['cls'] == 'xProcMesh':
+                    c = 'cloth'
                 if c is None and solid:
                     return (w, v[1], wn)
                 return (w, v[1], wn, c) + (() if solid else (True,))
@@ -768,7 +860,8 @@ class Level:
                                       for tris in g.values() for t in tris]}
                     skins = [skin]
             for gi, tris in g.items():
-                i = int(gi.replace('section', ''))
+                # (a few meshes name their sections by material)
+                i = sm['materials'].index(gi) if gi in sm['materials'] else int(gi.replace('section', ''))
                 mat = (skins[i] if i < len(skins) and skins[i] else None) or \
                       (sm['materials'][i] if i < len(sm['materials']) else None)
                 if not self.texture(mat):
@@ -787,6 +880,8 @@ class Level:
             if lift and self.groups:
                 self.movers.append((a, self.groups))
         self.groups = level
+        if lamps:
+            print('lamps: %d small meshes round a glow do not collide' % lamps)
 
     def lifts(self):
         """The map's movers that go somewhere: [{name, tag, loc, move (the
@@ -886,12 +981,35 @@ class Level:
                 out.append((tex, cv, ct))
         return out
 
+    def smallest_cell(self, room, max_tris=12000):
+        """The smallest cube size (512 to 32768) whose chunks() are room
+        at most, or None. Counts them without building them: a dozen sizes
+        took minutes on the big levels."""
+        import numpy as np
+        lo = np.array([min(v[0][a] for vs, _ in self.groups.values() for v in vs) for a in range(3)])
+        whole, mids = 0, []
+        for tex, (verts, tris) in self.groups.items():
+            if tex.endswith('@sky'):
+                whole += -(-len(tris) // max_tris)
+            elif tris:
+                at = np.array([v[0] for v in verts], np.float64)
+                mids.append(at[np.array(tris)].mean(1) - lo)
+        for size in [*range(512, 8193, 128), *range(8704, 32769, 512)]:
+            n = whole
+            for m in mids:
+                k = (m // size).astype(np.int64)
+                c = np.unique(k[:, 0] << 40 | k[:, 1] << 20 | k[:, 2], return_counts=True)[1]
+                n += int((-(-c // max_tris)).sum())
+            if n <= room:
+                return size
+        return None
+
     def dds(self, tex, cache, opaque=False):
         """A DDS of the texture: the dump's, or (paletted textures, which
         the dump writes only as PNG) its PNG made DXT1 with mips in cache;
         opaque makes DXT1 of an alpha texture too."""
         t = self.texs[tex]
-        alpha = t.get('blend') == 'alpha' and opaque is not None
+        alpha = t.get('blend') in ('alpha', 'lit') and opaque is not None
         if alpha:
             opaque = False
         mod = t.get('strength', 1.0)
@@ -901,6 +1019,8 @@ class Level:
         os.makedirs(cache, exist_ok=True)
         path = os.path.join(cache, tex + '.dds')
         im = Image.open(os.path.join(self.out, t['png'])).convert('RGBA' if alpha else 'RGB')
+        if t.get('sign'):
+            im = self.signed(im, t['sign'])
         if mod != 1.0:                  # half grey changes nothing
             im = Image.blend(Image.new(im.mode, im.size, (128,) * len(im.mode)), im, mod)
         size, data, n = im.size, b'', 0
@@ -1079,6 +1199,8 @@ def bake_light(lv, verts, scale=1.0):
     has = np.array([len(v) > 3 and v[3] is not None and not isinstance(v[3], str) for v in verts])
     bsp = np.array([len(v) > 3 and v[3] == 'bsp' for v in verts])
     land = np.array([len(v) > 3 and v[3] == 'land' for v in verts])
+    # banners: UC1 lights them as they wave, from both sides and unshadowed
+    cloth = np.array([len(v) > 3 and v[3] == 'cloth' for v in verts])
     special = np.zeros(len(verts), bool)
     for q in lv.special:
         q = np.array(q, np.float32)
@@ -1098,14 +1220,15 @@ def bake_light(lv, verts, scale=1.0):
         f = 2 * x ** 3 - 3 * x ** 2 + 1
         fx = a.get('LightEffect')
         if fx != 'LE_NonIncidence':
-            f = f * np.clip((d * N).sum(1) / dist, 0, 1)
+            face = (d * N).sum(1) / dist
+            f = f * np.clip(np.where(cloth, np.abs(face), face), 0, 1)
         if fx in ('LE_Spotlight', 'LE_StaticSpot'):
             axis = np.array(rotation(a.get('Rotation') or {})[0], np.float32)
             edge = 1 - (a.get('LightCone') or 128) / 256.0
             f = f * np.clip((-(d @ axis) / dist - edge) / (1 - edge), 0, 1) ** 2
         f = np.where(special == bool(a.get('bSpecialLit')), f, 0)
         if shadows:
-            idx = np.nonzero((f > 0) & ~has)[0]
+            idx = np.nonzero((f > 0) & ~has & ~cloth)[0]
             if len(idx):
                 # only triangles that reach into the light's sphere can cast
                 near = (T.min(1) <= L + r).all(1) & (T.max(1) >= L - r).all(1)
@@ -1124,12 +1247,14 @@ def bake_light(lv, verts, scale=1.0):
     for a in lv.suns:
         # no falloff
         d = np.array(rotation(a.get('Rotation') or {})[0])
-        f = np.clip(-(N @ d), 0, 1)
-        idx = np.nonzero((f > 0) & ~has)[0]
+        f = np.clip(np.where(cloth, np.abs(N @ d), -(N @ d)), 0, 1)
+        idx = np.nonzero((f > 0) & ~has & ~cloth)[0]
         if shadows and len(idx):
             f[idx[~_sunlit(lv, P[idx] + N[idx] * 2.0, d)]] = 0
         acc += f[:, None] * colour(a)
     acc *= bs
+    # (by eye on Lost Faith's: unlike baked meshes, their light isn't doubled)
+    acc[cloth] *= 0.5
     # BSP is lit by lightmaps in UC1: its pixels over its texture, on five
     # maps (6300 of them, fog taken off), come out a little under the meshes'
     # light, over a small floor.

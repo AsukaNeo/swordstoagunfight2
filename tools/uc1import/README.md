@@ -121,13 +121,47 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
   players in.
 - Pickups: the host's (UC2 has no weapon pickups) go to the UC1 map's
   pickup spots by kind (`UC1_PICKUPS`); ammo takes the weapon bases.
-- Bots' paths (uc1nav.py, `UC1_NAV`): the host's navigation points move
-  onto the UC1 PathNodes, pickups and starts, and the host's ReachSpecs
-  are rewritten to join every pair a pawn can walk (clear line, floor all
-  the way, not too steep) or drop between, the 4 nearest a point
-  (`UC1_NAV_LINKS`). Molten: 88 points, 413 links, one network; bots hunt.
+- Bots' paths (uc1nav.py, `UC1_NAV`) are UC1's own: a point for each of
+  its navigation points and a ReachSpec for each of its links, from the
+  dump. Forced jumps (UC1's jump spots) become walk-or-jump links when they
+  go up 100 units at most (`JUMP_UP`) and are left out above that;
+  proscribed ones too. Without links in the dump, or with `UC1_NAV_OWN=0`,
+  the host's points are joined by what a pawn can walk or drop between
+  (`UC1_NAV_LINKS`).
+- The package can grow: `uc1nav.clone` copies an export under a new name,
+  `add_actors` puts copies in the Level's actor list and `add_points` in
+  the chain of navigation points too. Path points, links, teleporters, flag
+  bases and light glows past the host's own number come from there.
+- So do places for the level's pieces: the host has 40 single meshes, and
+  `add_slots` copies one until there are 96 (`UC1_SLOTS`; 0: the host's only,
+  small textures then share sheets). Texture slots grow as needed.
+- Teleporters are UC2's Engine.Teleporter with UC1's URL, tag, size and
+  speed, joined for the bots by links of 32.
 - Lava (`UC1_LAVA`): see the PhysicsVolume note above. UC2 ignores
-  KillZ: set above every floor, it killed no one.
+  KillZ: set above every floor, it killed no one. Maps that rely on it get
+  a pain volume of 2000 a second under the level (`kill_box`).
+- A CTF map stays one: UC1's flag bases become UCCTFRedFlagBase and
+  UCCTFBlueFlagBase (tags REDFLAG, blueFLAG), each team keeps five of its
+  own starts (TeamNumber), and the LevelInfo names no game type, like the
+  stock CTF maps'. The flags' mesh and pictures are in every stock CTF map's
+  own .xpr files (13 resources): `uc2mesh.copy_flags` copies them from
+  CTF-Aqueduct, or the match crashes as it starts. Bombing Run and
+  Domination aren't in UC2; those maps are deathmatch arenas.
+- Light glows (`UC1_CORONAS`): a Light with bCorona and a picture draws the
+  same way in both games. UC2 asks for a clear line from the glow to the
+  eye, lamps included, and its LightRadius must be large (stock: 1000000).
+  So small meshes round a glow don't collide (`LAMP`).
+- A material lit through its own picture's alpha (`lit`) becomes a Shader
+  with SelfIllumination and SelfIlluminationMask. A second picture laid
+  over the first that way (a banner's symbol) is painted into it (`sign`).
+- Banners and monitors (`DECOR`): xProcMesh cloth takes light from both
+  sides, unshadowed, at half.
+- Two-sided BSP sheets (PF_TwoSided) draw from both sides, and through their
+  picture's alpha when they carry a plain alpha texture (floor grates).
+- A mesh box with no thickness is never in view: a sky's flat top stayed
+  black. `uc2mesh.bounds` gives it four units.
+- Bots name places by the zone's LocationName: all of the host's become the
+  UC1 map's title.
 - UC2 ignores an actor's Style on static meshes, but the mesh's *material*
   blends. The host's Shaders, unused once its meshes are hidden, become
   one each for UC1 materials that blend: alpha (Diffuse and Opacity) or
@@ -233,6 +267,7 @@ the UC1 coordinates (plus `--offset`). What it has shown so far:
 - A host player start with no UC1 start to go to takes the path spot farthest
   from the others. Left alone it is outside the level, and whoever spawns
   there falls until the game kills them (Insidious: 9 starts, host 10).
+  With more starts than the host's, the ten farthest apart are kept.
 - Lava that slopes gets its pain volumes in steps along the slope, each as
   high as its own lava (one box to the top reached Molten's bridge).
 - With more movers than the host's, the longest rides are kept and the other
@@ -267,7 +302,8 @@ that output into an arena of its own; any number can share one mod folder:
     python uc1name.py <built> ..\..\mods\uc1-maps DM-Molten <UC1 game folder>
 
 The package becomes `DM-UC1Molten.unr` with texture, mesh and sound files to
-match (each map needs its own sound bank: cues are found by bank name), plus
+match (a CTF map becomes `CTF-UC1...`, a Bombing Run or Domination one
+`DM-UC1...`; each needs its own sound bank: cues are found by bank name), plus
 a `DM-UC1Molten.int` per language with the title, the description and an
 `[Arena]` section with the player counts. At start the exe (`stg_maps` in
 `src/main.c`) adds such maps to copies of `Maplists.ini` (each game type's

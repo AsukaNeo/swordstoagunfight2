@@ -153,7 +153,12 @@ def build(game, host, dump, m1, out, offset=None):
         # The engine culls a static actor by where it stands, so a chunk
         # stays near its actor: textures are cut into cubes, the smallest
         # that leave a slot for every piece (UC1_CELL=0: no cutting).
+        # The host has 40 slots; copies of them make as many as UC1_SLOTS (0:
+        # the host's only, small textures then share sheets).
+        more = int(os.environ.get('UC1_SLOTS', '96'))
         room = len(slots) - len(lifts)
+        if more:
+            room = max(room, more, len(lv.chunks(max_tris)) + 8)
         if len(lv.chunks(max_tris)) > room:
             # more textures than slots: the small ones share sheets, with a
             # few slots over to cut the level into pieces
@@ -163,12 +168,11 @@ def build(game, host, dump, m1, out, offset=None):
         want = os.environ.get('UC1_CELL', 'auto')
         cell = None if want == 'auto' else (float(want) or None)
         if want == 'auto':
-            for size in range(512, 8193, 128):
-                if len(lv.chunks(max_tris, cell=size)) <= len(slots) - len(lifts):
-                    cell = size
-                    break
+            cell = lv.smallest_cell(room, max_tris)
         if cell:
             chunks = lv.chunks(max_tris, cell=cell)
+        if len(chunks) + len(lifts) > len(slots):
+            add_slots(p, uma, pb, slots, actors, meshes, len(chunks) + len(lifts) - len(slots))
         print('%d chunks in %d slots (cubes of %s)' % (len(chunks), len(slots), cell))
         chunks.sort(key=lambda c: -len(c[2]))
         if os.environ.get('UC1_SLOT_REVERSE') == '1':
@@ -198,19 +202,27 @@ def build(game, host, dump, m1, out, offset=None):
         keep.update(fluid.values())
         texslots = [i for i in texslots if i not in keep]
     fx = lv.emitters() if os.environ.get('UC1_EMITTERS', '1') == '1' else []
-    ntex = len({c[0] for c in chunks} | {l['tex'] for l in lifts} | {x[4] for x in fx})
-    assert len(texslots) >= ntex, '%d textures, %d texture slots' % (ntex, len(texslots))
+    glows = lv.coronas() if os.environ.get('UC1_CORONAS', '1') == '1' else []
+    ntex = len({c[0] for c in chunks} | {l['tex'] for l in lifts} | {x[4] for x in fx} | {g[1] for g in glows})
+    # (moving lava is a loop of pictures)
+    ntex += sum(20 for c in {c[0] for c in chunks} if any(k == 'WetTexture' for k, _ in lv.texs[c].get('move') or ()))
+    if len(texslots) < ntex and os.environ.get('UC1_SLOTS') != '0':
+        texslots += add_textures(p, tex_xpr, texslots[0], ntex - len(texslots))
+    assert len(texslots) >= len({c[0] for c in chunks}), '%d textures, %d texture slots' % (ntex, len(texslots))
     # one texture slot per UC1 texture, shared by its pieces
     tex_slot = {}
     for c in chunks:
         if c[0] not in tex_slot:
             tex_slot[c[0]] = texslots[len(tex_slot)]
-    for t in [l['tex'] for l in lifts] + [x[4] for x in fx]:
+    for t in [l['tex'] for l in lifts] + [x[4] for x in fx] + [g[1] for g in glows]:
         if t not in tex_slot:
             tex_slot[t] = texslots[len(tex_slot)]
     # materials that blend need a Shader: the host's own, unused once its
     # meshes are hidden, get the texture as Diffuse and Opacity
     shaders = [i + 1 for i, e in enumerate(p.exports) if p.class_of(e) == 'Shader' and i + 1 not in keep]
+    need = 1 + sum(len(lv.texs[t].get('move') or ()) + bool(lv.texs[t].get('blend')) for t in {c[0] for c in chunks})
+    while len(shaders) < need:
+        shaders.append(uc1nav.clone(p, shaders[0], 'Shader%d' % (9000 + len(shaders))))
     material = {}
     wet = {}
     vcol = 0
@@ -444,12 +456,14 @@ def build(game, host, dump, m1, out, offset=None):
                            tex_slot, tex_done, cache, offset, (spare_n, spare_cs))
     used.update(s[0] for s in slots[len(chunks):len(chunks) + len(lift_smi)])
 
-    for tex in {x[4] for x in fx}:
+    for tex in {x[4] for x in fx} | {g[1] for g in glows}:
         if tex not in tex_done:
             tex_done.add(tex)
             w, h, mips, xfmt, ufmt, data = uc2tex.read_dds(lv.dds(tex, cache, OPAQUE))
             write_texture(p, tex_xpr, tex_slot[tex], w, h, mips, xfmt, ufmt, data)
     place_emitters(p, fx, tex_slot, offset)
+    near = next(actors[m][0] for c, (m, _) in zip(chunks, slots) if not c[0].endswith('@sky'))
+    glow_region = bytes(uc2props.get(p, uc2props.read(p, near['data'])[1], 'Region').value)
     # a WetTexture's loop: more texture slots, each the next one's AnimNext
     spare_tex = texslots[len(tex_slot):]
     for tex, ti in wet.items():
@@ -481,12 +495,13 @@ def build(game, host, dump, m1, out, offset=None):
         # UC2 ignores KillZ (a test with it above every floor killed no one),
         # so lava hurts by volumes instead
         if os.environ.get('UC1_LAVA', '1') == '1':
-            lava_volumes(p, solid, offset)
+            lava_volumes(p, solid, offset, kill_box(dump, m1, solid, offset))
     # pawns and pickups are lit by the lights of the BSP leaf they stand in
     if os.environ.get('UC1_PAWN_LIGHTS', '1') == '1':
         pawn_lights(p, dump, m1, solid, offset)
     if os.environ.get('UC1_FOG', '1') == '1' and lv.zone:
         zone_look(p, lv.zone)
+    place_names(p, dump, m1)
     # its player starts go to the UC1 map's
     acts = json.load(open(os.path.join(dump, 'level', m1, 'actors.json')))
     starts = [a for a in acts if a['cls'] == 'PlayerStart']
@@ -501,6 +516,30 @@ def build(game, host, dump, m1, out, offset=None):
         free.remove(a)
         starts.append(a)
         print('extra player start at %s' % a['name'])
+    ctf = m1.startswith('CTF-')
+    if ctf:
+        # each team's own starts, half of the host's for each
+        team_of, teams = start_teams(dump), []
+        for team in (0, 1):
+            rest = [a for a in acts if a['cls'] == 'PlayerStart' and team_of.get(a['name'], 0) == team]
+            mine, rest = rest[:1], rest[1:]
+            while rest and len(mine) < want // 2:
+                a = max(rest, key=lambda a: min(math.dist(at(a), at(s)) for s in mine))
+                rest.remove(a)
+                mine.append(a)
+            print('team %d: %d player starts, %d left out' % (team, len(mine), len(rest)))
+            teams += mine
+        starts = teams
+        drop_game(p)
+    # With more than the host has, the first ones can all be one team's base:
+    # keep those farthest apart.
+    if len(starts) > want and not os.environ.get('UC1_SPAWN_AT'):
+        rest, starts = starts[1:], starts[:1]
+        while len(starts) < want:
+            a = max(rest, key=lambda a: min(math.dist(at(a), at(s)) for s in starts))
+            rest.remove(a)
+            starts.append(a)
+        print('player starts: the %d farthest apart, %d left out' % (want, len(rest)))
     if len(starts) < want:
         print('WARNING: %d player starts left outside the level' % (want - len(starts)))
     k = 0
@@ -527,6 +566,8 @@ def build(game, host, dump, m1, out, offset=None):
             if os.environ.get('UC1_SPAWN_YAW'):
                 yaw = int(os.environ['UC1_SPAWN_YAW'])   # test aid, 16384 = +Y
             set_tag(p, t, 'Rotation', 10, struct.pack('<3i', 0, yaw, 0), 'Rotator')
+            if ctf:
+                set_tag(p, t, 'TeamNumber', 1, bytes([team_of.get(starts[k]['name'], 0)]))
             a['data'] = uc2props.write(f, t, r)
             k += 1
     print('%d player starts moved' % k)
@@ -534,7 +575,9 @@ def build(game, host, dump, m1, out, offset=None):
         move_pickups(p, dump, m1, offset)
     if os.environ.get('UC1_NAV', '1') == '1':
         uc1nav.build(p, dump, m1, chunks, offset, set_tag,
-                     float(os.environ.get('UC1_START_LIFT', '40')) if COLLIDE else 0.0, lifts)
+                     float(os.environ.get('UC1_START_LIFT', '40')) if COLLIDE else 0.0, lifts, import_class)
+    if glows:
+        place_coronas(p, glows, tex_slot, offset, glow_region)
     if fluid:
         place_fluid(p, lv, fluid, tex_xpr, cache, offset, main_leaf, shaders)
     if os.environ.get('UC1_SOUNDS', '1') == '1':
@@ -588,7 +631,10 @@ def build(game, host, dump, m1, out, offset=None):
         print('pb repacked: %d -> %d data bytes' % pb.repack(
             lambda name, h: h[1], n=4, off_i=3, skip=lambda h: h[0] & 0x80000000))
     print('pb', pb.write(os.path.join(out, 'XboxTextures', m + '_pb.xpr')))
-    print('xpr', tex_xpr.write(xpr_path))
+    size = tex_xpr.write(xpr_path)
+    if m1.startswith('CTF-'):
+        uc2mesh.copy_flags(os.path.join(game, 'XboxTextures', 'CTF-Aqueduct'), os.path.join(out, 'XboxTextures', m))
+    print('xpr', size)
 
 
 # Every copy of the old box in a mesh body goes (the third, after the
@@ -692,6 +738,22 @@ def zone_look(p, z):
         'DistanceFogStart'), z.get('DistanceFogEnd'), [c.get(k) for k in 'RGB'], h, s, b))
 
 
+def place_names(p, dump, m1):
+    """Bots say where they are by the zone's or volume's LocationName, which
+    is still the host's (Refinery Courtyard): the UC1 map's title for all.
+    (Its own zones have names too, but it stands in one host zone.)"""
+    title = ''
+    for line in open(os.path.join(dump, 'properties.jsonl'), encoding='utf8'):
+        if '"class": "LevelInfo"' in line[:200] and line.startswith('{"name": "%s.' % m1):
+            title = json.loads(line)['props'].get('Title') or ''
+    title = (title or m1.split('-', 1)[1]).replace('-', ' ').encode('latin1', 'replace') + b'\0'
+    for e in p.exports:
+        if p.class_of(e) in ('ZoneInfo', 'Volume'):
+            f, t, r = uc2props.read(p, e['data'])
+            set_tag(p, t, 'LocationName', 13, struct.pack('<i', len(title)) + title)
+            e['data'] = uc2props.write(f, t, r)
+
+
 def pawn_lights(p, dump, m1, chunks, offset):
     """Moving actors (pawns, weapons, pickups) take their light from the list
     of lights on the BSP leaf they are in (Model: leaves are (zone, first
@@ -721,7 +783,7 @@ def pawn_lights(p, dump, m1, chunks, offset):
         set_tag(p, t, 'LightRadius', 4, struct.pack('<f', a.get('LightRadius', 64)))
         fx = a.get('LightEffect', 'LE_None')
         set_tag(p, t, 'LightEffect', 1, bytes([LIGHT_EFFECTS.index(fx) if fx in LIGHT_EFFECTS else 0]))
-        drop_tags(p, t, ('bDirectional', 'LightCone'))
+        drop_tags(p, t, ('bDirectional', 'LightCone', 'bCorona'))
         e['data'] = uc2props.write(f, t, r)
         used.append(i)
     # the leaves the UC1 map stands in: its lights, starts and a spread of
@@ -912,6 +974,68 @@ def place_sounds(p, game, dump, m1, out, offset, blank):
         len(xwb) // 1024))
 
 
+def add_slots(p, uma, pb, slots, actors, meshes, n):
+    """n more places for a mesh: copies of the first slot's mesh, actor and
+    StaticMeshInstance with resources of their own. The game finds those by
+    the objects' names."""
+    mi, mesh = slots[0]
+    act = actors[mi][0]
+    ai = next(i + 1 for i, e in enumerate(p.exports) if e is act)
+    f, t, r = uc2props.read(p, act['data'])
+    si = struct.unpack('<i', uc2props.get(p, t, 'StaticMeshInstance').value)[0]
+    empty = pb.append(EMPTY_PB, 16)
+    com = pb.get(mesh + '_0_pb', 1)[0] & 0x7FFFFFFF
+    streams, buffers, new = [], [], []
+    for k in range(n):
+        name, inst = 'clz%d' % k, 'StaticMeshInstance%d' % (9000 + k)
+        m2 = uc1nav.clone(p, mi, name)
+        s2 = uc1nav.clone(p, si, inst)
+        a2 = uc1nav.clone(p, ai, 'StaticMeshActor%d' % (9000 + k))
+        f, t, r = uc2props.read(p, act['data'])
+        uc2props.get(p, t, 'StaticMesh').value = struct.pack('<i', m2)
+        uc2props.get(p, t, 'StaticMeshInstance').value = struct.pack('<i', s2)
+        p.exports[a2 - 1]['data'] = uc2props.write(f, t, r)
+        streams += [('%s_%s' % (name, x), uma.head('%s_%s' % (mesh, x), 'uma')) for x in ('VS', 'CS', 'AS', 'UV0')]
+        streams.append((inst + '_CS', uma.head(p.obj_name(si) + '_CS', 'uma')))
+        buffers.append((name + '_0_pb', struct.pack('<4I', com, len(EMPTY_PB), len(EMPTY_PB), empty)))
+        slots.append((m2, name))
+        meshes.append((m2, name))
+        actors[m2] = [p.exports[a2 - 1]]
+        new.append(a2)
+    uma.add(streams, 'uma')
+    pb.add(buffers, 'pb')
+    uc1nav.add_actors(p, ai, new)
+    print('mesh slots: %d added' % n)
+
+
+def add_textures(p, tex_xpr, like, n):
+    """n more Texture objects: copies of export like, with resources."""
+    head = tex_xpr.head(p.obj_name(like), 'tex')
+    new = [uc1nav.clone(p, like, 'clt%d' % k) for k in range(n)]
+    tex_xpr.add([('clt%d' % k, head) for k in range(n)], 'tex')
+    print('texture slots: %d added' % n)
+    return new
+
+
+def start_teams(dump):
+    """{player start: team}, 0 red, 1 blue."""
+    out = {}
+    for line in open(os.path.join(dump, 'properties.jsonl'), encoding='utf8'):
+        if '"class": "PlayerStart"' in line[:200]:
+            d = json.loads(line)
+            out[d['name']] = int(d['props'].get('TeamNumber') or 0)
+    return out
+
+
+def drop_game(p):
+    """The host's own game type (deathmatch) off its LevelInfo: the stock
+    Capture the Flag maps name none."""
+    e = next(e for e in p.exports if p.class_of(e) == 'LevelInfo')
+    f, t, r = uc2props.read(p, e['data'])
+    t[:] = [x for x in t if isinstance(x, tuple) or p.names[x.name] not in ('DefaultGameType', 'PreCacheGame')]
+    e['data'] = uc2props.write(f, t, r)
+
+
 def import_class(p, package, cls):
     """The (negative) import ref of package.cls, added if missing."""
     names = p.names
@@ -966,7 +1090,23 @@ def lava_steps(patches, tris, rise):
     return out
 
 
-def lava_volumes(p, chunks, offset):
+def kill_box(dump, m1, chunks, offset):
+    """UC1's KillZ, which UC2 ignores, as a box under the whole level (only
+    where the map uses it: the default, KILLZ_None, is for falls out of it)."""
+    for line in open(os.path.join(dump, 'properties.jsonl'), encoding='utf8'):
+        if '"class": "LevelInfo"' in line[:200] and line.startswith('{"name": "%s.' % m1):
+            q = json.loads(line)['props']
+            if q.get('KillZType', 'KILLZ_None') == 'KILLZ_None':
+                return None
+            z = q['KillZ'] + offset[2]
+            pts = [v[0] for _, verts, _ in chunks for v in verts]
+            lo = [min(q[k] for q in pts) + offset[k] - 2000 for k in (0, 1)]
+            hi = [max(q[k] for q in pts) + offset[k] + 2000 for k in (0, 1)]
+            return lo + [z - 1500] + hi + [z]
+    return None
+
+
+def lava_volumes(p, chunks, offset, kill=None):
     """UC1 lava: the host's spare BlockingVolumes become pain-causing
     PhysicsVolumes like the stock pain volumes (UC1_LAVA_CLASS and
     UC1_LAVA_DAMAGE pick others), their box brushes scaled (DrawScale3D)
@@ -998,7 +1138,7 @@ def lava_volumes(p, chunks, offset):
     # as fine as the host has volumes for
     for rise in (30, 40, 60, 90, 130, 200, 1e9):
         steps = lava_steps(boxes, lava, rise)
-        if len(steps) <= len(vols):
+        if len(steps) <= len(vols) - (kill is not None):
             break
     print('lava: %d patches in %d steps of %.0f, %d volumes to use' % (len(boxes), len(steps), rise, len(vols)))
     boxes = steps
@@ -1017,7 +1157,10 @@ def lava_volumes(p, chunks, offset):
     # bridge over the lava by the side rooms (deck 33 above it)
     above = float(os.environ.get('UC1_LAVA_ABOVE', '20'))
     n = 0
-    for b, e in zip(sorted(boxes, key=lambda b: -(b[3] - b[0]) * (b[4] - b[1])), vols):
+    boxes = sorted(boxes, key=lambda b: -(b[3] - b[0]) * (b[4] - b[1]))
+    if kill:
+        boxes.insert(0, kill)
+    for b, e in zip(boxes, vols):
         f, t, r = uc2props.read(p, e['data'])
         brush = struct.unpack('<i', uc2props.get(p, t, 'Brush').value)[0]
         # the brush's own bounding box: its point list keeps stray points the
@@ -1026,7 +1169,9 @@ def lava_volumes(p, chunks, offset):
         lo, hi = model_box(p, brush)
         want_lo = [b[0], b[1], b[5] - below]
         want_hi = [b[3], b[4], b[5] + above]
-        print('lava patch %s..%s' % (','.join('%.0f' % x for x in want_lo), ','.join('%.0f' % x for x in want_hi)))
+        if b is kill:
+            want_lo, want_hi = b[:3], b[3:]
+        print('%s %s..%s' % ('fall death box' if b is kill else 'lava patch', ','.join('%.0f' % x for x in want_lo), ','.join('%.0f' % x for x in want_hi)))
         scale = [(want_hi[k] - want_lo[k]) / max(hi[k] - lo[k], 1.0) for k in range(3)]
         drop_tags(p, t, ('Touching', 'MaterialType', 'bBlockActors', 'bBlockPlayers',
                          'bBlockZeroExtentTraces', 'bBlockNonZeroExtentTraces', 'bBlockKarma'))
@@ -1037,12 +1182,13 @@ def lava_volumes(p, chunks, offset):
         set_tag(p, t, 'Location', 10, struct.pack('<3f', *[(want_lo[k] + want_hi[k]) / 2 for k in range(3)]),
                 'Vector')
         set_tag(p, t, 'bPainCausing', 3, True)
-        set_tag(p, t, 'DamagePerSec', 4, struct.pack('<f', dps))
+        set_tag(p, t, 'DamagePerSec', 4, struct.pack('<f', 2000.0 if b is kill else dps))
         if dtype is not None:
             set_tag(p, t, 'DamageType', 5, struct.pack('<i', dtype))
         # an orange view fog with the camera in the lava
         fog = [float(x) for x in os.environ.get('UC1_LAVA_FOG', '0.6,0.18,0.02').split(',')]
-        set_tag(p, t, 'ViewFog', 10, struct.pack('<3f', *fog), 'Vector')
+        if b is not kill:
+            set_tag(p, t, 'ViewFog', 10, struct.pack('<3f', *fog), 'Vector')
         # the script state frame names the class twice (Node, StateNode):
         # left as BlockingVolume, the old class's script runs
         f = struct.pack('<2i', cls, cls) + bytes(f[8:])
@@ -1205,6 +1351,10 @@ def blend_shader(p, i, ti, blend, two, vcol=0):
     set_tag(p, t, 'Diffuse', 5, struct.pack('<i', ti))
     if blend == 'alpha':
         set_tag(p, t, 'Opacity', 5, struct.pack('<i', ti))
+    elif blend == 'lit':
+        # full bright where its alpha is
+        set_tag(p, t, 'SelfIllumination', 5, struct.pack('<i', ti))
+        set_tag(p, t, 'SelfIlluminationMask', 5, struct.pack('<i', ti))
     elif blend == 'vcol':
         set_tag(p, t, 'Opacity', 5, struct.pack('<i', vcol))
     else:
@@ -1213,6 +1363,33 @@ def blend_shader(p, i, ti, blend, two, vcol=0):
         set_tag(p, t, 'TwoSided', 3, True)
     e['data'] = uc2props.write(f, t, r)
     return i
+
+
+def place_coronas(p, glows, tex_slot, offset, region):
+    """UC1's light glows as Lights of their own that shed none: UC2 draws a
+    Light with bCorona the same way, and has a couple in Acid Rain."""
+    first = next(i + 1 for i, e in enumerate(p.exports) if p.class_of(e) == 'Light')
+    new = []
+    for k, (at, tex, q) in enumerate(glows):
+        i = uc1nav.clone(p, first, 'Light%d' % (5000 + k))
+        e = p.exports[i - 1]
+        f, t, r = uc2props.read(p, e['data'])
+        keep = ('Level', 'Tag', 'PhysicsVolume', 'Region', 'AffectType')
+        t[:] = [x for x in t if isinstance(x, tuple) or p.names[x.name] in keep]
+        uc2props.get(p, t, 'Region').value = region
+        set_tag(p, t, 'bCorona', 3, True)
+        for name, v in (('MinCoronaSize', q.get('MinCoronaSize', 0)), ('MaxCoronaSize', q.get('MaxCoronaSize', 1000)),
+                        ('DrawScale', q.get('DrawScale', 1)), ('LightBrightness', 0), ('LightRadius', 1e6)):
+            set_tag(p, t, name, 4, struct.pack('<f', v))
+        for name in ('LightHue', 'LightSaturation'):
+            set_tag(p, t, name, 1, bytes([int(q.get(name, 0)) & 255]))
+        set_tag(p, t, 'Location', 10, struct.pack('<3f', *[at[j] + offset[j] for j in range(3)]), 'Vector')
+        set_tag(p, t, 'Skins', 9, struct.pack('<2i', 1, tex_slot[tex]))
+        set_tag(p, t, 'Style', 1, bytes([3]))
+        e['data'] = uc2props.write(f, t, r)
+        new.append(i)
+    uc1nav.add_actors(p, first, new)
+    print('light glows: %d, pictures %s' % (len(new), ', '.join(sorted({g[1].split('.')[-1] for g in glows}))))
 
 
 def place_emitters(p, fx, tex_slot, offset):

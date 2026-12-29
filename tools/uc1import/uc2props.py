@@ -2,7 +2,7 @@
 
 An actor's bytes are a 22-byte state frame (exports with RF_HasStack,
 0x02000000), then tags, each:
-  u8 (0 or 1, meaning unknown; kept as read), i32 name, u8 info (type in the
+  u8 (0, or 1 at the end of the list; kept as read), i32 name, u8 info (type in the
   low 4 bits, size class in bits 4-6, bit 7 = array index follows, or a
   bool's value), [i32 struct name], [size: u8/u16/u32 for size classes
   5/6/7; classes 0-4 are 1, 2, 4, 12, 16 bytes], [u8 array index], value
@@ -36,7 +36,7 @@ def read(pkg, b, o=None):
     frame, tags, names = b[:o], [], pkg.names
     while True:
         lead = b[o]; n = struct.unpack_from('<i', b, o + 1)[0]; o += 5
-        if names[n] == 'None': break
+        if lead == 1 or names[n] == 'None': break
         info = b[o]; o += 1
         t, sc, hi = info & 15, (info >> 4) & 7, info & 0x80
         st = None

@@ -111,7 +111,7 @@ def lift_points(p, acts, lifts, uc1, offset, lift, set_tag):
             kf = uc2props.get(p, t, 'SuggestedKeyFrame')
             key = c if c == 'LiftCenter' else kf.value[0] if kf else 0
             group.setdefault(struct.unpack('<i', ml.value)[0], {})[key] = i + 1
-    pos, links, centres = {}, [], set()
+    pos, links, centres, names = {}, [], set(), {}
     for l in lifts:
         g = group.get(l.get('mover'))
         if not g or 'LiftCenter' not in g:
@@ -123,6 +123,7 @@ def lift_points(p, acts, lifts, uc1, offset, lift, set_tag):
         ci = g['LiftCenter']
         pos[ci] = uc1(centre)
         centres.add(ci)
+        names[centre['name']] = ci
         e = p.exports[ci - 1]
         f, t, r = uc2props.read(p, e['data'])
         rel = struct.pack('<3f', *[pos[ci][k] - l['loc'][k] - offset[k] for k in range(3)])
@@ -137,14 +138,255 @@ def lift_points(p, acts, lifts, uc1, offset, lift, set_tag):
             x = g.get(int(a.get('SuggestedKeyFrame') or 0)) if a['cls'] == 'LiftExit' else None
             if x and x not in pos:
                 pos[x] = uc1(a)
+                names[a['name']] = x
                 d = math.dist(pos[x], pos[ci])
                 links += [(d, x, ci), (d, ci, x)]
                 n += 1
         print('lift %s: bot centre and %d exits' % (l['name'], n))
-    return pos, links, centres
+    return pos, links, centres, names
 
 
-def build(p, dump, m1, chunks, offset, set_tag, lift=40.0, lifts=()):
+def clone(p, i, name):
+    """A new export like export i."""
+    e = p.exports[i - 1]
+    n = {k: v for k, v in e.items() if k not in ('orig', 'off')}
+    n['name'] = p.name_index(name)
+    p.exports.append(n)
+    return len(p.exports)
+
+
+def add_points(p, n, set_tag):
+    """n more PathNodes: copies of one of the host's, in the level's actor
+    list next to it and in its chain of navigation points."""
+    i = next(i + 1 for i, e in enumerate(p.exports) if p.class_of(e) == 'PathNode')
+    used = {p.names[e['name']] for e in p.exports}
+    new, k = [], 0
+    while len(new) < n:
+        k += 1
+        if 'PathNode%d' % (1000 + k) not in used:
+            new.append(clone(p, i, 'PathNode%d' % (1000 + k)))
+    f, t, r = uc2props.read(p, p.exports[i - 1]['data'])
+    after = uc2props.get(p, t, 'nextNavigationPoint').value
+    for a, b in zip([i] + new, new + [None]):
+        e = p.exports[a - 1]
+        f, t, r = uc2props.read(p, e['data'])
+        uc2props.get(p, t, 'nextNavigationPoint').value = struct.pack('<i', b) if b else after
+        e['data'] = uc2props.write(f, t, r)
+    add_actors(p, i, new)
+    return new
+
+
+def add_actors(p, after, new):
+    """Exports new into the level's list of actors, behind export after."""
+    # the level: a byte, 0, then the actors: their number twice and their refs
+    lv = next(e for e in p.exports if p.class_of(e) == 'Level')
+    d = lv['data']
+    c = struct.unpack_from('<i', d, 5)[0]
+    acts = list(struct.unpack_from('<%di' % c, d, 13))
+    at = acts.index(after) + 1
+    acts[at:at] = new
+    lv['data'] = d[:5] + struct.pack('<ii%di' % len(acts), len(acts), len(acts), *acts) + d[13 + 4 * c:]
+
+
+def teleporters(p, dump, m1, names, set_tag, import_class):
+    """UC1's Teleporters as UC2's own: {name: (export, URL, tag)}."""
+    if not names:
+        return {}
+    props = {}
+    for line in open(os.path.join(dump, 'properties.jsonl'), encoding='utf8'):
+        if '"class": "Teleporter"' in line[:200]:
+            d = json.loads(line)
+            props[d['name']] = d['props']
+    cls = import_class(p, 'Engine', 'Teleporter')
+    out = {}
+    for n, i in zip(names, add_points(p, len(names), set_tag)):
+        e, q = p.exports[i - 1], props[n]
+        e['cls'] = cls
+        e['name'] = p.name_index('Teleporter%d' % (1000 + len(out)))
+        f, t, r = uc2props.read(p, e['data'])
+        f = struct.pack('<2i', cls, cls) + bytes(f[8:])
+        url = (q.get('URL') or '').encode('latin1') + b'\0'
+        set_tag(p, t, 'URL', 13, struct.pack('<i', len(url)) + url)
+        set_tag(p, t, 'Tag', 6, struct.pack('<i', p.name_index(q['Tag'])))
+        for k in ('CollisionRadius', 'CollisionHeight'):
+            set_tag(p, t, k, 4, struct.pack('<f', q[k]))
+        set_tag(p, t, 'bChangesYaw', 3, bool(q.get('bChangesYaw')))
+        v = q.get('TargetVelocity') or {}
+        if any(v.values()):
+            set_tag(p, t, 'TargetVelocity', 10, struct.pack('<3f', *[v[c] for c in 'XYZ']), 'Vector')
+        yaw = (q.get('Rotation') or {}).get('Yaw', 0)
+        set_tag(p, t, 'Rotation', 10, struct.pack('<3i', 0, yaw, 0), 'Rotator')
+        e['data'] = uc2props.write(f, t, r)
+        out[n] = (i, q.get('URL') or '', q['Tag'])
+        print('teleporter %s: tag %s, to "%s"' % (n, q['Tag'], q.get('URL') or ''))
+    return out
+
+
+FLAGS = {'xRedFlagBase': ('UCCTFRedFlagBase', 'REDFLAG'), 'xBlueFlagBase': ('UCCTFBlueFlagBase', 'blueFLAG')}
+FLAG_UP = 15      # UC2's bases stand 95 over the floor, UC1's 80
+
+
+def flag_bases(p, by, set_tag, import_class):
+    """UC1's flag bases as UC2's own: {name: export}."""
+    names = [n for n in by if by[n]['cls'] in FLAGS]
+    out = {}
+    for n, i in zip(names, add_points(p, len(names), set_tag) if names else ()):
+        cls, tag = FLAGS[by[n]['cls']]
+        e, ref = p.exports[i - 1], import_class(p, 'UCEffects', cls)
+        e['cls'] = ref
+        e['name'] = p.name_index(cls + '0')
+        f, t, r = uc2props.read(p, e['data'])
+        f = struct.pack('<2i', ref, ref) + bytes(f[8:])
+        set_tag(p, t, 'Tag', 6, struct.pack('<i', p.name_index(tag)))
+        e['data'] = uc2props.write(f, t, r)
+        out[n] = i
+    if out:
+        print('flag bases: %s' % ', '.join(out))
+    return out
+
+
+def uc1_specs(dump, m1):
+    """UC1's own ReachSpecs: (from, to, distance, flags, radius)."""
+    out = []
+    for line in open(os.path.join(dump, 'properties.jsonl'), encoding='utf8'):
+        if '"class": "ReachSpec"' in line[:200]:
+            q = json.loads(line)['props']
+            if q.get('Start') and q.get('End') and q['Start'].startswith(m1 + '.') and not q.get('bPruned'):
+                out.append((q['Start'], q['End'], q['Distance'], q['reachFlags'], q['CollisionRadius']))
+    return out
+
+
+JUMP_UP = 100     # how far up a forced (jump) link may go: UC2's bots don't know UC1's jump spots
+
+
+def build_uc1(p, dump, m1, offset, set_tag, lift, acts, uc1, nav, pos, lift_links, centres, names, import_class):
+    """UC1's own routes: a point for each of its navigation points, a spec
+    for each of its links. False if the dump has none."""
+    specs1 = uc1_specs(dump, m1)
+    by = {a['name']: a for a in acts}
+    used = [n for n in dict.fromkeys(n for s in specs1 for n in s[:2]) if n in by and by[n].get('Location')]
+    if len(used) < 10:
+        return False
+    # a UC1 lift with no host points has no way up
+    used = [n for n in used if n in names or by[n]['cls'] != 'LiftCenter']
+    ids = dict(names)
+    taken = set(names.values())
+    # starts and pickup spots already stand on some of them
+    for n in used:
+        if n not in ids:
+            q = uc1(by[n])
+            d, i = min(((math.dist(q[:2], pos[i][:2]), i) for i in pos
+                        if i not in taken and abs(pos[i][2] - q[2]) < 100), default=(1e9, 0))
+            if d < 48:
+                ids[n] = i
+                taken.add(i)
+    rest = [n for n in used if n not in ids]
+    # teleporters are points of their own kind, always new
+    tele = teleporters(p, dump, m1, [n for n in by if by[n]['cls'] == 'Teleporter'], set_tag, import_class)
+    for n, (i, url, tag) in tele.items():
+        if n in ids:
+            pos.pop(ids[n], None)
+        ids[n] = i
+        nav.append((i, p.exports[i - 1]))
+        pos[i] = uc1(by[n])
+    flags = flag_bases(p, by, set_tag, import_class) if m1.startswith('CTF-') else {}
+    for n, i in flags.items():
+        if n in ids:
+            pos.pop(ids[n], None)
+        ids[n] = i
+        nav.append((i, p.exports[i - 1]))
+        q = uc1(by[n])
+        pos[i] = (q[0], q[1], q[2] - lift + FLAG_UP)
+    rest = [n for n in rest if n not in tele and n not in flags]
+    spare = [i for i, e in nav if i not in pos and p.class_of(e) == 'PathNode']
+    extra = max(0, len(rest) - len(spare))
+    if extra:
+        new = add_points(p, extra, set_tag)
+        nav += [(i, p.exports[i - 1]) for i in new]
+        spare += new
+    for n, i in zip(rest, spare):
+        ids[n] = i
+        pos[i] = uc1(by[n])
+    links = {(a, b): (d, 32, 120) for d, a, b in lift_links}
+    for i, url, tag in tele.values():
+        for j, _, tag2 in tele.values():
+            if url and tag2.lower() == url.lower():
+                links[i, j] = (100, 32, 120)
+    steep = 0
+    for a, b, d, how, rad in specs1:
+        if a not in ids or b not in ids or ids[a] == ids[b] or how & 128:
+            continue
+        if how & 256:
+            if by[b]['Location']['Z'] - by[a]['Location']['Z'] > JUMP_UP:
+                steep += 1
+                continue
+            how = 9
+        links.setdefault((ids[a], ids[b]), (d, how, rad))
+    # host points UC1 has none for (extra starts, pickups on weapon bases)
+    # join their nearest points
+    linked = {i for l in links for i in l}
+    for i in sorted(pos):
+        if i not in linked and i not in centres:
+            near = sorted((math.dist(pos[i], pos[j]), j) for j in linked if j != i)[:2]
+            for d, j in near:
+                links.setdefault((i, j), (d, 1, 40))
+                links.setdefault((j, i), (d, 1, 40))
+    tmpl = [i + 1 for i, e in enumerate(p.exports) if p.class_of(e) == 'ReachSpec']
+    tmpl = [i for i in tmpl if all(uc2props.get(p, uc2props.read(p, p.exports[i - 1]['data'], 0)[1], k)
+                                   for k in ('Distance', 'CollisionRadius', 'CollisionHeight', 'reachFlags', 'Start', 'End'))]
+    k = 0
+    n0 = len(tmpl)
+    while len(tmpl) < len(links):
+        k += 1
+        tmpl.append(clone(p, tmpl[0], 'ReachSpec%d' % (20000 + k)))
+    out = {i: [] for i, _ in nav}
+    for (s, t), i in zip(sorted(links), tmpl):
+        d, how, rad = links[s, t]
+        e = p.exports[i - 1]
+        f, tg, r = uc2props.read(p, e['data'], 0)
+        for name, val in (('Distance', int(d)), ('Start', s), ('End', t), ('CollisionRadius', min(int(rad), 120)),
+                          ('CollisionHeight', 120), ('reachFlags', how)):
+            uc2props.get(p, tg, name).value = struct.pack('<i', val)
+        e['data'] = uc2props.write(f, tg, r)
+        out[s].append(i)
+    place(p, nav, pos, out, set_tag)
+    # how many of the points can all reach each other?
+    def reach(adj, i):
+        seen, st = {i}, [i]
+        while st:
+            for v in adj.get(st.pop(), ()):
+                if v not in seen:
+                    seen.add(v); st.append(v)
+        return seen
+    fw, bw = {}, {}
+    for a, b in links:
+        fw.setdefault(a, []).append(b); bw.setdefault(b, []).append(a)
+    left, groups = set(pos), []
+    while left:
+        i = min(left)
+        g = (reach(fw, i) & reach(bw, i) & left) | {i}
+        groups.append(len(g)); left -= g
+    groups.sort(reverse=True)
+    print('paths: UC1\'s own, %d points (%d new), %d links (%d new), %d jumps up left out, groups %s'
+          % (len(pos), extra, len(links), max(0, len(links) - n0), steep, groups[:8]))
+    return True
+
+
+def place(p, nav, pos, out, set_tag):
+    """Each point at its place with its list of specs; the unused far below."""
+    for i, e in nav:
+        f, t, r = uc2props.read(p, e['data'])
+        pl = uc2props.get(p, t, 'PathList')
+        if pl is not None:
+            pl.value = struct.pack('<i%di' % len(out[i]), len(out[i]), *out[i])
+        if i not in pos:
+            set_tag(p, t, 'Location', 10, struct.pack('<3f', 0.0, 0.0, -60000.0), 'Vector')
+        elif p.class_of(e) != 'PlayerStart':
+            set_tag(p, t, 'Location', 10, struct.pack('<3f', *pos[i]), 'Vector')
+        e['data'] = uc2props.write(f, t, r)
+
+
+def build(p, dump, m1, chunks, offset, set_tag, lift=40.0, lifts=(), import_class=None):
     acts = json.load(open(os.path.join(dump, 'level', m1, 'actors.json')))
     off = offset
     uc1 = lambda a: (a['Location']['X'] + off[0], a['Location']['Y'] + off[1], a['Location']['Z'] + off[2] + lift)
@@ -159,7 +401,7 @@ def build(p, dump, m1, chunks, offset, set_tag, lift=40.0, lifts=()):
                 props.setdefault(d['name'], d['props'])
     lacts = [dict(props[a['name']], cls=a['cls'], name=a['name'], Location=a['Location'])
              for a in acts if a['name'] in props]
-    pos, lift_links, centres = lift_points(p, lacts, lifts, uc1, offset, lift, set_tag)
+    pos, lift_links, centres, names = lift_points(p, lacts, lifts, uc1, offset, lift, set_tag)
     # InventorySpots follow their pickups; PlayerStarts are already moved
     for i, e in nav:
         f, t, r = uc2props.read(p, e['data'])
@@ -175,6 +417,9 @@ def build(p, dump, m1, chunks, offset, set_tag, lift=40.0, lifts=()):
                     l = _f(p, tt, 'Location')
                     if l and l[2] > -50000:
                         pos[i] = l
+    if os.environ.get('UC1_NAV_OWN', '1') == '1' and \
+            build_uc1(p, dump, m1, offset, set_tag, lift, acts, uc1, nav, pos, lift_links, centres, names, import_class):
+        return
     # PathNodes (then any spare points) take the UC1 path spots
     spots = [uc1(a) for a in acts if a['cls'] in ('PathNode', 'JumpSpot')]
     taken = list(pos.values())
@@ -239,17 +484,7 @@ def build(p, dump, m1, chunks, offset, set_tag, lift=40.0, lifts=()):
         e['data'] = uc2props.write(f, tg, r)
         out[s].append(specs[k])
         k += 1
-    for i, e in nav:
-        f, t, r = uc2props.read(p, e['data'])
-        pl = uc2props.get(p, t, 'PathList')
-        if pl is not None:
-            pl.value = struct.pack('<i%di' % len(out[i]), len(out[i]), *out[i])
-        if i in pos:
-            if p.class_of(e) != 'PlayerStart':
-                set_tag(p, t, 'Location', 10, struct.pack('<3f', *pos[i]), 'Vector')
-        else:
-            set_tag(p, t, 'Location', 10, struct.pack('<3f', 0.0, 0.0, -60000.0), 'Vector')
-        e['data'] = uc2props.write(f, t, r)
+    place(p, nav, pos, out, set_tag)
     # how connected is it?
     seen, comps = set(), []
     for i in ids:

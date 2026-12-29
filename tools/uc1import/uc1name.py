@@ -24,7 +24,8 @@ def bank_name(m1):
 
 def new_name(m1):
     kind, rest = m1.split('-', 1)
-    return '%s-UC1%s' % (kind, rest)
+    # Bombing Run and Domination aren't in UC2: those maps are arenas
+    return '%s-UC1%s' % ('CTF' if kind == 'CTF' else 'DM', rest)
 
 
 def rename_bank(built, mod, bank):

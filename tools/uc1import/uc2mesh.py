@@ -59,6 +59,47 @@ class Xpr:
         self.d += blob
         return off
 
+    def head(self, name, kind):
+        """A resource's whole header: 20 bytes of a texture ('tex'), 8 of a
+        vertex stream ('uma'), 16 of a pushbuffer ('pb') and its data if
+        that follows."""
+        o = self.res[name]
+        n = {'tex': 20, 'uma': 8, 'pb': 16}[kind]
+        if kind == 'pb' and self.get(name, 1)[0] & 0x80000000:
+            n += (self.get(name, 2)[1] + 3) & ~3
+        return bytes(self.d[o:o + n])
+
+    def add(self, items, kind):
+        """New resources, [(name, header)], after the ones here. The header
+        block: a directory of (name, header) offsets, a 0, the names, the
+        headers in the same order, -1, then 0xAD up to a page."""
+        n = len(self.res)
+        names = list(self.res)
+        first, last = self.res[names[0]], self.res[names[-1]]
+        heads = bytes(self.d[first:last]) + self.head(names[-1], kind)
+        rel = [self.res[k] - first for k in names]
+        for k, h in items:
+            names.append(k)
+            rel.append(len(heads))
+            heads += h
+        at, pool, where = 4 + 8 * len(names) + 4, b'', []
+        for k in names:
+            where.append(at + len(pool))
+            pool += k.encode('latin1') + b'\0'
+        while (at + len(pool)) % 16:
+            pool += b'\0'
+        base = at + len(pool)
+        block = struct.pack('<I', len(names))
+        block += b''.join(struct.pack('<II', w, base + r) for w, r in zip(where, rel))
+        block += bytes(4) + pool + heads + b'\xff' * 4
+        hs = (12 + len(block) + 4095) & ~4095
+        block += b'\xad' * (hs - 12 - len(block))
+        self.d = self.d[:12] + bytearray(block) + self.d[self.hs:]
+        self.hs = hs
+        struct.pack_into('<I', self.d, 8, hs)
+        self.res = {k: 12 + base + r for k, r in zip(names, rel)}
+        return len(names) - n
+
     def repack(self, size_of, n=2, align=16, off_i=1, skip=lambda h: False):
         """Rebuild the data block with only what the headers point at
         (size_of(name, header) gives each one's bytes); appended data
@@ -88,6 +129,32 @@ class Xpr:
         struct.pack_into('<I', self.d, 4, len(self.d))
         open(path, 'wb').write(self.d)
         return len(self.d)
+
+
+def copy_flags(donor, target):
+    """The Capture the Flag flags' meshes and pictures, which each stock CTF
+    map carries in its own files, from map path donor to map path target
+    (both without .xpr). Without them the game draws from no buffer and
+    crashes as the match starts."""
+    for ext, kind in (('', 'tex'), ('_pb', 'pb'), ('_uma', 'uma')):
+        a, b = Xpr(donor + ext + '.xpr'), Xpr(target + ext + '.xpr')
+        offs = sorted({a.get(k)[1] for k in a.res} | {len(a.d) - a.hs}) if kind != 'pb' else []
+        items = []
+        for k in a.res:
+            if 'CTF_' not in k or 'lag' not in k or k in b.res:
+                continue
+            h = bytearray(a.head(k, kind))
+            if kind != 'pb':
+                count, o = struct.unpack_from('<II', h)
+                size = offs[offs.index(o) + 1] - o
+                if kind == 'uma':
+                    size = count * {'VS': 10, 'CS': 4, 'AS': 4, 'UV0': 8}[k.rsplit('_', 1)[1]]
+                struct.pack_into('<I', h, 4, b.append(a.data(o, size), 128 if kind == 'tex' else 16))
+            elif not h[3] & 0x80:
+                raise ValueError('%s: its pushbuffer is not beside its header' % k)
+            items.append((k, bytes(h)))
+        print('flags%s: %d resources' % (ext, b.add(items, kind)))
+        b.write(target + ext + '.xpr')
 
 
 # ── geometry ──
@@ -126,6 +193,10 @@ def read_obj(path):
 def bounds(verts):
     lo = [min(v[0][i] for v in verts) for i in range(3)]
     hi = [max(v[0][i] for v in verts) for i in range(3)]
+    # a box with no thickness is never in view: a sky's flat top stayed black
+    for i in range(3):
+        if hi[i] - lo[i] < 4:
+            lo[i], hi[i] = lo[i] - 2, hi[i] + 2
     c = [(lo[i] + hi[i]) / 2 for i in range(3)]
     e = [max((hi[i] - lo[i]) / 2, 1e-3) for i in range(3)]
     r = max(math.dist(v[0], c) for v in verts)
