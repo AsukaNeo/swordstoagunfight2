@@ -28,6 +28,9 @@ import subprocess
 import sys
 import zipfile
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import make_uc1tool
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 TOOLKIT = os.path.abspath(os.path.join(ROOT, "..", "xboxrecomp"))
 BUILD = os.path.join(ROOT, "build-release")
@@ -55,9 +58,13 @@ def runtime_dlls():
 
 
 # Published name -> source. Nothing else may be in the zip.
-def allow_list(game_exe):
+def allow_list(game_exe, maps_exe, tool):
     return {
         "swordstoagunfight2.exe": game_exe,
+        # The Unreal Championship map import and the Python that runs it.
+        "uc1_maps.exe": maps_exe,
+        **{"uc1tool/" + os.path.relpath(os.path.join(a, f), tool).replace(os.sep, "/"): os.path.join(a, f)
+           for a, _, fs in os.walk(tool) for f in sorted(fs)},
         "README.txt": None,                     # generated
         # How RecompLauncher sets the game up; the game itself never reads it.
         "recomplauncher.json": os.path.join(ROOT, "recomplauncher.json"),
@@ -151,7 +158,7 @@ def main():
     args = ap.parse_args()
     version = args.version
 
-    dirty = ["game repo: " + l for l in uncommitted(ROOT, ["src", "CMakeLists.txt", "patches", "seeds"])]
+    dirty = ["game repo: " + l for l in uncommitted(ROOT, ["src", "tools/uc1import", "CMakeLists.txt", "patches", "seeds"])]
     if dirty:
         print("uncommitted source changes:\n  " + "\n  ".join(dirty))
         if not args.allow_dirty:
@@ -162,22 +169,32 @@ def main():
     if not args.skip_build:
         run(["cmake", "-S", ".", "-B", BUILD, "-A", "x64", "-DSTG_RELEASE=ON",
              "-DSTG_VERSION=" + version])
-        run(["cmake", "--build", BUILD, "--config", "Release", "--target", "swordstoagunfight2", "--", "-m"])
+        run(["cmake", "--build", BUILD, "--config", "Release", "--target", "swordstoagunfight2",
+             "uc1_maps", "--", "-m"])
     game = os.path.join(BUILD, "Release", "swordstoagunfight2.exe")
     if not os.path.isfile(game):
         sys.exit("no release exe at %s; build it first" % game)
+    maps = os.path.join(BUILD, "Release", "uc1_maps.exe")
+    if not os.path.isfile(maps):
+        sys.exit("no %s; build it first" % maps)
+    tool = os.path.join(BUILD, "uc1tool")
+    if os.path.isdir(tool):
+        shutil.rmtree(tool)
+    run([make_uc1tool.python(), "-B", os.path.join("tools", "make_uc1tool.py"), tool])
 
     name = "swordstoagunfight2-%s" % version
     stage = os.path.join(DIST, name)
     if os.path.isdir(stage):
         shutil.rmtree(stage)
     os.makedirs(os.path.join(stage, "licenses"))
-    files = allow_list(game)
+    files = allow_list(game, maps, tool)
     for dest, src in files.items():
         if src:
             if not os.path.isfile(src):
                 sys.exit("missing %s (for %s)" % (src, dest))
-            shutil.copyfile(src, os.path.join(stage, *dest.split("/")))
+            to = os.path.join(stage, *dest.split("/"))
+            os.makedirs(os.path.dirname(to), exist_ok=True)
+            shutil.copyfile(src, to)
     readme = open(os.path.join(ROOT, "tools", "release_readme.txt"), encoding="utf-8").read()
     with open(os.path.join(stage, "README.txt"), "w", encoding="utf-8", newline="\r\n") as f:
         f.write(readme.replace("{version}", version))
@@ -189,7 +206,7 @@ def main():
         for dest in files:
             z.write(os.path.join(stage, *dest.split("/")), name + "/" + dest)
 
-    problems = verify(zip_path, list(files), (game,), args.xbe)
+    problems = verify(zip_path, list(files), (game, maps), args.xbe)
     if problems:
         for p in problems:
             print("PROBLEM:", p)

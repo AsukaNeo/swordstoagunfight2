@@ -5,6 +5,13 @@ can be converted for Swords to a Gunfight 2. They read your own copy of UC1;
 nothing from the game is included here, and outputs (`*.bin`, `*.pkl`) stay
 out of git.
 
+**`uc1setup.py [UC1 disc image, folder or default.xbe]` does all of it**: every
+map, from the disc to the mod folder, several at a time, going on where it
+stopped. It holds where each map stands in Acid Rain. Players get it as
+`uc1_maps.exe` (`src/setup/uc1maps.c`) with a Python of its own in `uc1tool`
+(`tools/make_uc1tool.py`). `uc2host.py` unpacks Acid Rain itself and `xdvd.py`
+reads disc images. The same disc gives the same files on every PC.
+
 | Tool | What it does |
 |---|---|
 | `unlin.py <map.lin> <out.bin>` | Inflates a `.lin` (zlib, 16 KiB chunks: `u32 size, u32 packed, data`) |

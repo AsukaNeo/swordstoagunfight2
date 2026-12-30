@@ -1209,6 +1209,7 @@ class Level:
         are shared (same()); each chunk under max_tris triangles and
         max_verts vertices. With cell, a texture's triangles are also cut
         by the cube of that size their middle is in."""
+        known = self.__dict__.setdefault('_known', {})      # a corner's id -> it, same()
         out = []
         groups = []
         if cell and not hasattr(self, 'lo'):
@@ -1233,7 +1234,15 @@ class Level:
                     cv, ct, index = [], [], {}
                 tri = []
                 for i in t:
-                    key = same(verts[i]) if DEDUPE else (len(cv),)
+                    v = verts[i]
+                    if DEDUPE:
+                        # (the same corners are asked for up to four times)
+                        k = known.get(id(v))
+                        if k is None or k[0] is not v:
+                            k = known[id(v)] = v, same(v)
+                        key = k[1]
+                    else:
+                        key = (len(cv),)
                     if key not in index:
                         index[key] = len(cv)
                         cv.append(verts[i])
@@ -1349,24 +1358,33 @@ def _casters(lv):
     return lv._casters
 
 
-def _lit(P, L, T):
+def _lit(P, L, T, lo, hi):
     """Which points P (n, 3) see the light at L: no triangle of T (m, 3, 3)
     crosses the segment between (Moller-Trumbore, either face)."""
     import numpy as np
     seen = np.ones(len(P), bool)
     if not len(T) or not len(P):
         return seen
-    if len(P) > 1 and len(T) > 64:
+    for size in (1024.0, 256.0):
+        if len(P) < 2 or len(T) <= 64:
+            break
         # by blocks of points, each against only the triangles that reach
-        # into the box round it and the light
-        key = np.floor(P / 256.0).astype(int)
+        # into the box round it and the light (lo, hi: each triangle's box,
+        # an axis a row); big blocks first, so the small ones have few to sift
+        key = np.floor(P / size).astype(int)
         order = np.lexsort(key.T)
         cut = np.nonzero(np.any(np.diff(key[order], axis=0), axis=1))[0] + 1
-        lo, hi = T.min(1), T.max(1)
+        if size > 256 and not len(cut):
+            continue
         for idx in np.split(order, cut):
             Q = P[idx]
             a, b = np.minimum(Q.min(0), L) - 1, np.maximum(Q.max(0), L) + 1
-            seen[idx] = _segments(Q, L, T[(lo <= b).all(1) & (hi >= a).all(1)])
+            k = np.nonzero((lo[0] <= b[0]) & (hi[0] >= a[0]) & (lo[1] <= b[1])
+                           & (hi[1] >= a[1]) & (lo[2] <= b[2]) & (hi[2] >= a[2]))[0]
+            if size > 256:
+                seen[idx] = _lit(Q, L, T[k], lo[:, k], hi[:, k])
+            else:
+                seen[idx] = _segments(Q, L, T[k])
         return seen
     return _segments(P, L, T)
 
@@ -1376,23 +1394,26 @@ def _segments(P, L, T):
     seen = np.ones(len(P), bool)
     if not len(T):
         return seen
-    e1, e2 = T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]
+    # an axis at a time: numpy's cross and sum took five times as long
+    A, E1, E2 = T[:, 0].T, (T[:, 1] - T[:, 0]).T, (T[:, 2] - T[:, 0]).T
+    (e1x, e1y, e1z), (e2x, e2y, e2z) = E1, E2
     # small blocks stay in the processor's cache (and big ones crashed
     # Python on DM-Osiris2)
-    step = max(1, 100000 // len(T))
+    step = max(1, 60000 // len(T))
     for k in range(0, len(P), step):
-        O = P[k:k + step][:, None, :]                    # (b, 1, 3)
-        D = L[None, None, :] - O                         # (b, 1, 3)
-        h = np.cross(D, e2[None])                        # (b, m, 3)
-        a = (e1[None] * h).sum(2)
+        O = P[k:k + step].T[:, :, None]                  # 3 of (b, 1)
+        dx, dy, dz = (L[i] - O[i] for i in range(3))
+        hx, hy, hz = dy * e2z - dz * e2y, dz * e2x - dx * e2z, dx * e2y - dy * e2x    # (b, m)
+        a = e1x * hx + e1y * hy + e1z * hz
         ok = np.abs(a) > 1e-6
         f = np.where(ok, 1.0 / np.where(ok, a, 1.0), 0.0)
-        sv = O - T[None, :, 0]
-        u = f * (sv * h).sum(2)
-        q = np.cross(sv, e1[None])
-        v = f * (D * q).sum(2)
-        t = f * (e2[None] * q).sum(2)
-        hit = ok & (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 1e-3) & (t < 0.999)
+        sx, sy, sz = (O[i] - A[i] for i in range(3))
+        u = f * (sx * hx + sy * hy + sz * hz)
+        ok &= (u >= 0) & (u <= 1.001)
+        qx, qy, qz = sy * e1z - sz * e1y, sz * e1x - sx * e1z, sx * e1y - sy * e1x
+        v = f * (dx * qx + dy * qy + dz * qz)
+        t = f * (e2x * qx + e2y * qy + e2z * qz)
+        hit = ok & (v >= 0) & (u + v <= 1) & (t > 1e-3) & (t < 0.999)
         seen[k:k + step] = ~hit.any(1)
     return seen
 
@@ -1483,6 +1504,8 @@ def bake_light(lv, verts, scale=1.0):
                     & (np.abs((P - q[0]) @ n) < 1) & (np.abs(N @ n) > 0.99))
     shadows = os.environ.get('UC1_SHADOWS', '1') == '1'
     T = _casters(lv) if shadows else None
+    if not hasattr(lv, '_near'):
+        lv._near, lv._box = {}, None
 
     def one(a):
         L = np.array(vec(a['Location']), np.float32)
@@ -1504,10 +1527,16 @@ def bake_light(lv, verts, scale=1.0):
             idx = np.nonzero((f > 0) & ~has & ~cloth)[0]
             if len(idx):
                 # only triangles that reach into the light's sphere can cast
-                near = (T.min(1) <= L + r).all(1) & (T.max(1) >= L - r).all(1)
+                # (found once a light, not again for every texture)
+                if a['name'] not in lv._near:
+                    if lv._box is None:
+                        lv._box = T.min(1), T.max(1)
+                    lo, hi = lv._box
+                    k = (lo <= L + r).all(1) & (hi >= L - r).all(1)
+                    lv._near[a['name']] = T[k], lo[k].T.copy(), hi[k].T.copy()
                 # each corner starts a little off its surface, so it does not
                 # shadow itself
-                f[idx[~_lit(P[idx] + N[idx] * 2.0, L, T[near])]] = 0
+                f[idx[~_lit(P[idx] + N[idx] * 2.0, L, *lv._near[a['name']])]] = 0
         return f
 
     def colour(a):

@@ -85,3 +85,9 @@ if(STG_VERSION MATCHES "([0-9]+)\\.([0-9]+)\\.([0-9]+)")
 endif()
 configure_file(src/stg.rc.in ${CMAKE_CURRENT_BINARY_DIR}/stg.rc @ONLY)
 target_sources(${PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/stg.rc)
+
+# uc1_maps.exe: the Unreal Championship map import for players, run by the
+# Python that tools/make_uc1tool.py puts beside it.
+configure_file(src/setup/uc1maps.rc.in ${CMAKE_CURRENT_BINARY_DIR}/uc1maps.rc @ONLY)
+add_executable(uc1_maps src/setup/uc1maps.c ${CMAKE_CURRENT_BINARY_DIR}/uc1maps.rc)
+set_target_properties(uc1_maps PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")

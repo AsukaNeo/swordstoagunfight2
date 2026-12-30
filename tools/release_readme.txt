@@ -27,6 +27,18 @@ FIRST START
      it is.
   3. Choose Play on the title card.
 
+MAPS FROM THE FIRST UNREAL CHAMPIONSHIP (OPTIONAL)
+  If you also own Unreal Championship (Xbox, 2002), this can rebuild 29 of
+  its maps for this game, with bots.
+  1. Set the game up first (see above) and close it.
+  2. Double-click uc1_maps.exe and choose your copy: its disc image, or the
+     default.xbe of its files. It needs about 5 GB free while it works, and
+     takes from a few minutes to half an hour. You can close it and start it
+     again later: it goes on where it was.
+  3. The maps join the game's own map lists. Bombing Run and Domination maps
+     are played as deathmatch maps.
+  "uc1_maps.exe --remove" in a command window takes them out again.
+
 CONTROLS
   - Xbox pads, DualShock 4 and DualSense work with the game's own layout.
   - Keyboard: WASD left stick, IJKL right stick, arrows D-pad, Z/X/C/V the
@@ -57,5 +69,7 @@ LEGAL
   into it are LGPL-2.1 (from xemu); their source is available at
   https://github.com/sp00nznet/xboxrecomp and this project's patch at
   https://github.com/AsukaNeo/swordstoagunfight2.
+  uc1tool holds unmodified parts of Python, numpy and Pillow; their licences
+  are in uc1tool\licenses.
   msvcp140.dll, vcruntime140.dll and vcruntime140_1.dll are Microsoft's Visual
   C++ runtime, included unmodified.
