@@ -12,6 +12,7 @@ from the UC1 recomp's dump (dump\\maps\\<map>\\out):
 Transforms follow UE2: local -> minus PrePivot -> scale (DrawScale *
 DrawScale3D) -> FRotationMatrix(Rotation) -> plus Location.
 """
+import hashlib
 import json
 import math
 import os
@@ -19,6 +20,12 @@ import sys
 
 import bcn
 import uc2mesh
+
+
+def short(tex):
+    """A file name for a texture of the cache. Two textures' names in one made
+    paths longer than Windows takes (260) in a game folder of usual depth."""
+    return hashlib.sha1(tex.encode()).hexdigest()[:16]
 
 
 def rotation(r):
@@ -448,7 +455,7 @@ class Level:
                 if min(im.size) <= 4:
                     break
                 im = im.resize((im.size[0] // 2, im.size[1] // 2), Image.LANCZOS)
-            path = os.path.join(cache, '%s.wet%d.dds' % (tex, i))
+            path = os.path.join(cache, short(tex) + '.wet%d.dds' % i)
             open(path, 'wb').write(bcn.dds_header(w, h, m, False) + data)
             out.append(path)
         return out
@@ -1288,7 +1295,7 @@ class Level:
             return os.path.join(self.out, t['dds'])
         from PIL import Image
         os.makedirs(cache, exist_ok=True)
-        path = os.path.join(cache, tex + '.dds')
+        path = os.path.join(cache, short(tex) + '.dds')
         im = Image.open(os.path.join(self.out, t['png'])).convert('RGBA' if alpha or t.get('by_alpha') else 'RGB')
         if t.get('by_alpha'):
             im = Image.composite(im.convert('RGB'), Image.new('RGB', im.size), im.getchannel('A'))

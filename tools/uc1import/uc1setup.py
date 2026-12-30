@@ -65,6 +65,7 @@ FIRST = ('DM-Gael', 'DM-Antalus', 'CTF-Lavagiant2', 'DOM-Deserted', 'DOM-Scorche
         'BR-Disclosure', 'CTF-Geothermal', 'CTF-Chrome',
         'BR-Anubis', 'CTF-Orbital2', 'DM-Asbestos', 'BR-Adrift')
 UMD_SHA1 = '3a7bd7dbff5e763231fdc4624c92afa014019f3c'   # System\XBoxGame.umd, the release tested
+LONGEST = 110     # of the paths in the work folder; Windows takes 259 in all
 FOLDER, LIST, WORK = 'uc1-maps', 'uc1-import.json', '_uc1-import'
 
 
@@ -362,6 +363,9 @@ def main(args):
     if not todo:
         return say('All %d maps are there already.' % len(maps))
     todo.sort(key=lambda m: FIRST.index(m) if m in FIRST else len(FIRST))
+    if len(work) + LONGEST > 259:
+        raise Stop("This folder's path is too long for Windows once the maps' files are in it:\n%s\n"
+                   'Move the game to a shorter one, such as C:\\Games\\Swords, and choose this again.' % port)
     asked = os.path.join(work, 'source.txt')
     src = next((a for a in args if not a.startswith('--')), '')
     if not src and os.path.exists(asked):       # an import that was stopped
