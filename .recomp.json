@@ -15,7 +15,7 @@
   ],
   "toolchain": "Xboxrecomp",
   "started": "2026-10-27",
-  "notes": "Beta (0.9.2). Matches against bots, up to 16 fighters, play from the menus to the scoreboard with music, speech and effects at about 55-60 fps on Direct3D 11, up to 8x the Xbox resolution, with SMAA, FSR 1 and HUD upscaling. Needs your own copy (title 4D570021 v1, USA/Europe). Known: short stutters now and then, shadows can flicker, sound can be a little garbled, and rarely the menus before a match slow to a crawl.",
+  "notes": "Matches against bots, up to 16 fighters, play from the menus to the scoreboard with music, speech and effects, up to 8x the Xbox resolution, with SMAA, FSR 1 and HUD upscaling. Beta feature: with your own copy of the first Unreal Championship, 29 of its maps are rebuilt for this game, with bots, from the title card. Needs your own copy (title 4D570021 v1, USA/Europe). Known: short stutters now and then, shadows can flicker, sound can be a little garbled, and rarely the menus before a match slow to a crawl.",
   "approach": "Static recompilation of the XBE to C with xboxrecomp; NV2A pushbuffers, including the game's prebuilt ones, drawn by a Direct3D 11 back end (Vulkan optional)",
   "maintainers": [
     {
@@ -34,9 +34,9 @@
     }
   ],
   "tags": [
-    "beta",
     "upscaling",
-    "launcher"
+    "launcher",
+    "mods"
   ],
   "help": [
     "Short stutters",

@@ -409,11 +409,11 @@ static XboxGameOption s_stg_opts[STG_OPT_COUNT] = {
       "Back to Game's own takes effect when the game starts.",
       s_bot_names, STG_BOT_CHOICES, NULL, 0, 0 },
     /* (last, and left out of a build that came without uc1_maps.exe) */
-    { NULL, "Add Unreal Championship maps", "Extra maps",
+    { NULL, "Add Unreal Championship maps", "Extra maps (beta)",
       "If you also own the first Unreal Championship (Xbox, 2002), this rebuilds 29 of "
       "its maps for this game, with bots, from your disc image or files. It takes a few "
       "minutes and about 5 GB of free space while it works; the maps take 600 MB. "
-      "They join the map lists, under Classic too.",
+      "They join the map lists, under Classic too. Beta: some of the scenery still differs.",
       NULL, 0, stg_uc1_option, 0, 0 },
 };
 

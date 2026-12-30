@@ -61,7 +61,7 @@ static const char *card_label(void)
     }
     if (n >= UC1_MAPS)
         return NULL;
-    return n ? "Finish UC1 maps" : "Add UC1 maps";
+    return n ? "Finish UC1 maps" : "Add UC1 maps (beta)";
 }
 
 static void error_box(const char *utf8)

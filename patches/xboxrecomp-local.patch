@@ -215,7 +215,7 @@ index 7e96f14..ebb4642 100644
      apu_xaudio2.c
      apu_sdl2.c
 diff --git a/src/apu/apu_core.c b/src/apu/apu_core.c
-index e54497f..289d8f1 100644
+index e54497f..94b0722 100644
 --- a/src/apu/apu_core.c
 +++ b/src/apu/apu_core.c
 @@ -25,6 +25,9 @@
@@ -338,7 +338,16 @@ index e54497f..289d8f1 100644
      if (xbox_ContiguousPageMap()[a >> 12])
          return "win";
      if (a >= g_xbox_image_lo && a < g_xbox_image_hi)
-@@ -268,6 +268,10 @@ extern APU_TLS uint32_t g_fs_base;
+@@ -242,6 +242,8 @@ extern int xbox_IrqlBlocksInterrupts(void);
+ extern int xbox_IrqlEnterInterrupt(int level);
+ extern void xbox_IrqlLeaveInterrupt(int saved);
+ extern int  xbox_DispatchGateOn(void);
++extern int  xbox_GdlockIsrTryEnter(void);   /* [di1] */
++extern void xbox_GdlockIsrLeave(int took);
+ extern int  xbox_DispatchGateTryEnter(void);
+ extern void xbox_DispatchGateLeave(void);
+ /* kernel/kernel.h's xbox_Irq* (the device-interrupt post), declared here as
+@@ -268,6 +270,10 @@ extern APU_TLS uint32_t g_fs_base;
   * the holder runs it at its next safe point (xbox_IrqPost). The routine
   * acknowledges by writing ISTS, which drops the line through update_irq. */
  
@@ -349,7 +358,7 @@ index e54497f..289d8f1 100644
  /* Push the routine's arguments on g_esp and call it at the device IRQL.
   * Returns what it returned, or -1 with nothing connected. */
  static int apu_call_isr(void)
-@@ -287,6 +291,7 @@ static int apu_call_isr(void)
+@@ -287,6 +293,7 @@ static int apu_call_isr(void)
      g_esp -= 4; *(uint32_t *)(g_apu_ram_ptr + g_esp) = kint;
      g_esp -= 4; *(uint32_t *)(g_apu_ram_ptr + g_esp) = 0xDEADBEEFu;
      { int _irql = xbox_IrqlEnterInterrupt(16); fn(); xbox_IrqlLeaveInterrupt(_irql); }
@@ -357,7 +366,40 @@ index e54497f..289d8f1 100644
      {
          static unsigned n;
          if (n++ < 3) {
-@@ -399,7 +404,11 @@ uint64_t mcpx_apu_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -317,7 +324,7 @@ static void apu_deliver_irq(MCPXAPUState *d)
+     static APU_TLS int tib_ready;
+     static unsigned held_off;
+     uint32_t kint, routine;
+-    int slot, how;
++    int slot, how, gd = 0;
+ 
+     if (!InterlockedCompareExchange(&s_irq_line, 0, 0))
+         return;
+@@ -354,7 +361,14 @@ static void apu_deliver_irq(MCPXAPUState *d)
+         /* No gate (the default): a hold-off while a guest thread sits at
+          * raised IRQL, which is when the single-CPU console could not have
+          * taken the interrupt, then delivered anyway. */
+-        if (xbox_IrqlBlocksInterrupts() && ++held_off <= 50) {
++        /* [di1] That look is not enough by itself: a DPC could start right
++         * after it. DirectSound's interrupt moves a finished voice to another
++         * list unless its DPC has raised a counter; the two together left the
++         * DPC on a node that pointed at itself, for ever, with every vblank
++         * stopped (GunValkyrie, 2026-12-30). So the routine runs holding the
++         * dispatch lock, and a DPC waits for it as it would on the console. */
++        if ((xbox_IrqlBlocksInterrupts() || !(gd = xbox_GdlockIsrTryEnter()))
++            && ++held_off <= 50) {
+             qemu_mutex_lock(&d->lock);
+             return;
+         }
+@@ -379,6 +393,7 @@ static void apu_deliver_irq(MCPXAPUState *d)
+         apu_call_isr();
+         xbox_worker_stack_free(slot);
+     }
++    xbox_GdlockIsrLeave(gd);   /* [di1] */
+     if (how == XBOX_IRQ_GATED)
+         xbox_DispatchGateLeave();
+     qemu_mutex_lock(&d->lock);
+@@ -399,7 +414,11 @@ uint64_t mcpx_apu_read(void *opaque, hwaddr addr, unsigned int size)
           * advanced by the frame thread while the sequencer runs. It used to
           * return the host clock divided by 100, which advances far too fast
           * and in the wrong units for a title comparing it against SSL. */
@@ -370,7 +412,7 @@ index e54497f..289d8f1 100644
          break;
      default:
          if (addr < 0x20000) {
-@@ -431,12 +440,22 @@ void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val,
+@@ -431,12 +450,22 @@ void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val,
           * the title writes (0, so far, always) becomes the new start. */
          qatomic_set(&d->regs[addr], (uint32_t)val);
          d->sample_count = val;
@@ -393,7 +435,7 @@ index e54497f..289d8f1 100644
      case NV_PAPU_FECTL:
      case NV_PAPU_SECTL:
          qatomic_set(&d->regs[addr], (uint32_t)val);
-@@ -1086,6 +1105,11 @@ static int64_t pace_frames(MCPXAPUState *d, int64_t now_us)
+@@ -1086,6 +1115,11 @@ static int64_t pace_frames(MCPXAPUState *d, int64_t now_us)
   * first call) restarts from now instead of rendering the backlog in a burst.
   *
   * With pace_frames, pace_frames() above paces instead. */
@@ -405,7 +447,7 @@ index e54497f..289d8f1 100644
  int64_t mcpx_apu_pace_step(MCPXAPUState *d, int64_t now_us)
  {
      int64_t ahead_us = 0;
-@@ -1116,6 +1140,12 @@ int64_t mcpx_apu_pace_step(MCPXAPUState *d, int64_t now_us)
+@@ -1116,6 +1150,12 @@ int64_t mcpx_apu_pace_step(MCPXAPUState *d, int64_t now_us)
          d->pace_stalled = false;
      }
  
@@ -418,7 +460,7 @@ index e54497f..289d8f1 100644
      if (d->next_frame_time_us == 0 ||
          now_us - d->next_frame_time_us > EP_FRAME_US)
          d->next_frame_time_us = now_us;
-@@ -1271,6 +1301,14 @@ static void apu_irq_stats_line(void)
+@@ -1271,6 +1311,14 @@ static void apu_irq_stats_line(void)
          fprintf(stderr, "[APU-IRQ] traps %u se_frames %u fe-trapped-frames %u underruns %u\n",
                  apu_irq_stats.traps, apu_irq_stats.se_frames,
                  apu_irq_stats.fe_trapped_frames, xa2_underruns());
@@ -433,7 +475,7 @@ index e54497f..289d8f1 100644
      s_irq_next_ns = now + 5000000000ull;
  }
  
-@@ -1310,9 +1348,52 @@ static void apu_frame_gap_check(MCPXAPUState *d, ApuFrameGap *g, int64_t now_us)
+@@ -1310,9 +1358,52 @@ static void apu_frame_gap_check(MCPXAPUState *d, ApuFrameGap *g, int64_t now_us)
      g->full0 = d->pace_full_asks;
  }
  
@@ -486,7 +528,7 @@ index e54497f..289d8f1 100644
  #if defined(__APPLE__)
      /* At the default QoS, XNU coalesces this thread's timed waits: a 5 ms
       * pace wait came back after up to 73 ms while the game loaded its title
-@@ -1325,6 +1406,17 @@ static void *mcpx_apu_frame_thread(void *arg)
+@@ -1325,6 +1416,17 @@ static void *mcpx_apu_frame_thread(void *arg)
                          " pace waits may run late\n");
  #endif
      ApuFrameGap gap = { 0 };
@@ -504,7 +546,7 @@ index e54497f..289d8f1 100644
      qemu_mutex_lock(&d->lock);
  
      while (!qatomic_read(&d->exiting)) {
-@@ -1413,11 +1505,13 @@ static void *mcpx_apu_frame_thread(void *arg)
+@@ -1413,11 +1515,13 @@ static void *mcpx_apu_frame_thread(void *arg)
              uint32_t sectl = qatomic_read(&d->regs[NV_PAPU_SECTL]);
              uint32_t ssl = qatomic_read(&d->regs[NV_PAPU_SSL]);
              d->sample_count += NUM_SAMPLES_PER_FRAME;
@@ -521,7 +563,7 @@ index e54497f..289d8f1 100644
                  qatomic_or(&d->regs[NV_PAPU_ISTS], NV_PAPU_ISTS_SSLINTSTS);
                  d->set_irq = true;
              }
-@@ -1443,9 +1537,20 @@ static void *mcpx_apu_frame_thread(void *arg)
+@@ -1443,9 +1547,20 @@ static void *mcpx_apu_frame_thread(void *arg)
           * it (voice_lock). A critical section is not fair, so the title's
           * thread starved there indefinitely: Burnout 3 froze on its vehicle
           * select, blocked in voice_lock at raised IRQL, which in turn held
@@ -544,7 +586,7 @@ index e54497f..289d8f1 100644
          qemu_mutex_lock(&d->lock);
          if (fe_trapped &&
              (qatomic_read(&d->regs[NV_PAPU_FECTL]) &
-@@ -1463,6 +1568,9 @@ static void *mcpx_apu_frame_thread(void *arg)
+@@ -1463,6 +1578,9 @@ static void *mcpx_apu_frame_thread(void *arg)
      }
  
      qemu_mutex_unlock(&d->lock);
@@ -554,7 +596,7 @@ index e54497f..289d8f1 100644
      return NULL;
  }
  
-@@ -1605,7 +1713,7 @@ void mcpx_apu_shutdown(MCPXAPUState *d)
+@@ -1605,7 +1723,7 @@ void mcpx_apu_shutdown(MCPXAPUState *d)
  
      fprintf(stderr, "[APU] Shutting down MCPX APU...\n");
  
@@ -563,7 +605,7 @@ index e54497f..289d8f1 100644
      mcpx_apu_wait_for_idle(d);
      qatomic_set(&d->exiting, true);
      qemu_cond_signal(&d->cond);
-@@ -1716,7 +1824,7 @@ void mcpx_apu_play_test_tone(MCPXAPUState *d)
+@@ -1716,7 +1834,7 @@ void mcpx_apu_play_test_tone(MCPXAPUState *d)
      g_test_tone.active = true;
  
      /* Make sure waveOut is running - enable SECTL and resume APU thread */
@@ -572,7 +614,7 @@ index e54497f..289d8f1 100644
      d->regs[NV_PAPU_SECTL] = NV_PAPU_SECTL_XCNTMODE & ~NV_PAPU_SECTL_XCNTMODE_OFF;
      d->regs[NV_PAPU_FECTL] = NV_PAPU_FECTL_FEMETHMODE_FREE_RUNNING;
      /* Initialize empty voice lists so VP frame doesn't crash */
-@@ -1835,7 +1943,7 @@ void apu_mixer_play(int slot, int looping)
+@@ -1835,7 +1953,7 @@ void apu_mixer_play(int slot, int looping)
      /* The frame thread takes the APU lock before the mixer lock. */
      extern MCPXAPUState *g_state;
      if (g_state) {
@@ -8159,10 +8201,10 @@ index 299dd69..893aebe 100644
           * and KeReleaseSpinLock included, while the caller still holds the
           * one-CPU gate; a hand-off there queues the gate holder behind
 diff --git a/src/kernel/kernel_hal.c b/src/kernel/kernel_hal.c
-index 38aeeaf..d5ddceb 100644
+index 38aeeaf..aeb232c 100644
 --- a/src/kernel/kernel_hal.c
 +++ b/src/kernel/kernel_hal.c
-@@ -57,6 +57,415 @@ extern RECOMP_TLS uint32_t g_fs_base;
+@@ -57,6 +57,445 @@ extern RECOMP_TLS uint32_t g_fs_base;
   * guest memory on its behalf uses the same one. */
  extern ptrdiff_t g_xbox_mem_offset;
  
@@ -8205,6 +8247,36 @@ index 38aeeaf..d5ddceb 100644
 +}
 +
 +int xbox_GdlockEnabled(void) { return gd_enabled(); }
++
++/* [di1] For a device model about to deliver an ISR with the gate off: take
++ * the dispatch lock if nobody has it, so no DPC and no thread at DISPATCH can
++ * start beside the routine. Never waits. Returns 1 taken, 0 busy, 2 when the
++ * lock is off and nothing was taken. xbox_GdlockIsrLeave takes the value. */
++static void gd_release(gd_lock_t *l);
++int xbox_GdlockIsrTryEnter(void)
++{
++    LONG o;
++    if (!gd_enabled())
++        return 2;
++    o = s_gd_disp.owner;
++    if (o && o != (LONG)GetCurrentThreadId())
++        return 0;
++    if (!o && InterlockedCompareExchange(&s_gd_disp.owner,
++                                         (LONG)GetCurrentThreadId(), 0) != 0)
++        return 0;
++    /* ours now: count this entry */
++    s_gd_disp.count = o ? s_gd_disp.count + 1 : 1;
++    s_gd_disp.what = "device ISR";
++    s_gd_disp.ra = 0;
++    s_gd_disp.esp = g_esp;
++    return 1;
++}
++
++void xbox_GdlockIsrLeave(int took)
++{
++    if (took == 1)
++        gd_release(&s_gd_disp);
++}
 +/* For diagnostics: bit 0 this thread holds the dispatch lock, bit 1 it is
 + * in a host-delivered ISR, bit 2 in a host-delivered DPC; bits 8+ its IRQL. */
 +int xbox_GdlockThreadState(void)
@@ -8578,7 +8650,7 @@ index 38aeeaf..d5ddceb 100644
  /* Set by the lower that gave the one-CPU gate back (irql_track_gated): the
   * release point runs once the new level is written, below. */
  static XBOX_THREAD_LOCAL int t_release_due;
-@@ -64,6 +473,7 @@ static void irql_release_due(void);
+@@ -64,6 +503,7 @@ static void irql_release_due(void);
  
  static void irql_publish(void)
  {
@@ -8586,7 +8658,7 @@ index 38aeeaf..d5ddceb 100644
      if (g_fs_base)
          *(volatile uint8_t *)((uintptr_t)g_xbox_mem_offset + g_fs_base
                                + 0x24) = (uint8_t)g_current_irql;
-@@ -91,6 +501,7 @@ static volatile LONG g_irql_raised_count = 0;
+@@ -91,6 +531,7 @@ static volatile LONG g_irql_raised_count = 0;
   * so a deferred interrupt is delivered on the next poll rather than lost. */
  int xbox_IrqlBlocksInterrupts(void)
  {
@@ -8594,7 +8666,7 @@ index 38aeeaf..d5ddceb 100644
      return InterlockedCompareExchange(&g_irql_raised_count, 0, 0) != 0;
  }
  
-@@ -349,6 +760,13 @@ static int s_dpc_on;            /* RECOMP_DPC_ON_RAISE, under the gate */
+@@ -349,6 +790,13 @@ static int s_dpc_on;            /* RECOMP_DPC_ON_RAISE, under the gate */
   * kind that drains queued DPCs at its raise and release (dpc_run_here). */
  static XBOX_THREAD_LOCAL int t_guest_thread;
  static XBOX_THREAD_LOCAL int t_in_dpc;
@@ -8608,7 +8680,7 @@ index 38aeeaf..d5ddceb 100644
  static uint64_t s_irq_wait_ns;
  static const char *const s_irq_names[XBOX_IRQ_LINES] = { "vblank", "apu", "ohci", "pgraph" };
  
-@@ -911,6 +1329,8 @@ static void irql_track(KIRQL old_level, KIRQL new_level, void *ra)
+@@ -911,6 +1359,8 @@ static void irql_track(KIRQL old_level, KIRQL new_level, void *ra)
  int xbox_IrqlEnterInterrupt(int level)
  {
      int saved = (int)g_current_irql;
@@ -8617,7 +8689,7 @@ index 38aeeaf..d5ddceb 100644
      if (g_current_irql != (KIRQL)level) {
          /* A DPC (DISPATCH_LEVEL) goes through the gate; a device ISR does
           * not (see s_dispatch_gate). */
-@@ -919,10 +1339,38 @@ int xbox_IrqlEnterInterrupt(int level)
+@@ -919,10 +1369,38 @@ int xbox_IrqlEnterInterrupt(int level)
          g_current_irql = (KIRQL)level;
          irql_publish();
      }
@@ -8657,7 +8729,7 @@ index 38aeeaf..d5ddceb 100644
  {
      if (g_current_irql != (KIRQL)saved) {
          irql_track(g_current_irql, (KIRQL)saved, IRQL_CALLER());
-@@ -1439,6 +1887,8 @@ NTSTATUS __stdcall xbox_NtSetSystemTime(PLARGE_INTEGER SystemTime, PLARGE_INTEGE
+@@ -1439,6 +1917,8 @@ NTSTATUS __stdcall xbox_NtSetSystemTime(PLARGE_INTEGER SystemTime, PLARGE_INTEGE
   * detection so games can query display capabilities (480p, 720p, widescreen).
   * ============================================================================ */
  
@@ -8666,7 +8738,7 @@ index 38aeeaf..d5ddceb 100644
  static ULONG g_av_saved_data_address = 0;
  static ULONG g_av_display_mode = 0;
  
-@@ -1472,10 +1922,18 @@ VOID __stdcall xbox_AvSendTVEncoderOption(
+@@ -1472,10 +1952,18 @@ VOID __stdcall xbox_AvSendTVEncoderOption(
           *
           * HDTV pack keeps 480p/720p available to titles that offer them;
           * NTSC-M and 60Hz are the North American retail default, and match
@@ -8687,7 +8759,7 @@ index 38aeeaf..d5ddceb 100644
          break;
  
      case AV_OPTION_QUERY_MODE:
-@@ -1774,12 +2232,16 @@ ULONGLONG __stdcall xbox_KeQueryInterruptTime(void)
+@@ -1774,12 +2262,16 @@ ULONGLONG __stdcall xbox_KeQueryInterruptTime(void)
   * ========================================================================= */
  #define XBOX_TSC_HZ 733333333ull
  
@@ -23881,10 +23953,10 @@ index 0000000..9b94be7
 +}
 diff --git a/src/kernel/vk/nv2a_vk_d3d11.cpp b/src/kernel/vk/nv2a_vk_d3d11.cpp
 new file mode 100644
-index 0000000..c7d3349
+index 0000000..2500e69
 --- /dev/null
 +++ b/src/kernel/vk/nv2a_vk_d3d11.cpp
-@@ -0,0 +1,2860 @@
+@@ -0,0 +1,2912 @@
 +/*
 + * nv2a_vk_d3d11.cpp - the Direct3D 11 subset of nv2a_vk_d3d11.h on Vulkan.
 + *
@@ -25088,6 +25160,54 @@ index 0000000..c7d3349
 +
 +/* Occlusion queries span render passes/* Occlusion queries span render passes: one slot per pass the query covers. */
 +static ID3D11Query *s_zpass;
++
++/* [ig1] Intel's Vulkan driver at times drops whole 8x4 pixel tiles of a pass
++ * drawn at equal depth, a different few each frame: light blocks where a
++ * darkening pass is missing. An occlusion query round each such draw, read by
++ * nobody, prevents it. Found by jeremybris/SplinterCell-ChaosTheory-Recompiled
++ * (ef488934, MIT) on an Arc B390; not confirmed here, for want of such a card.
++ * Only on Intel; RECOMP_VK_EQUAL_GUARD=1 or 0 forces it on or off. The pool is
++ * used a quarter at a time, and a quarter is reset once the GPU is done with
++ * it; when it is not, the draws go unguarded instead of waiting. */
++enum { GUARD_SLOTS = 16384, GUARD_PART = GUARD_SLOTS / 4 };
++static VkQueryPool s_guard_pool = VK_NULL_HANDLE;
++static uint32_t s_guard_next;
++static uint64_t s_guard_serial[4];
++
++static bool guard_wanted()
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *e = std::getenv("RECOMP_VK_EQUAL_GUARD");
++        on = e && *e ? *e != '0' : G.properties.vendorID == 0x8086;
++        if (on) {
++            VkQueryPoolCreateInfo info = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
++            info.queryType = VK_QUERY_TYPE_OCCLUSION; info.queryCount = GUARD_SLOTS;
++            on = vkCreateQueryPool(G.device, &info, nullptr, &s_guard_pool) == VK_SUCCESS;
++            if (on) VKD_LOG("equal-depth draws are guarded by a query\n");
++        }
++    }
++    return on != 0;
++}
++
++/* The slot begun, or UINT32_MAX for a draw that needs none. */
++static uint32_t guard_begin()
++{
++    if (!S.depth || !S.dsv || !S.depth->desc.DepthEnable || S.depth->desc.DepthFunc != D3D11_COMPARISON_EQUAL
++        || (s_zpass && s_zpass->impl->active) || !guard_wanted())
++        return UINT32_MAX;
++    uint32_t part = s_guard_next / GUARD_PART;
++    if (s_guard_next % GUARD_PART == 0) {
++        if (s_guard_serial[part] && poll_completed() < s_guard_serial[part]) return UINT32_MAX;
++        vkResetQueryPool(G.device, s_guard_pool, part * GUARD_PART, GUARD_PART);
++    }
++    uint32_t slot = s_guard_next;
++    s_guard_next = (s_guard_next + 1) % GUARD_SLOTS;
++    s_guard_serial[part] = recording();
++    vkCmdBeginQuery(G.cmd, s_guard_pool, slot, 0);
++    return slot;
++}
++static void guard_end(uint32_t slot) { if (slot != UINT32_MAX) vkCmdEndQuery(G.cmd, s_guard_pool, slot); }
 +
 +static void zpass_slot_begin()
 +{
@@ -26512,7 +26632,9 @@ index 0000000..c7d3349
 +void ID3D11DeviceContext::Draw(UINT count, UINT first)
 +{
 +    if (!draw_ready()) return;
++    uint32_t guard = guard_begin();             /* [ig1] */
 +    vkCmdDraw(G.cmd, count, 1, first, 0);
++    guard_end(guard);
 +}
 +
 +void ID3D11DeviceContext::DrawIndexed(UINT count, UINT first, INT base)
@@ -26523,7 +26645,9 @@ index 0000000..c7d3349
 +        s_sent.index = S.index->impl->buffer; s_sent.index_offset = S.index_offset;
 +    }
 +    S.index->impl->last_use = recording();
++    uint32_t guard = guard_begin();             /* [ig1] */
 +    vkCmdDrawIndexed(G.cmd, count, 1, first, base, 0);
++    guard_end(guard);
 +}
 +
 +void ID3D11DeviceContext::Dispatch(UINT x, UINT y, UINT z)
@@ -30502,10 +30626,10 @@ index 3fafbe7..a81050f 100644
  endif()
 diff --git a/src/video/fb_about.c b/src/video/fb_about.c
 new file mode 100644
-index 0000000..7433e98
+index 0000000..aeecf6c
 --- /dev/null
 +++ b/src/video/fb_about.c
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,206 @@
 +/* fb_about.c - the settings menu's About tab (fb_present.c).
 + *
 + * The tab lists the other ports by the same author and where to report a
@@ -30547,10 +30671,12 @@ index 0000000..7433e98
 +    { "FamousBiker2",   "Famous Biker 2",  "Dave Mirra Freestyle BMX 2",       "famous-biker-2" },
 +    { "BMXAfterDark",   "BMX After Dark",  "BMX XXX",                          "bmx-after-dark" },
 +    { "AgesGTOffline",  "AgesGT Offline",  "Sega GT Online",                   "agesgt-offline" },
-+    { "TitaniumLegion", "Titanium Legion", "Steel Battalion (pre-alpha)",      "titanium-legion" },
-+    { "IronWing",       "IronWing",        "GunValkyrie (beta)",               "ironwing" },
-+    { "SwordsToAGunfight2", "Swords to a Gunfight 2", "Unreal Championship 2 (beta)", "swordstoagunfight2" },
++    { "TitaniumLegion", "Titanium Legion", "Steel Battalion (beta)",           "titanium-legion" },
++    { "IronWing",       "IronWing",        "GunValkyrie",                      "ironwing" },
++    { "SwordsToAGunfight2", "Swords to a Gunfight 2", "Unreal Championship 2", "swordstoagunfight2" },
 +    { "GunfightChampionship", "Gunfight Championship", "Unreal Championship",         "gunfight-championship" },
++    { "OpenMountains3",  "Open Mountains 3", "SSX 3",                           "open-mountains-3" },
++    { "Kusanagi",       "Kusanagi",        "Murakumo",                         "kusanagi" },
 +};
 +#define NPORTS ((int)(sizeof s_ports / sizeof s_ports[0]))
 +

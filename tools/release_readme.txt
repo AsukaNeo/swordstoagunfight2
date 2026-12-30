@@ -3,10 +3,9 @@ A recompilation of Unreal Championship 2: The Liandri Conflict for the
 original Xbox, running natively on Windows.
 https://github.com/AsukaNeo/swordstoagunfight2
 
-This is a BETA. Matches play from the menus to the scoreboard with sound, but
-some things are still rough (see KNOWN PROBLEMS). If something goes wrong,
-report it at https://github.com/AsukaNeo/swordstoagunfight2/issues with
-xbox_kernel.log from this folder. Never attach game files.
+If something goes wrong (see KNOWN PROBLEMS first), report it at
+https://github.com/AsukaNeo/swordstoagunfight2/issues with xbox_kernel.log
+from this folder. Never attach game files.
 
 WHAT YOU NEED
   - Your own copy of Unreal Championship 2: The Liandri Conflict for the
@@ -27,7 +26,7 @@ FIRST START
      it is.
   3. Choose Play on the title card.
 
-MAPS FROM THE FIRST UNREAL CHAMPIONSHIP (OPTIONAL)
+MAPS FROM THE FIRST UNREAL CHAMPIONSHIP (BETA, OPTIONAL)
   If you also own Unreal Championship (Xbox, 2002), this can rebuild 29 of
   its maps for this game, with bots.
   1. Choose ADD UC1 MAPS on the title card, then your copy: its disc image,
@@ -37,6 +36,7 @@ MAPS FROM THE FIRST UNREAL CHAMPIONSHIP (OPTIONAL)
      it; choose it again another time and it goes on where it was.
   3. The maps join the game's own map lists. Bombing Run and Domination maps
      are played as deathmatch maps.
+  This is a beta feature: some of the scenery still differs from the original.
   uc1_maps.exe does the same without the game; "uc1_maps.exe --remove" in a
   command window takes the maps out again.
 
@@ -48,9 +48,12 @@ CONTROLS
 
 KNOWN PROBLEMS
   - Shadows can flicker now and then.
+  - Rarely the game can freeze during a match while the controller rumbles.
+  - Unreal Championship maps: some grass and signs are missing, and the
+    largest (Chrome, Adrift) run at about 50 fps.
   - Sound can sound a little garbled at times.
   - Rarely the menus before a match slow to a crawl; restart if so.
-  - The Vulkan renderer hasn't been tested with this game; Direct3D 11 is
+  - The Vulkan renderer has had less testing; Direct3D 11 is
     the default.
 
 SETTINGS AND SAVES

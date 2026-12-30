@@ -29,12 +29,10 @@
   &nbsp;·&nbsp; <a href="https://ko-fi.com/asukaneo">Support on Ko-fi</a>
 </p>
 
-> [!WARNING]
-> **Beta (0.9).** Matches play from the menus to the scoreboard, with bots,
-> weapons, effects and sound, at about 45-60 fps. Some things are still rough:
-> see [Known problems](#in-progress-and-known-issues). If something goes wrong, please
-> [open an issue](https://github.com/AsukaNeo/swordstoagunfight2/issues)
-> with `xbox_kernel.log` attached.
+> [!NOTE]
+> **The maps from the first *Unreal Championship* are a beta feature.** All 29
+> can be played with bots, but some of the scenery still differs from the
+> original: see [In progress and known issues](#in-progress-and-known-issues).
 
 ## About
 
@@ -50,6 +48,14 @@ your own copy, which it checks at start-up (see
 Matches play from the menus to the scoreboard, with bots, weapons, effects,
 music and speech.
 
+### Play the first game's maps in the second (beta)
+
+If you also own the first *Unreal Championship* (Xbox, 2002), Swords to a
+Gunfight 2 can rebuild **29 of its maps** for *Unreal Championship 2*: Gael,
+Antalus, Orbital 2, Lava Giant 2 and more, with UC2's fighters, swords and
+adrenaline moves, and with bots. Choose **Add UC1 maps** on the title card and
+point it at your copy; see [how](#adding-the-unreal-championship-maps-beta).
+
 ### Enhancements
 
 - **Up to 15 bots** in every arena, where the console has 1 to 5. Set it in
@@ -64,7 +70,11 @@ music and speech.
 
 ### In progress and known issues
 
+- On the *Unreal Championship* maps (beta): some grass and signs are missing,
+  fog and far lava can look different, the largest maps (Chrome, Adrift) run
+  at about 50 fps, and Bombing Run and Domination maps play as deathmatch
 - Shadows can flicker now and then
+- Rarely, the game can freeze during a match while the controller rumbles
 - Sound can be a little garbled at times
 - Rarely, the game slows to a crawl in the menus before a match; restart it if that happens
 - The frame rate dips below 60 in busy moments, with a short stutter now and then
@@ -104,6 +114,21 @@ music and speech.
 
 To update, unzip the new version over the old one. Your saves and settings stay
 put.
+
+## Adding the Unreal Championship maps (beta)
+
+You need your own copy of the first *Unreal Championship* for the original
+Xbox, as a disc image or its files, and about 5 GB of free disk space while it
+works.
+
+1. Choose **Add UC1 maps** on the title card, then your disc image or
+   `default.xbe`.
+2. The card counts the maps as they are built. All 29 take from a few minutes
+   to half an hour, depending on your PC. Play stops it, and next time it
+   carries on from there.
+3. The maps are in the game's own map lists, and together under Classic.
+
+The maps are built on your PC from your copy. None are included in the download.
 
 ## Controls and settings
 
