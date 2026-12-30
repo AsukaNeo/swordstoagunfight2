@@ -302,22 +302,47 @@ def collision(verts, tris, pad=0.1):
         return empty_collision()
     corners = P[T]                       # (n, 3, 3)
     tlo, thi = corners.min(1), corners.max(1)
-    cen = corners.mean(1)
     nodes, order = [None], []
+    mid = (tlo + thi) / 2
 
-    def build(idx, at):
+    def area(lo, hi):
+        # (a trace carries the fighter's size with it, so thin boxes count too)
+        d = hi - lo + 8
+        return d[..., 0] * d[..., 1] + d[..., 1] * d[..., 2] + d[..., 2] * d[..., 0]
+
+    def split(idx):
+        """The cut that costs a trace least: each half's surface (its chance
+        of being entered) times its triangles. (cost, order, where)"""
+        best = None
+        k = np.arange(1, len(idx))
+        for axis in range(3):
+            s = idx[np.argsort(mid[idx, axis], kind='stable')]
+            r = s[::-1]
+            left = area(np.minimum.accumulate(tlo[s]), np.maximum.accumulate(thi[s]))[:-1]
+            right = area(np.minimum.accumulate(tlo[r]), np.maximum.accumulate(thi[r]))[::-1][1:]
+            cost = left * k + right * (len(idx) - k)
+            j = int(np.argmin(cost))
+            if best is None or cost[j] < best[0]:
+                best = float(cost[j]), s, j + 1
+        return best
+
+    def build(idx, at, depth=0):
         lo, hi = tlo[idx].min(0) - pad, thi[idx].max(0) + pad
-        if len(idx) <= LEAF_TRIS:
-            nodes[at] = struct.pack('<6fIHH', *lo, *hi, 1, len(idx), len(order))
+        n = len(idx)
+        if n > 1:
+            cost, s, cut = split(idx)
+        # a triangle costs about two boxes
+        if n == 1 or n <= LEAF_TRIS and 2 * n <= 2 + 2 * cost / float(area(lo, hi)):
+            nodes[at] = struct.pack('<6fIHH', *lo, *hi, 1, n, len(order))
             order.extend(idx.tolist())
             return
-        axis = int(np.argmax(hi - lo))
-        s = idx[np.argsort(cen[idx, axis], kind='stable')]
+        if depth > 24:                  # (the game walks it by recursion)
+            cut = n // 2
         left = len(nodes)
         nodes.extend([None, None])
         nodes[at] = struct.pack('<6fIHH', *lo, *hi, 0, left, left + 1)
-        build(s[:len(s) // 2], left)
-        build(s[len(s) // 2:], left + 1)
+        build(s[:cut], left, depth + 1)
+        build(s[cut:], left + 1, depth + 1)
 
     build(np.arange(len(T)), 0)
     assert len(nodes) < 65536 and len(T) < 65536 and len(P) < 65536

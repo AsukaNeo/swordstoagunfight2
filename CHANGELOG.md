@@ -20,6 +20,8 @@
 - Fixed a rare freeze when a match starts, from a sound chip reset the game
   waited on for ever.
 - Loud moments with many sounds at once no longer crackle.
+- **Faster in big arenas.** Getting shapes ready for the graphics card takes
+  about a third less time (Direct3D 11; a little less with Vulkan).
 - The download includes the Visual C++ runtime the game needs, so it starts on
   a fresh Windows too.
 - Changes made in game are saved when you close the menu.
