@@ -30,14 +30,15 @@ FIRST START
 MAPS FROM THE FIRST UNREAL CHAMPIONSHIP (OPTIONAL)
   If you also own Unreal Championship (Xbox, 2002), this can rebuild 29 of
   its maps for this game, with bots.
-  1. Set the game up first (see above) and close it.
-  2. Double-click uc1_maps.exe and choose your copy: its disc image, or the
-     default.xbe of its files. It needs about 5 GB free while it works, and
-     takes from a few minutes to half an hour. You can close it and start it
-     again later: it goes on where it was.
+  1. Choose ADD UC1 MAPS on the title card, then your copy: its disc image,
+     or the default.xbe of its files.
+  2. The card counts the maps as they are built. It needs about 5 GB free
+     while it works, and takes from a few minutes to half an hour. Play stops
+     it; choose it again another time and it goes on where it was.
   3. The maps join the game's own map lists. Bombing Run and Domination maps
      are played as deathmatch maps.
-  "uc1_maps.exe --remove" in a command window takes them out again.
+  uc1_maps.exe does the same without the game; "uc1_maps.exe --remove" in a
+  command window takes the maps out again.
 
 CONTROLS
   - Xbox pads, DualShock 4 and DualSense work with the game's own layout.

@@ -10,7 +10,7 @@
     --remove          take the maps this tool made out again
     --list            the maps it knows
 
-With no disc given it asks for one. Each map is read from the disc
+With no disc given it asks for one, or takes the one it was working on. Each map is read from the disc
 (discmap.py), built in Acid Rain (uc2host.py, uc1build.py) and named
 (uc1name.py) in a work folder, and moved into mods\\uc1-maps only when it is
 whole, so stopping it loses nothing but the maps in hand: run it again and it
@@ -59,8 +59,9 @@ MAPS = {
     'DOM-SepukkuGorge': (-3797, -2178, 9016),
     'DOM-SunTemple': (-5676, 2912, 6600),
 }
-# These take longest: first, so none is left to run alone at the end.
-SLOW = ('CTF-Lavagiant2', 'DOM-Deserted', 'DOM-ScorchedEarth', 'BR-EyeOFJahan', 'BR-Endagra',
+# The order: two quick ones, so there is something to show within half a minute,
+# then those that take longest, so none is left to run alone at the end.
+FIRST = ('DM-Gael', 'DM-Antalus', 'CTF-Lavagiant2', 'DOM-Deserted', 'DOM-ScorchedEarth', 'BR-EyeOFJahan', 'BR-Endagra',
         'BR-Disclosure', 'CTF-Geothermal', 'CTF-Chrome',
         'BR-Anubis', 'CTF-Orbital2', 'DM-Asbestos', 'BR-Adrift')
 UMD_SHA1 = '3a7bd7dbff5e763231fdc4624c92afa014019f3c'   # System\XBoxGame.umd, the release tested
@@ -203,10 +204,10 @@ def files_in(d):
 
 
 def install(ready, out, made, m):
-    """The finished files into the mod folder, those that put the map in the
-    menus last."""
+    """The finished files into the mod folder, the map itself last: the game
+    lists each map file it finds there."""
     files = files_in(ready)
-    for f in sorted(files, key=lambda f: f.startswith('System')):
+    for f in sorted(files, key=lambda f: f.startswith('XboxMaps')):
         os.makedirs(os.path.dirname(os.path.join(out, f)), exist_ok=True)
         os.replace(os.path.join(ready, f), os.path.join(out, f))
     made[m] = files
@@ -231,8 +232,8 @@ def load(out):
 def remove(out):
     made = load(out)
     for m in list(made):
-        # (the menus' files first: a map half gone must not be listed)
-        for f in sorted(made[m], key=lambda f: not f.startswith('System')):
+        # (the map itself first: one half gone must not be listed)
+        for f in sorted(made[m], key=lambda f: not f.startswith('XboxMaps')):
             path = os.path.abspath(os.path.join(out, f))
             if path.startswith(os.path.abspath(out) + os.sep) and os.path.exists(path):
                 os.remove(path)
@@ -357,16 +358,26 @@ def main(args):
         raise Stop('Unreal Championship 2 in %s: %s.' % (game, e))
     made = load(out)
     todo = [m for m in dict.fromkeys(maps) if 'redo' in opt or not
-            os.path.exists(os.path.join(out, 'System', 'Localization', 'int', uc1name.new_name(m) + '.int'))]
+            os.path.exists(os.path.join(out, 'XboxMaps', uc1name.new_name(m) + '.unr'))]
     if not todo:
         return say('All %d maps are there already.' % len(maps))
-    todo.sort(key=lambda m: SLOW.index(m) if m in SLOW else len(SLOW))
-    src = next((a for a in args if not a.startswith('--')), '') or ask()
+    todo.sort(key=lambda m: FIRST.index(m) if m in FIRST else len(FIRST))
+    asked = os.path.join(work, 'source.txt')
+    src = next((a for a in args if not a.startswith('--')), '')
+    if not src and os.path.exists(asked):       # an import that was stopped
+        with open(asked, encoding='utf-8') as f:
+            src = f.read()
+        if not os.path.exists(src):
+            os.remove(asked)
+            src = ''
+    src = src or ask()
     if not src:
         raise Stop('No disc was picked; nothing was changed.')
     os.makedirs(work, exist_ok=True)
     only_one(work)
     disc = open_disc(src, work, todo)
+    with open(asked, 'w', encoding='utf-8') as f:
+        f.write(os.path.abspath(src))
     with open(os.path.join(disc, 'System', 'XBoxGame.umd'), 'rb') as f:
         if hashlib.sha1(f.read()).hexdigest() != UMD_SHA1:
             say('Note: this is not the release of Unreal Championship this was tested with. Trying anyway.')
@@ -378,7 +389,9 @@ def main(args):
         % (len(todo), min(jobs, len(todo))))
     failed = build_all(todo, disc, game, host, work, out, made, jobs)
     if failed:
-        # what the disc gave stays for the next try, and the logs to report
+        # what the disc gave stays for the next try, and the logs to report;
+        # it asks for the disc again, in case that is what is wrong
+        os.remove(asked)
         raise Stop('%d of %d maps failed: %s.\nWhat happened is in %s' % (
             len(failed), len(todo), ', '.join(m for m, _ in failed), os.path.join(work, 'logs')))
     only_one.lock.close()

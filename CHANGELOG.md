@@ -9,7 +9,8 @@
   of its own is listed beside the game's arenas, with its title, description
   and player counts, in the full list and under Classic.
 - **29 maps from the first Unreal Championship**, built on your PC from your
-  own copy of that game: run uc1_maps.exe and choose its disc image or files.
+  own copy of that game: choose Add UC1 maps on the title card, then its disc
+  image or files.
   They come with bots, and Capture the Flag maps play as that.
 - **New menus.** The title card is a list on a slanted panel with the logo on
   the right: Play, Update (when there is one), Settings, More Ports and Exit

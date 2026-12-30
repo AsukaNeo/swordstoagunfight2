@@ -17,8 +17,8 @@ typedef int(__cdecl *PyMain)(int, wchar_t **);
 /* Double-clicked, the window would close before the last line was read. */
 static int leave(int code)
 {
-    DWORD ids[2];
-    if (GetConsoleProcessList(ids, 2) == 1) {
+    DWORD ids[2], mode;
+    if (GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) && GetConsoleProcessList(ids, 2) == 1) {
         printf("\nPress Enter to close.\n");
         fflush(stdout);
         getchar();
@@ -48,14 +48,16 @@ int main(void)
         return leave(1);
     }
     in = CommandLineToArgvW(GetCommandLineW(), &n);
-    if (!in || !(out = calloc((size_t)n + 4, sizeof *out)))
+    if (!in || !(out = calloc((size_t)n + 6, sizeof *out)))
         return leave(1);
     out[0] = in[0];
     out[1] = L"-B";
-    out[2] = script;
+    out[2] = L"-X";
+    out[3] = L"utf8";                   /* (what the game reads from it is UTF-8) */
+    out[4] = script;
     for (i = 1; i < n; i++)
-        out[i + 2] = in[i];
+        out[i + 4] = in[i];
     SetConsoleTitleW(L"Unreal Championship maps");
-    code = run(n + 2, out);
+    code = run(n + 4, out);
     return leave(code);
 }

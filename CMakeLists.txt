@@ -28,6 +28,7 @@ add_executable(${PROJECT_NAME} WIN32
     src/game_check.c             # is this the supported default.xbe?
     src/game_import.c            # first-run setup from a disc image or folder
     src/xiso.c                   # Xbox disc image reader
+    src/uc1_import.c             # Unreal Championship's maps, from the title card
     src/dsound_guard.c           # DirectSound voice service, its list walk checked
     src/prof_sampler.c           # sampling profiler, off unless RECOMP_PROF=1
     src/script_log.c             # STG_SCRIPT_LOG: UnrealScript calls by name

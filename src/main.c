@@ -27,6 +27,7 @@
 #include <xbox/xboxrecomp.h>
 #include "game_check.h"
 #include "game_import.h"
+#include "uc1_import.h"
 
 /*
  * If xboxrecomp.h is not an umbrella header in your setup, include
@@ -342,26 +343,31 @@ static int stg_has_files(const char *dir)
  * path -- mods\<name>\media\assets\audio\sellout.wma for that song.
  * Folders are taken in name order, the first holding a file winning; one
  * whose name starts with '_' is skipped, which turns a mod off. */
-static void stg_mods(void)
+static void stg_mods_base(char *base, size_t n)   /* the folder "mods" is in */
 {
-    char exe_dir[MAX_PATH], base[MAX_PATH], pattern[MAX_PATH], list[2048], *slash;
-    WIN32_FIND_DATAA fd;
-    HANDLE h;
-
-    if (getenv("RECOMP_MODS"))
-        return;
-    GetModuleFileNameA(NULL, exe_dir, MAX_PATH);
-    if ((slash = strrchr(exe_dir, '\\')) != NULL)
+    char *slash;
+    GetModuleFileNameA(NULL, base, (DWORD)n);
+    if ((slash = strrchr(base, '\\')) != NULL)
         *slash = 0;
-    snprintf(base, sizeof base, "%s", exe_dir);
     if (s_game_dir[0]) {
         char g[MAX_PATH];
         snprintf(g, sizeof g, "%s", s_game_dir);
         if ((slash = strrchr(g, '\\')) != NULL && !_stricmp(slash + 1, "game")) {
             *slash = 0;
-            snprintf(base, sizeof base, "%s", g);
+            snprintf(base, n, "%s", g);
         }
     }
+}
+
+static void stg_mods(void)
+{
+    char base[MAX_PATH], pattern[MAX_PATH], list[2048];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+
+    if (getenv("RECOMP_MODS"))
+        return;
+    stg_mods_base(base, sizeof base);
     snprintf(pattern, sizeof pattern, "%s\\mods\\*", base);
     list[0] = 0;
     h = FindFirstFileA(pattern, &fd);
@@ -394,7 +400,7 @@ static const char *const s_bot_names[] = {
 #define STG_BOT_CHOICES (int)(sizeof s_bot_names / sizeof s_bot_names[0])
 /* before "Bots" there was "Fighters", you included; its choices */
 static const int s_fighter_counts[] = { 0, 4, 6, 8, 10, 12, 14, 16 };
-enum { STG_OPT_BOTS, STG_OPT_COUNT };
+enum { STG_OPT_BOTS, STG_OPT_UC1, STG_OPT_COUNT };
 static XboxGameOption s_stg_opts[STG_OPT_COUNT] = {
     { "bots", "Bots", "Matches",
       "How many bots play against or beside you, in every arena. A change during a "
@@ -402,6 +408,13 @@ static XboxGameOption s_stg_opts[STG_OPT_COUNT] = {
       "leave Bots on Auto. The ladder and Survival keep their own opponents. "
       "Back to Game's own takes effect when the game starts.",
       s_bot_names, STG_BOT_CHOICES, NULL, 0, 0 },
+    /* (last, and left out of a build that came without uc1_maps.exe) */
+    { NULL, "Add Unreal Championship maps", "Extra maps",
+      "If you also own the first Unreal Championship (Xbox, 2002), this rebuilds 29 of "
+      "its maps for this game, with bots, from your disc image or files. It takes a few "
+      "minutes and about 5 GB of free space while it works; the maps take 600 MB. "
+      "They join the map lists, under Classic too.",
+      NULL, 0, stg_uc1_option, 0, 0 },
 };
 
 void stg_set_bots(int n);               /* script_log.c */
@@ -741,7 +754,17 @@ static void stg_launcher(void)
     xbox_LauncherVersion(STG_VERSION);    /* the About page, with or without the title card */
     if (!on)
         return;
+    {
+        char exe[MAX_PATH], mods[MAX_PATH], *slash;
+        GetModuleFileNameA(NULL, exe, MAX_PATH);
+        if ((slash = strrchr(exe, '\\')) != NULL)
+            *slash = 0;
+        stg_mods_base(mods, sizeof mods);
+        strncat(mods, "\\mods", sizeof mods - strlen(mods) - 1);
+        stg_uc1_card(exe, s_game_dir, mods);
+    }
     xbox_LauncherRun(STG_VERSION);
+    stg_uc1_play();
     if (getenv("STG_PB_BACKEND_SET")) {
         int gpu = xbox_FramebufferWindowGpu();      /* 0 software, 1 D3D11, 2 Vulkan */
         _putenv_s("RECOMP_PB_BACKEND", gpu == 2 ? "vulkan" : gpu ? "d3d11" : "cpu");
@@ -1020,7 +1043,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         if (k > 0 && k < (int)(sizeof s_fighter_counts / sizeof s_fighter_counts[0]))
             s_stg_opts[STG_OPT_BOTS].def = s_fighter_counts[k];
     }
-    xbox_FramebufferSetGameOptions(s_stg_opts, STG_OPT_COUNT, stg_option_changed);
+    {
+        char exe[MAX_PATH], *slash;
+        GetModuleFileNameA(NULL, exe, MAX_PATH);
+        if ((slash = strrchr(exe, '\\')) != NULL)
+            *slash = 0;
+        xbox_FramebufferSetGameOptions(s_stg_opts, stg_uc1_available(exe) ? STG_OPT_COUNT : STG_OPT_UC1,
+                                       stg_option_changed);
+    }
     {
         /* A downloaded build has no game yet. A disc image, default.xbe or
          * the game's folder dropped onto the exe is set up first; with no
